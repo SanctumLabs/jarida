@@ -1,0 +1,239 @@
+# GitLab CI for events-service. See docs/development/ci.md for the variables this pipeline uses.
+#
+# Every push to a branch, and every tag, runs: fmt, clippy, test, coverage, the CI script tests and
+# a Docker build. Pushes to the default branch and v* tags then publish the image to the GitLab
+# Container Registry and to Docker Hub. The dependency audit runs when Cargo.toml / Cargo.lock
+# change and on a pipeline schedule.
+
+workflow:
+  # A newer push to a branch cancels the previous pipeline's interruptible jobs. The publish job is
+  # not interruptible, so an image that is half pushed is never abandoned.
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - check
+  - build
+  - publish
+
+variables:
+  # Keep in step with RUST_VERSION in .github/workflows/ci.yml and the default in the Dockerfile.
+  RUST_VERSION: "1.97"
+  DOCKER_VERSION: "29"
+  CARGO_AUDIT_VERSION: "0.22.2"
+  CARGO_LLVM_COV_VERSION: "0.9.1"
+  # Cargo's home has to be inside the project directory for GitLab to cache it.
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+default:
+  interruptible: true
+
+# ---------------------------------------------------------------------------------------------
+# Templates
+
+# Scheduled pipelines exist to run the audit, so every other job skips them.
+.skip-on-schedule:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - when: on_success
+
+.rust:
+  extends: .skip-on-schedule
+  image: rust:${RUST_VERSION}-slim-bookworm
+  stage: check
+  # Start immediately instead of waiting for the previous stage.
+  needs: []
+  before_script:
+    # pq-sys (bundled libpq) and openssl-sys (vendored OpenSSL) build C from source and need make
+    # and perl. curl fetches prebuilt tool binaries below.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends curl make perl pkg-config
+  cache:
+    key:
+      prefix: $CI_JOB_NAME
+      files:
+        - Cargo.lock
+    paths:
+      - .cargo/registry
+      - .cargo/git
+      - target
+
+.docker:
+  extends: .skip-on-schedule
+  image: docker:${DOCKER_VERSION}
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    # The default docker driver can't export a build cache to a registry; this one can.
+    - docker buildx create --name ci --driver docker-container --use
+
+# ---------------------------------------------------------------------------------------------
+# Checks
+
+fmt:
+  extends: .rust
+  # rustfmt needs none of the C build dependencies, nor a cache.
+  before_script:
+    - rustup component add rustfmt
+  cache: []
+  script:
+    - cargo fmt --all --check
+
+clippy:
+  extends: .rust
+  script:
+    - rustup component add clippy
+    - cargo clippy --locked --workspace --all-targets -- -D warnings
+
+test:
+  extends: .rust
+  script:
+    # Includes doc tests. The suite needs no database or network.
+    - cargo test --locked --workspace
+
+coverage:
+  extends: .rust
+  script:
+    - rustup component add llvm-tools-preview
+    - curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-$(uname -m)-unknown-linux-gnu.tar.gz" | tar -xz -C /usr/local/bin
+    - cargo llvm-cov --locked --workspace --no-report
+    # Column 10 of the TOTAL row is the line coverage percentage. It is printed in a form the
+    # `coverage` regex below picks up for the pipeline badge.
+    - cargo llvm-cov report | tee coverage.txt
+    - |
+      awk '/^TOTAL/ { print "Line coverage: " $10 }' coverage.txt
+    - cargo llvm-cov report --cobertura --output-path coverage.xml
+  coverage: '/Line coverage: (\d+(?:\.\d+)?)%/'
+  artifacts:
+    expire_in: 14 days
+    paths:
+      - coverage.txt
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+ci-scripts:
+  extends: .skip-on-schedule
+  stage: check
+  needs: []
+  image: alpine:3
+  script:
+    - sh scripts/ci/test-image-tags.sh
+
+audit:
+  image: rust:${RUST_VERSION}-slim-bookworm
+  stage: check
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - changes:
+        - Cargo.toml
+        - Cargo.lock
+        - .gitlab-ci.yml
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends curl ca-certificates
+  script:
+    - curl -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/cargo-audit-$(uname -m)-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}.tgz" | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/cargo-audit'
+    - cargo audit
+
+# ---------------------------------------------------------------------------------------------
+# Image
+
+# Proves the Dockerfile builds on every push. Nothing is pushed except the build cache, and only
+# from the default branch and tags, so feature branches read it but can't overwrite it.
+image-build:
+  extends: .docker
+  stage: build
+  needs: []
+  variables:
+    CACHE_REF: $CI_REGISTRY_IMAGE/cache:build
+  script:
+    - |
+      cache_to=""
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] || [ -n "$CI_COMMIT_TAG" ]; then
+        cache_to="--cache-to type=registry,ref=$CACHE_REF,mode=max,image-manifest=true,oci-mediatypes=true"
+      fi
+      # shellcheck disable=SC2086
+      docker buildx build \
+        --platform linux/amd64 \
+        --build-arg "RUST_VERSION=$RUST_VERSION" \
+        --cache-from "type=registry,ref=$CACHE_REF" \
+        $cache_to \
+        .
+
+# Publishes to the GitLab Container Registry and Docker Hub from the default branch and from v* tags,
+# once fmt, clippy and tests pass.
+#   main     -> main, sha-<short>
+#   v1.2.3   -> 1.2.3, 1.2, 1, latest, sha-<short>
+publish-image:
+  extends: .docker
+  stage: publish
+  needs: [fmt, clippy, test, ci-scripts, image-build]
+  # Not interruptible: cancelling mid-push could leave some tags pointing at a different build.
+  interruptible: false
+  variables:
+    CACHE_REF: $CI_REGISTRY_IMAGE/cache:build
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+  script:
+    - |
+      set -eu
+
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        ref_type=tag; ref_name=$CI_COMMIT_TAG
+      else
+        ref_type=branch; ref_name=$CI_COMMIT_BRANCH
+      fi
+      tags=$(sh scripts/ci/image-tags.sh "$ref_type" "$ref_name" "$CI_COMMIT_SHORT_SHA")
+
+      # Image paths must be lowercase.
+      images=$(printf '%s' "$CI_REGISTRY_IMAGE" | tr '[:upper:]' '[:lower:]')
+      if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] && [ -n "${DOCKERHUB_REPOSITORY:-}" ]; then
+        echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+        images="$images docker.io/$(printf '%s' "$DOCKERHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+      else
+        echo "WARNING: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN or DOCKERHUB_REPOSITORY is not available to this job."
+        echo "WARNING: Publishing to the GitLab registry only. Variables marked 'Protected' are only exposed on protected branches and tags."
+      fi
+
+      tag_args=""
+      echo "Publishing:"
+      for image in $images; do
+        for tag in $tags; do
+          tag_args="$tag_args --tag $image:$tag"
+          echo "  $image:$tag"
+        done
+      done
+
+      # shellcheck disable=SC2086
+      docker buildx build \
+        --platform linux/amd64 \
+        --build-arg "RUST_VERSION=$RUST_VERSION" \
+        --cache-from "type=registry,ref=$CACHE_REF" \
+        --label "org.opencontainers.image.source=$CI_PROJECT_URL" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        --label "org.opencontainers.image.version=${CI_COMMIT_TAG:-$CI_COMMIT_REF_SLUG}" \
+        --label "org.opencontainers.image.created=$CI_JOB_STARTED_AT" \
+        --provenance=mode=max \
+        --sbom=true \
+        $tag_args \
+        --push \
+        .

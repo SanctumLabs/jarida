@@ -1,0 +1,24 @@
+# Local development dependencies. Not used in any deployed environment.
+services:
+  postgres:
+    # PostGIS: venue coordinates are stored as GEOGRAPHY for geo search.
+    # imresamu/postgis is the multi-arch build of the official postgis/postgis image; the official
+    # one ships amd64 only and fails to pull on Apple Silicon.
+    image: imresamu/postgis:17-3.5
+    container_name: events-service-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-events}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
+      POSTGRES_DB: ${POSTGRES_DB:-events}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

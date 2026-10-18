@@ -1,0 +1,5 @@
+/target
+.claude
+# Nested build output, e.g. from helper crates
+**/target/
+.env

@@ -1,0 +1,19 @@
+type: workspace
+model: workspace
+id: wk_HyRHACDA3C
+createdAt: 2026-10-18T06:58:34.032481
+updatedAt: 2026-10-18T06:58:35.549891
+authentication: {}
+authenticationType: null
+description: ''
+headers: []
+name: NewsLetter API
+encryptionKeyChallenge: eUE0azNuQwEVewfCHe/Xaed762bH5h0spNCaMYJLGQ2RQ84k3iO/PsfxK/8dkOjt6Hn+nMRtHrs+J8iGXsnVukxdfMubZXgLCYifCgSfu0Y/olCfGp3N7A9sV3Hbyxi7Um8=
+settingValidateCertificates: true
+settingFollowRedirects: true
+settingRequestTimeout: 0
+settingRequestMessageSize: 67108864
+settingDnsOverrides: []
+settingSendCookies: true
+settingStoreCookies: true
+settingHttpVersion: auto
