@@ -12,6 +12,11 @@ run: ## Runs the application, e.g make run
 	@echo "Running application"
 	cargo run
 
+.PHONY: expand
+expand: ## Expands the application's macros for inspection, e.g make expand
+	@echo "Expanding macro output"
+	cargo expand
+
 .PHONY: build
 build: ## Runs a build on the project, e.g make build
 	@echo "Building project"

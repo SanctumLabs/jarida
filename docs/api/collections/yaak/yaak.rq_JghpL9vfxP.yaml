@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_JghpL9vfxP
 createdAt: 2026-10-18T07:00:42.586652
-updatedAt: 2026-10-18T07:02:37.824400
+updatedAt: 2026-10-18T07:27:15.791432
 workspaceId: wk_HyRHACDA3C
 folderId: null
 authentication: {}
@@ -14,7 +14,7 @@ headers: []
 method: GET
 name: Health
 sortPriority: -1792306842584.0
-url: ${[ BASE_URL ]}/Lusina
+url: ${[ BASE_URL ]}/health
 urlParameters: []
 settingSendCookies:
   enabled: false
