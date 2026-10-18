@@ -1,0 +1,38 @@
+application:
+  port: 8000
+database:
+  host: "localhost"
+  port: 5432
+  username: "app"
+  password: "secret"
+  database_name: "kickstartddd"
+  require_ssl: false
+auth:
+  secret_key: "your-default-secret-key-change-in-production"
+  expiration_in_minutes: 15
+  refresh_key: "another-default-refresh-secret-key-that-you-will-have-to-change-in-production"
+  refresh_expiration_in_days: 7
+password_hashing:
+  memory_cost: 65536
+  time_cost: 3
+  parallelism: 4
+redis:
+  url: "redis://127.0.0.1:6379"
+  pool_size: 10
+  timeout_seconds: 5
+  # Key prefixes for different data types
+  key_prefixes:
+    user: "user:"
+    session: "session:"
+    cache: "cache:"
+    refresh_token: "refresh_token:"
+  # Default TTL in seconds
+  default_ttl: 3600
+rate_limiter:
+  quota_per_minutes: 5
+cors:
+  allowed_origins: ["http://localhost:3000"]
+  allowed_methods: ["GET", "POST", "PUT", "PATCH", "DELETE"]
+  allowed_headers: ["Authorization", "Content-Type"]
+  supports_credentials: false
+  max_age: 3600

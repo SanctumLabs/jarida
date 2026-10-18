@@ -1,0 +1,13 @@
+application:
+  host: 127.0.0.1
+database:
+  require_ssl: false
+redis:
+  url: "redis://127.0.0.1:6379"
+  pool_size: 5
+  timeout_seconds: 3
+  default_ttl: 1800
+cors:
+  allowed_origins:
+    - "http://localhost:8000"
+  supports_credentials: true
