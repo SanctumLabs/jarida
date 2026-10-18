@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_JghpL9vfxP
 createdAt: 2026-10-18T07:00:42.586652
-updatedAt: 2026-10-18T07:27:15.791432
+updatedAt: 2026-10-18T10:13:18.162618
 workspaceId: wk_HyRHACDA3C
 folderId: null
 authentication: {}

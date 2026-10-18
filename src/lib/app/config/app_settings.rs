@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_aux::field_attributes::deserialize_number_from_string;
 
 /// Settings specific to the application's network visibility.
 #[derive(Debug, Deserialize, Clone)]

@@ -2,11 +2,46 @@
 name = "NewsletterService"
 version = "0.1.0"
 edition = "2024"
+authors = ["Brian Lusina <12752833+brianlusina@users.noreply.github.com>"]
+
+[lib]
+name = "newsletter_lib"
+path = "src/lib/lib.rs"
+
+[[bin]]
+name = "newsletter_server"
+path = "src/bin/server/main.rs"
 
 [dependencies]
 actix-web = "4.16.0"
 tokio = { version = "1.53.1", features = ["full"] }
 thiserror = "2.0.21"
+anyhow = "1.0.104"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+tracing-log = "0.2.0"
+tracing-actix-web = "0.7.25"
+tracing-bunyan-formatter = "0.3.11"
+tower-http = { version = "0.7.1", features = ["trace"] }
+serde = { version = "1.0.229", features = ["std", "derive"] }
+serde-aux = "4.7.0"
+secrecy = { version = "0.10.3", features = ["serde"] }
+actix-cors = "0.7.2"
+config = "0.15.27"
 
 [dev-dependencies]
 cargo-expand = "1.0.127"
+reqwest = "0.13.5"
+
+[dependencies.sqlx]
+version = "0.9.0"
+default-features = false
+features = [
+#    "runtime-tokio-rustls",
+    "runtime-tokio",
+    "macros",
+    "postgres",
+    "uuid",
+    "chrono",
+    "migrate"
+]

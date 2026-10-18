@@ -1,12 +1,15 @@
 application:
   host: 0.0.0.0
+
 database:
   require_ssl: true
+
 auth:
   secret_key: "production-secret-key-must-be-very-secure"
   expiration_in_minutes: 15
   refresh_key: "another-refresh-secret-key-that-must-be-very-secure"
   refresh_expiration_in_days: 7
+
 redis:
   url: "redis://:your-strong-password@127.0.0.1:6379"
   pool_size: 20

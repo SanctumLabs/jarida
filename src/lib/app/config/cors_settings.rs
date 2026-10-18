@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use actix_cors::Cors;
+use actix_web::http;
 
 /// Cross-Origin Resource Sharing (CORS) policy settings.
 #[derive(Debug, Deserialize, Clone)]
