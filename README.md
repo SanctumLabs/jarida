@@ -1,2 +1,2 @@
-# Newsletter API
+# Jarida
 

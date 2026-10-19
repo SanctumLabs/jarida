@@ -28,6 +28,7 @@ serde-aux = "4.7.0"
 secrecy = { version = "0.10.3", features = ["serde"] }
 actix-cors = "0.7.2"
 config = "0.15.27"
+uuid = { version = "1.28.0", features = ["v4"] }
 
 [dev-dependencies]
 cargo-expand = "1.0.127"
