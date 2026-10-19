@@ -1,8 +1,9 @@
 use std::net::TcpListener;
 use actix_web::{dev::Server, App, HttpServer};
 use crate::app::config::settings::Settings;
-use crate::inbound::http::{api};
+use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
+use crate::inbound::http::subscriptions::subscriptions_api;
 // use tracing_actix_web::TracingLogger;
 
 pub struct Application {
@@ -70,8 +71,8 @@ fn run(listener: TcpListener) -> Result<Server, std::io::Error> {
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
             // .wrap(RefreshTokenMiddleware::new())
-            .service(monitoring_api::MonitoringApi::routes())
             .service(api::ApiV1::routes())
+            .service(monitoring_api::MonitoringApi::routes())
             // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
             //     .url("/api-docs/openapi.json", openapi.clone())
             // )
