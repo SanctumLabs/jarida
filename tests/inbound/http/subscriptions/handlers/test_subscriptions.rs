@@ -1,21 +1,20 @@
 use crate::conf::test_app::spawn_app;
 
 #[tokio::test]
-async fn subscribe_returns_200_for_valid_form_data() {
+async fn subscribe_returns_200_for_valid_request_data() {
     let test_app = spawn_app().await;
     let client = reqwest::Client::new();
     let address = test_app.get_address();
 
-    let body = "name=le%20guin&email=ursula_le_guin%40gmail.com";
+    let body = r#"{"name": "le guin", "email": "ursula_le_guin@gmail.com"}"#;
 
     let response = client
         .post(format!("{}/api/v1/subscriptions", address))
-        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Content-Type", "application/json")
         .body(body)
         .send()
         .await
         .expect("Failed to execute request.");
-
 
     assert_eq!(200, response.status().as_u16());
 }

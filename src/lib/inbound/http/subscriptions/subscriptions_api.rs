@@ -1,12 +1,12 @@
 use actix_web::{Scope};
 use actix_web::web::{scope, post};
-use crate::inbound::http::subscriptions::handlers::create_subscription;
+use crate::inbound::http::subscriptions::handlers::create_subscription::handler::subscribe;
 
 pub struct SubscriptionsApiV1;
 
 impl SubscriptionsApiV1 {
     pub fn routes() -> Scope {
         scope("subscriptions")
-            .route("", post().to(create_subscription::subscribe))
+            .route("", post().to(subscribe))
     }
 }
