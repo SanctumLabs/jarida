@@ -3,7 +3,7 @@
 ## (the local database lives in database.mk)
 ####################################################
 
-IMAGE ?= events-service
+IMAGE ?= jarida-service
 IMAGE_TAG ?= local
 
 .PHONY: docker.build
