@@ -1,6 +1,6 @@
-use newsletter_lib::app::config::settings::get_configuration;
+use jarida_lib::app::config::settings::get_configuration;
+use jarida_lib::app::application::Application;
 use uuid::Uuid;
-use newsletter_lib::app::application::Application;
 
 #[derive(Debug)]
 pub struct TestApp {
