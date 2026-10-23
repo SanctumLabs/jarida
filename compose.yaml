@@ -1,24 +1,101 @@
-# Local development dependencies. Not used in any deployed environment.
 services:
   postgres:
-    # PostGIS: venue coordinates are stored as GEOGRAPHY for geo search.
-    # imresamu/postgis is the multi-arch build of the official postgis/postgis image; the official
-    # one ships amd64 only and fails to pull on Apple Silicon.
-    image: imresamu/postgis:17-3.5
-    container_name: events-service-postgres
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-events}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
-      POSTGRES_DB: ${POSTGRES_DB:-events}
+    image: postgres:17-alpine
+    container_name: jarida-postgres
+    hostname: jarida-postgres
+    profiles:
+      - database
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: jarida-user
+      POSTGRES_PASSWORD: jarida-pass
+      POSTGRES_DB: jaridadb
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
+      # Scripts here run once, on first boot, while the data volume is empty.
+      - ./scripts/database/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U jarida-user -d jaridadb"]
+      interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # CockroachDB — distributed, Postgres-wire-compatible SQL. Deployed as a
+  # 3-node cluster for horizontal scalability and high availability. Services
+  # opt in by pointing DATABASE_URL at postgresql+asyncpg://root@localhost:26257/<db>.
+  # Insecure mode is used for local dev; use certificates in production.
+  # ---------------------------------------------------------------------------
+  crdb-1:
+    image: cockroachdb/cockroach:latest-v24.3
+    container_name: jarida-crdb-1
+    hostname: crdb-1
+    profiles:
+      - database
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-1 --cache=.25 --max-sql-memory=.25
+    ports:
+      - "26257:26257" # SQL
+      - "8080:8080"   # DB Console (http://localhost:8080)
+    volumes:
+      - crdb_1_data:/cockroach/cockroach-data
+    healthcheck:
+      test: ["CMD", "cockroach", "sql", "--insecure", "--host=localhost:26257", "-e", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  crdb-2:
+    image: cockroachdb/cockroach:latest-v24.3
+    container_name: jarida-crdb-2
+    profiles:
+      - database
+    hostname: crdb-2
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-2 --cache=.25 --max-sql-memory=.25
+    volumes:
+      - crdb_2_data:/cockroach/cockroach-data
+    healthcheck:
+      test: ["CMD", "cockroach", "sql", "--insecure", "--host=localhost:26257", "-e", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  crdb-3:
+    image: cockroachdb/cockroach:latest-v24.3
+    container_name: jarida-crdb-3
+    hostname: crdb-3
+    profiles:
+      - database
+    command: start --insecure --join=crdb-1,crdb-2,crdb-3 --advertise-addr=crdb-3 --cache=.25 --max-sql-memory=.25
+    volumes:
+      - crdb_3_data:/cockroach/cockroach-data
+    healthcheck:
+      test: ["CMD", "cockroach", "sql", "--insecure", "--host=localhost:26257", "-e", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # One-shot: runs `cockroach init` once and creates a database per service.
+  # Exits 0 when done; dependents can wait on service_completed_successfully.
+  crdb-init:
+    image: cockroachdb/cockroach:latest-v24.3
+    container_name: jarida-crdb-init
+    profiles:
+      - database
+    depends_on:
+      - crdb-1
+      - crdb-2
+      - crdb-3
+    environment:
+      CRDB_HOST: crdb-1
+      CRDB_DATABASE: jaridadb
+    entrypoint: ["/bin/bash", "/init/init-cluster.sh"]
+    volumes:
+      - ./scripts/database/cockroach:/init:ro
+    restart: "no"
 
 volumes:
-  postgres-data:
+  postgres_data:
+  crdb_1_data:
+  crdb_2_data:
+  crdb_3_data:
