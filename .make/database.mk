@@ -9,21 +9,21 @@ db.shell: ## Opens psql inside the local Postgres container, e.g. make db.shell
 DATABASE_USER ?= jarida-user
 DATABASE_PASSWORD ?= jarida-pass
 DATABASE_HOST ?= localhost
-DATABASE_PORT ?= localhost
+DATABASE_PORT ?= 5432
 DATABASE_NAME ?= jaridadb
 DATABASE_URL ?= postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}
 
 .PHONY: db.create
-db.create: ## Creates database. If DATABASE_URL is not provided. this is defaulted. e.g. make db.create DATABASE_URL=postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}
+db.create: tools.check.slqxcli ## Creates database. If DATABASE_URL is not provided. this is defaulted. e.g. make db.create DATABASE_URL=postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}
 	@echo "Creating database"
 	sqlx database create -D $(DATABASE_URL)
 
 .PHONY: db.migrate.add
-db.migrate.add: ## Adds a new migration. e.g make db.migrate.add MIGRATION_NAME=create_subscriptions
+db.migrate.add: tools.check.slqxcli ## Adds a new migration. e.g make db.migrate.add MIGRATION_NAME=create_subscriptions
 	@echo "Creating migration $(MIGRATION_NAME)"
 	sqlx migrate add $(MIGRATION_NAME)
 
 .PHONY: db.migrate.run
-db.migrate.run: ## Runs migration. e.g make db.migrate.run
+db.migrate.run: tools.check.slqxcli ## Runs migration. e.g make db.migrate.run DATABASE_URL=<database-ur>, DATABASE_URL is defaulted
 	@echo "Running migration"
-	sqlx migrate run
+	sqlx migrate run --database-url $(DATABASE_URL)
