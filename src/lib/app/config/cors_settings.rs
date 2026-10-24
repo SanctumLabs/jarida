@@ -1,6 +1,6 @@
-use serde::Deserialize;
 use actix_cors::Cors;
 use actix_web::http;
+use serde::Deserialize;
 
 /// Cross-Origin Resource Sharing (CORS) policy settings.
 #[derive(Debug, Deserialize, Clone)]
@@ -21,9 +21,7 @@ impl CorsSettings {
             cors = cors.allowed_origin(origin);
         }
 
-        cors = cors.allowed_methods(
-            self.allowed_methods.iter().map(|m| m.as_str())
-        );
+        cors = cors.allowed_methods(self.allowed_methods.iter().map(|m| m.as_str()));
 
         for header in &self.allowed_headers {
             cors = cors.allowed_header(

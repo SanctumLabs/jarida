@@ -4,9 +4,9 @@ application:
 database:
   host: "localhost"
   port: 5432
-  username: "app"
-  password: "secret"
-  database_name: "kickstartddd"
+  username: "jarida-user"
+  password: "jarida-pass"
+  database_name: "jaridadb"
   require_ssl: false
 
 auth:

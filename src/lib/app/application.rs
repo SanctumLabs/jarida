@@ -1,9 +1,9 @@
-use std::net::TcpListener;
-use actix_web::{dev::Server, App, HttpServer};
 use crate::app::config::settings::Settings;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::subscriptions::subscriptions_api;
+use actix_web::{App, HttpServer, dev::Server};
+use std::net::TcpListener;
 // use tracing_actix_web::TracingLogger;
 
 pub struct Application {
@@ -24,18 +24,15 @@ impl Application {
     pub async fn build(configuration: Settings) -> Result<Self, std::io::Error> {
         let address = format!(
             "{}:{}",
-            configuration.application.host,
-            configuration.application.port);
+            configuration.application.host, configuration.application.port
+        );
 
         let listener = TcpListener::bind(address)?;
 
         let port = listener.local_addr()?.port();
         let server = run(listener)?;
 
-        Ok(Self {
-            port,
-            server,
-        })
+        Ok(Self { port, server })
     }
 
     /// Returns the port on which the application is running.
@@ -62,7 +59,7 @@ fn run(listener: TcpListener) -> Result<Server, std::io::Error> {
     // let db_pool = web::Data::new(db_pool);
     // let openapi = ApiDoc::openapi();
 
-    let server = HttpServer::new( move || {
+    let server = HttpServer::new(move || {
         App::new()
             // .wrap(cors_settings.build_cors())
             // .wrap(TracingLogger::default())
@@ -73,12 +70,12 @@ fn run(listener: TcpListener) -> Result<Server, std::io::Error> {
             // .wrap(RefreshTokenMiddleware::new())
             .service(api::ApiV1::routes())
             .service(monitoring_api::MonitoringApi::routes())
-            // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
-            //     .url("/api-docs/openapi.json", openapi.clone())
-            // )
+        // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
+        //     .url("/api-docs/openapi.json", openapi.clone())
+        // )
     })
-        .listen(listener)?
-        .run();
+    .listen(listener)?
+    .run();
 
     Ok(server)
 }

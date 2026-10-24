@@ -1,4 +1,4 @@
-mod inbound;
-mod domain;
-mod outbound;
 pub mod app;
+mod domain;
+mod inbound;
+mod outbound;
