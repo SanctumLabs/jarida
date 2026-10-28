@@ -19,7 +19,7 @@ async fn subscribe_returns_200_for_valid_request_data() {
 
     assert_eq!(200, response.status().as_u16());
 
-    // FIXME: that that actual record is saved
+    // FIXME: test that actual record is saved
     // let test_db = test_app.get_test_db();
     // let connection = test_db.pool();
     //

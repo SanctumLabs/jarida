@@ -29,12 +29,18 @@ secrecy = { version = "0.10.3", features = ["serde"] }
 actix-cors = "0.7.2"
 config = "0.15.27"
 uuid = { version = "1.28.0", features = ["v4"] }
+validator = "0.21.0"
 
 [dev-dependencies]
 cargo-expand = "1.0.127"
 reqwest = "0.13.5"
 #testcontainers = "0.28.0"
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "cockroach_db"] }
+fake = "5.1.0"
+rand = "0.10.3"
+quickcheck = "1.1.0"
+quickcheck_macros = "1.2.0"
+claims = "0.8.0"
 
 [dependencies.sqlx]
 version = "0.9.0"

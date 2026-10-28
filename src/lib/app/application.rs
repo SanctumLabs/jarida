@@ -1,8 +1,11 @@
+use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::settings::Settings;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::subscriptions::subscriptions_api;
-use actix_web::{App, HttpServer, dev::Server};
+use actix_web::{App, HttpServer, dev::Server, web};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::net::TcpListener;
 // use tracing_actix_web::TracingLogger;
 
@@ -28,9 +31,10 @@ impl Application {
         );
 
         let listener = TcpListener::bind(address)?;
+        let connection_pool = get_connection_pool(&configuration.database);
 
         let port = listener.local_addr()?.port();
-        let server = run(listener)?;
+        let server = run(listener, connection_pool)?;
 
         Ok(Self { port, server })
     }
@@ -45,25 +49,33 @@ impl Application {
     }
 }
 
+/// Creates a [`PgPool`] with "lazy" connection logic.
+///
+/// Lazy connections do not attempt to connect until the pool is first used,
+/// allowing the application to start even if the database is momentarily unavailable.
+pub fn get_connection_pool(configuration: &DatabaseSettings) -> PgPool {
+    PgPoolOptions::new().connect_lazy_with(configuration.connect_options())
+}
+
 /// Configures and starts the [`HttpServer`].
 ///
 /// This is where the Actix-web application is defined, including:
 /// * **Middleware**: [`TracingLogger`] for structured logging.
-/// * **Routes**: Endpoints like `/health_check`.
+/// * **Routes**: Endpoints like `/health`.
 /// * **State**: Sharing the database pool via [`web::Data`].
 ///
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
 /// * `db_pool`: The shared database connection pool.
-fn run(listener: TcpListener) -> Result<Server, std::io::Error> {
-    // let db_pool = web::Data::new(db_pool);
+fn run(listener: TcpListener, db_pool: PgPool) -> Result<Server, std::io::Error> {
+    let db_pool = web::Data::new(db_pool);
     // let openapi = ApiDoc::openapi();
 
     let server = HttpServer::new(move || {
         App::new()
             // .wrap(cors_settings.build_cors())
             // .wrap(TracingLogger::default())
-            // .app_data(db_pool.clone())
+            .app_data(db_pool.clone())
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
