@@ -30,6 +30,7 @@ actix-cors = "0.7.2"
 config = "0.15.27"
 uuid = { version = "1.28.0", features = ["v4"] }
 validator = "0.21.0"
+unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 cargo-expand = "1.0.127"
