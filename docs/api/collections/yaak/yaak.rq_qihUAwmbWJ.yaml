@@ -2,15 +2,24 @@ type: http_request
 model: http_request
 id: rq_qihUAwmbWJ
 createdAt: 2026-10-19T07:21:06.655075
-updatedAt: 2026-10-19T07:38:01.446642
+updatedAt: 2026-10-29T16:54:56.570494
 workspaceId: wk_HyRHACDA3C
 folderId: fl_46NRQub8kq
 authentication: {}
 authenticationType: null
-body: {}
-bodyType: null
+body:
+  text: |-
+    {
+      "name": "testing",
+      "email": "johndoe@example.com"
+    }
+bodyType: application/json
 description: ''
-headers: []
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
 method: POST
 name: Create Subscription
 sortPriority: -1792394466653.0

@@ -12,6 +12,7 @@ dependencies = [
  "cargo-expand",
  "claims",
  "config",
+ "derive_more",
  "fake",
  "quickcheck",
  "quickcheck_macros",

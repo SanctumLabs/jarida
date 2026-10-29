@@ -18,6 +18,11 @@ db.create: tools.check.slqxcli ## Creates database. If DATABASE_URL is not provi
 	@echo "Creating database"
 	sqlx database create -D $(DATABASE_URL)
 
+.PHONY: db.prepare
+db.prepare: ## Prepares the SQLX query cache.
+	@echo "Preparing database query cache..."
+	cargo sqlx prepare
+
 .PHONY: db.migrate.add
 db.migrate.add: tools.check.slqxcli ## Adds a new migration. e.g make db.migrate.add MIGRATION_NAME=create_subscriptions
 	@echo "Creating migration $(MIGRATION_NAME)"

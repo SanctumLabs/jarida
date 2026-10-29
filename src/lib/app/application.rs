@@ -1,8 +1,10 @@
 use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::settings::Settings;
+use crate::domain::newsletter::service::SubscriptionService;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
-use crate::inbound::http::subscriptions::subscriptions_api;
+use crate::outbound::clients::postgres_client::PostgresClient;
+use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use actix_web::{App, HttpServer, dev::Server, web};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -67,8 +69,12 @@ pub fn get_connection_pool(configuration: &DatabaseSettings) -> PgPool {
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
 /// * `db_pool`: The shared database connection pool.
-fn run(listener: TcpListener, db_pool: PgPool) -> Result<Server, std::io::Error> {
-    let db_pool = web::Data::new(db_pool);
+fn run(listener: TcpListener, database_pool: PgPool) -> Result<Server, std::io::Error> {
+    let db_pool = web::Data::new(database_pool.clone());
+    let postgres_client = PostgresClient::from_pool(database_pool);
+    let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
+    let subscription_service = SubscriptionService::new(subscription_datastore.clone());
+
     // let openapi = ApiDoc::openapi();
 
     let server = HttpServer::new(move || {
@@ -76,6 +82,9 @@ fn run(listener: TcpListener, db_pool: PgPool) -> Result<Server, std::io::Error>
             // .wrap(cors_settings.build_cors())
             // .wrap(TracingLogger::default())
             .app_data(db_pool.clone())
+            .app_data(postgres_client.clone())
+            .app_data(subscription_datastore.clone())
+            .app_data(subscription_service.clone())
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
