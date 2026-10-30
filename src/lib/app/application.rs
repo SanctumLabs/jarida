@@ -5,9 +5,7 @@ use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
-use actix_web::{App, HttpServer, dev::Server, web};
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use actix_web::{App, HttpServer, dev::Server};
 use std::net::TcpListener;
 // use tracing_actix_web::TracingLogger;
 
@@ -33,10 +31,9 @@ impl Application {
         );
 
         let listener = TcpListener::bind(address)?;
-        let connection_pool = get_connection_pool(&configuration.database);
 
         let port = listener.local_addr()?.port();
-        let server = run(listener, connection_pool)?;
+        let server = run(listener, &configuration.database)?;
 
         Ok(Self { port, server })
     }
@@ -51,14 +48,6 @@ impl Application {
     }
 }
 
-/// Creates a [`PgPool`] with "lazy" connection logic.
-///
-/// Lazy connections do not attempt to connect until the pool is first used,
-/// allowing the application to start even if the database is momentarily unavailable.
-pub fn get_connection_pool(configuration: &DatabaseSettings) -> PgPool {
-    PgPoolOptions::new().connect_lazy_with(configuration.connect_options())
-}
-
 /// Configures and starts the [`HttpServer`].
 ///
 /// This is where the Actix-web application is defined, including:
@@ -69,9 +58,8 @@ pub fn get_connection_pool(configuration: &DatabaseSettings) -> PgPool {
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
 /// * `db_pool`: The shared database connection pool.
-fn run(listener: TcpListener, database_pool: PgPool) -> Result<Server, std::io::Error> {
-    let db_pool = web::Data::new(database_pool.clone());
-    let postgres_client = PostgresClient::from_pool(database_pool);
+fn run(listener: TcpListener, configuration: &DatabaseSettings) -> Result<Server, std::io::Error> {
+    let postgres_client = PostgresClient::new(configuration).unwrap();
     let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
     let subscription_service = SubscriptionService::new(subscription_datastore.clone());
 
@@ -81,7 +69,6 @@ fn run(listener: TcpListener, database_pool: PgPool) -> Result<Server, std::io::
         App::new()
             // .wrap(cors_settings.build_cors())
             // .wrap(TracingLogger::default())
-            .app_data(db_pool.clone())
             .app_data(postgres_client.clone())
             .app_data(subscription_datastore.clone())
             .app_data(subscription_service.clone())

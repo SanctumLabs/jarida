@@ -32,6 +32,7 @@ uuid = { version = "1.28.0", features = ["v4"] }
 validator = "0.21.0"
 unicode-segmentation = "1.13.3"
 derive_more = { version = "2.1.1" , features = ["from"]}
+chrono = { version = "0.4.45", features = ["serde"] }
 
 [dev-dependencies]
 cargo-expand = "1.0.127"

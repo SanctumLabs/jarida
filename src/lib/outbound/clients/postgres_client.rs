@@ -1,7 +1,6 @@
-use anyhow::Context;
-use sqlx::postgres::PgConnectOptions;
-use sqlx::{Connection, PgConnection, PgPool};
-use std::str::FromStr;
+use crate::app::config::database_settings::DatabaseSettings;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 
 /// `PostgresClient` is a struct that represents a client for interacting with a PostgreSQL database.
 ///
@@ -13,25 +12,22 @@ pub struct PostgresClient {
 }
 
 impl PostgresClient {
-    pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
-    pub async fn new(connection_str: &str) -> Result<Self, anyhow::Error> {
-        let pool = PgPool::connect_with(
-            PgConnectOptions::from_str(connection_str)
-                .with_context(|| format!("invalidate database path {}", connection_str))
-                .unwrap(),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to initialize database connection to {}",
-                connection_str
-            )
-        })?;
+    /// Creates a new instance of [`PostgresClient`] with "lazy" connection logic.
+    ///
+    /// Lazy connections do not attempt to connect until the pool is first used,
+    /// allowing the application to start even if the database is momentarily unavailable.
+    pub fn new(configuration: &DatabaseSettings) -> Result<Self, anyhow::Error> {
+        let pool = PgPoolOptions::new().connect_lazy_with(configuration.connect_options());
 
         Ok(Self { pool })
+    }
+
+    /// Creates a [`PgPool`] with "lazy" connection logic.
+    ///
+    /// Lazy connections do not attempt to connect until the pool is first used,
+    /// allowing the application to start even if the database is momentarily unavailable.
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
     }
 
     /// Retrieves the database pool

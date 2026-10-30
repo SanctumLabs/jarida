@@ -1,7 +1,7 @@
 use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscription_name::SubscriptionName;
 use crate::domain::newsletter::values::email::EmailAddress;
-use sqlx::types::chrono::{DateTime, Utc};
+use chrono::{DateTime, Utc};
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 use uuid::Uuid;
