@@ -1,3 +1,4 @@
+use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
@@ -26,14 +27,22 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     /// all or nothing. Its Subscriber is stored too: inserted when new, or given the
     /// Subscription's Subscriber Name when they already exist.
     ///
+    /// `expected_latest` is the Subscriber's latest Subscription as the caller last saw it (`None`
+    /// for a new Subscriber, or one with no Subscriptions). The caller decided from it that a new
+    /// Subscription is allowed, so the check and the insert MUST be atomic: concurrent calls for
+    /// one Subscriber are serialised, and the latest Subscription is re-read before anything is
+    /// written.
+    ///
     /// # Errors
     ///
     /// - MUST return [SubscribeError::Duplicate] if a different Subscriber with the same Email
-    ///   Address already exists. Nothing is persisted in that case.
+    ///   Address already exists, or if the Subscriber's latest Subscription is no longer
+    ///   `expected_latest`. Nothing is persisted in either case.
     fn insert_subscription(
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
+        expected_latest: Option<SubscriptionId>,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
     /// Asynchronously find the [Subscription] that was given `token`, if any.

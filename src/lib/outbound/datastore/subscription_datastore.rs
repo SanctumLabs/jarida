@@ -65,7 +65,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         let row = sqlx::query!(
             r#"SELECT id, status, subscribed_at FROM subscriptions
             WHERE subscriber_id = $1
-            ORDER BY subscribed_at DESC
+            ORDER BY subscribed_at DESC, id DESC
             LIMIT 1"#,
             subscriber.id().as_uuid(),
         )
@@ -95,6 +95,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
+        expected_latest: Option<SubscriptionId>,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -104,6 +105,40 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .begin()
             .await
             .context("failed to start a transaction")?;
+
+        // Lock a returning Subscriber's row until commit, so concurrent Subscribes for them run
+        // one at a time, then check that nobody added a Subscription since the caller looked. A
+        // new Subscriber has no row to lock; a concurrent insert of them fails on the unique
+        // email below instead.
+        sqlx::query!(
+            r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock subscriber {}", subscriber.id().as_uuid()))?;
+
+        let latest = sqlx::query_scalar!(
+            r#"SELECT id FROM subscriptions
+            WHERE subscriber_id = $1
+            ORDER BY subscribed_at DESC, id DESC
+            LIMIT 1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the latest subscription of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        if latest != expected_latest.map(|id| id.as_uuid()) {
+            return Err(SubscribeError::Duplicate {
+                email: subscriber.email().clone(),
+            });
+        }
 
         // A returning Subscriber keeps their id; the name they gave this time replaces the old one.
         sqlx::query!(

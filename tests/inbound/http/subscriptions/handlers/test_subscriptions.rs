@@ -125,3 +125,30 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
         (410, 200)
     );
 }
+
+#[tokio::test]
+async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
+    let test_app = spawn_app().await;
+    let address = test_app.get_address();
+    let pool = test_app.get_test_db().pool();
+    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    sqlx::query("UPDATE subscriptions SET subscribed_at = subscribed_at - interval '25 hours'")
+        .execute(&pool)
+        .await
+        .expect("Failed to backdate the subscription.");
+
+    // A double-clicked form: both requests see the Expired Subscription as the latest.
+    let (first, second) = tokio::join!(
+        post_subscribe(&address, VALID_BODY),
+        post_subscribe(&address, VALID_BODY)
+    );
+
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let subscriptions: i64 = sqlx::query_scalar("SELECT count(*) FROM subscriptions")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to count subscriptions.");
+    assert_eq!(subscriptions, 2);
+}
