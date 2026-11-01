@@ -15,7 +15,7 @@ A person known to the Newsletter by their Email Address and Subscriber Name. A S
 _Avoid_: user, member, reader, contact, customer
 
 **Subscriber Name**:
-The name a Subscriber gives when subscribing, used to address them.
+The name a Subscriber gave the last time they subscribed, used to address them.
 _Avoid_: subscription name, username, display name
 
 **Email Address**:
@@ -87,7 +87,7 @@ _Avoid_: conflict, already exists
 - The **Newsletter** has many **Subscribers**.
 - A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription**.
 - A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
-- Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too.
+- Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. If they give a different **Subscriber Name**, the new one replaces the old.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
 
 ## Example dialogue
@@ -100,7 +100,3 @@ _Avoid_: conflict, already exists
 >
 > **Dev:** "Ursula never clicked her link and subscribed again two days later. Duplicate Subscription?"
 > **Domain expert:** "No. Her first Subscription Expired after 24 hours, so she has no Current Subscription. She gets a new Pending one, and she's still the same Subscriber."
-
-## Flagged ambiguities
-
-- When a returning **Subscriber** gives a different **Subscriber Name**, does the new name replace the old one?
