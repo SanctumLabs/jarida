@@ -25,6 +25,13 @@ macro_rules! define_id {
                 Self::new()
             }
         }
+
+        /// An existing identity, rebuilt from storage.
+        impl From<Uuid> for $name {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
     };
 }
 

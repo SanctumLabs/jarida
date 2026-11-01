@@ -21,6 +21,11 @@ impl Subscriber {
         Self { id, name, email }
     }
 
+    /// A returning Subscriber who gives a different Subscriber Name is addressed by the new one.
+    pub fn change_name(&mut self, name: SubscriberName) {
+        self.name = name;
+    }
+
     pub fn id(&self) -> &SubscriberId {
         &self.id
     }

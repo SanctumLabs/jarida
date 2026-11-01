@@ -7,4 +7,6 @@ pub struct AppSettings {
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub port: u16,
     pub host: String,
+    /// Where clients reach the application, used to build links such as the confirmation link.
+    pub base_url: String,
 }

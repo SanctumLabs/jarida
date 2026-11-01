@@ -8,6 +8,7 @@ use crate::inbound::http::subscriptions::handlers::subscribe::subscribe_request_
 };
 use actix_web::http::StatusCode;
 use actix_web::web;
+use chrono::Utc;
 
 impl From<ParseSubscribeHttpRequestError> for ApiError {
     fn from(e: ParseSubscribeHttpRequestError) -> Self {
@@ -18,7 +19,18 @@ impl From<ParseSubscribeHttpRequestError> for ApiError {
 impl From<SubscribeError> for ApiError {
     fn from(e: SubscribeError) -> Self {
         match e {
-            SubscribeError::Duplicate { .. } => Self::Conflict(e.to_string()),
+            SubscribeError::Duplicate { .. } | SubscribeError::ChangedConcurrently { .. } => {
+                Self::Conflict(e.to_string())
+            }
+            SubscribeError::TooManyConfirmationRequests { retry_at, .. } => {
+                // Round up, so a client that waits exactly this long is allowed.
+                let wait = retry_at - Utc::now();
+                let seconds = (wait.num_milliseconds().max(0) as u64).div_ceil(1000);
+                Self::TooManyRequests {
+                    message: e.to_string(),
+                    retry_after_seconds: seconds,
+                }
+            }
             SubscribeError::Unknown(cause) => cause.into(),
         }
     }
@@ -41,6 +53,7 @@ pub async fn subscribe<S: SubscriptionServicePort>(
 mod tests {
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
     use crate::domain::newsletter::ports::dto::subscribe_request::{
         SubscribeError, SubscribeRequest,
     };
@@ -48,12 +61,14 @@ mod tests {
     use crate::inbound::http::api::ApiV1;
     use actix_web::{App, test, web};
     use anyhow::anyhow;
+    use chrono::{TimeDelta, Utc};
 
     /// Stub adapter for [SubscriptionServicePort] that answers every request the same way.
     #[derive(Debug, Clone)]
     enum StubService {
         Subscribes,
         Duplicate,
+        TooManyConfirmationRequests,
         Fails,
     }
 
@@ -67,8 +82,18 @@ mod tests {
                 StubService::Duplicate => Err(SubscribeError::Duplicate {
                     email: req.email().clone(),
                 }),
+                StubService::TooManyConfirmationRequests => {
+                    Err(SubscribeError::TooManyConfirmationRequests {
+                        email: req.email().clone(),
+                        retry_at: Utc::now() + TimeDelta::seconds(120),
+                    })
+                }
                 StubService::Fails => Err(anyhow!("connection refused").into()),
             }
+        }
+
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+            unimplemented!("the subscribe handler never confirms")
         }
     }
 
@@ -102,6 +127,34 @@ mod tests {
     async fn a_duplicate_subscription_returns_409() {
         let (status, _) = post_subscribe(StubService::Duplicate, VALID_BODY).await;
         assert_eq!(status, 409);
+    }
+
+    #[actix_web::test]
+    async fn too_many_confirmation_requests_returns_429_with_retry_after() {
+        let app = test::init_service(App::new().service(ApiV1::scope(web::Data::new(
+            StubService::TooManyConfirmationRequests,
+        ))))
+        .await;
+        let request = test::TestRequest::post()
+            .uri("/api/v1/subscriptions")
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(VALID_BODY)
+            .to_request();
+
+        let response = test::call_service(&app, request).await;
+
+        assert_eq!(response.status().as_u16(), 429);
+        let retry_after: u64 = response
+            .headers()
+            .get("Retry-After")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((119..=120).contains(&retry_after), "{retry_after}");
+        let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
+        assert!(body.contains("too many confirmation requests"), "{body}");
     }
 
     #[actix_web::test]

@@ -1,13 +1,26 @@
+use crate::domain::newsletter::entities::id::{SubscriberId, SubscriptionId};
+use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
+use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
+use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::email::EmailAddress;
+use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use anyhow::{Context, anyhow};
+use chrono::{DateTime, Utc};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 /// A PostgreSQL-backed implementation of the [`SubscriptionDatastorePort`] trait.
 ///
-/// A [`Subscription`] is stored across two tables: its Subscriber in `subscribers` and the
-/// Subscription itself in `subscriptions`. Writes to both happen in one transaction.
+/// A [`Subscription`] is stored across three tables: its Subscriber in `subscribers`, the
+/// Subscription itself in `subscriptions`, and its Confirmation Token in `subscription_tokens`.
+/// Writes happen in one transaction. A Subscriber has one row however many Subscriptions they
+/// have had, and a Subscription has one token per Confirmation Request: the newest token's
+/// `created_at` is when its latest Confirmation Request went out.
 #[derive(Debug, Clone)]
 pub struct SubscriptionDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -22,30 +35,78 @@ impl SubscriptionDatastore {
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
     }
-}
 
-impl SubscriptionDatastorePort for SubscriptionDatastore {
-    async fn insert_subscription(&self, subscription: &Subscription) -> Result<(), SubscribeError> {
-        let subscriber = subscription.subscriber();
-
-        let mut tx = self
-            .client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")?;
-
+    /// Locks a returning Subscriber's row until `tx` ends, so concurrent Subscribes for them run
+    /// one at a time, then reads their latest Subscription's id and status and how many
+    /// Confirmation Requests they have been sent. A new Subscriber has no row to lock; a
+    /// concurrent insert of them fails on the unique email instead.
+    async fn lock_and_read(
+        tx: &mut Transaction<'_, Postgres>,
+        subscriber: &Subscriber,
+    ) -> Result<(Option<(Uuid, String)>, usize), anyhow::Error> {
         sqlx::query!(
-            r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)"#,
+            r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock subscriber {}", subscriber.id().as_uuid()))?;
+
+        let latest = sqlx::query!(
+            r#"SELECT id, status FROM subscriptions
+            WHERE subscriber_id = $1
+            ORDER BY subscribed_at DESC, id DESC
+            LIMIT 1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the latest subscription of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        let sent = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            WHERE s.subscriber_id = $1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to count the confirmation requests of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        Ok((
+            latest.map(|row| (row.id, row.status)),
+            usize::try_from(sent).context("negative confirmation request count")?,
+        ))
+    }
+
+    /// Inserts a new Subscriber, or gives a returning one (same id) the name they gave this time.
+    async fn save_subscriber(
+        tx: &mut Transaction<'_, Postgres>,
+        subscriber: &Subscriber,
+    ) -> Result<(), SubscribeError> {
+        sqlx::query!(
+            r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)
+            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = now()"#,
             subscriber.id().as_uuid(),
             subscriber.name().as_ref(),
             subscriber.email().as_ref(),
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| {
             if is_unique_constraint_violation(&e) {
-                SubscribeError::Duplicate {
+                // Another Subscribe created a Subscriber with this Email Address since we looked.
+                SubscribeError::ChangedConcurrently {
                     email: subscriber.email().clone(),
                 }
             } else {
@@ -57,6 +118,143 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                     .into()
             }
         })?;
+        Ok(())
+    }
+
+    /// Stores `token` for `subscription`, issued with its latest Confirmation Request.
+    async fn save_token(
+        tx: &mut Transaction<'_, Postgres>,
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+    ) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"INSERT INTO subscription_tokens(token, subscription_id, created_at) VALUES ($1, $2, $3)"#,
+            token.as_ref(),
+            subscription.id().as_uuid(),
+            subscription.confirmation_requested_at(),
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to save a confirmation token of subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+impl SubscriptionDatastorePort for SubscriptionDatastore {
+    async fn find_subscriber(
+        &self,
+        email: &EmailAddress,
+    ) -> Result<Option<Subscriber>, SubscribeError> {
+        let row = sqlx::query!(
+            r#"SELECT id, name, email FROM subscribers WHERE email = $1"#,
+            email.as_ref(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a subscriber by email address")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("subscriber {} is stored with invalid data", row.id);
+        Ok(Some(Subscriber::restore(
+            SubscriberId::from(row.id),
+            SubscriberName::new(&row.name).with_context(context)?,
+            EmailAddress::new(&row.email).with_context(context)?,
+        )))
+    }
+
+    async fn find_latest_subscription(
+        &self,
+        subscriber: &Subscriber,
+    ) -> Result<Option<Subscription>, SubscribeError> {
+        let row = sqlx::query!(
+            r#"SELECT s.id, s.status, s.subscribed_at,
+                COALESCE(
+                    (SELECT max(t.created_at) FROM subscription_tokens t WHERE t.subscription_id = s.id),
+                    s.subscribed_at
+                ) AS "confirmation_requested_at!"
+            FROM subscriptions s
+            WHERE s.subscriber_id = $1
+            ORDER BY s.subscribed_at DESC, s.id DESC
+            LIMIT 1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the latest subscription of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        Ok(Some(Subscription::restore(
+            SubscriptionId::from(row.id),
+            subscriber.clone(),
+            SubscriptionStatus::try_from(row.status.as_str())
+                .with_context(|| format!("subscription {} is stored with invalid data", row.id))?,
+            row.subscribed_at,
+            row.confirmation_requested_at,
+        )))
+    }
+
+    async fn find_confirmation_requests(
+        &self,
+        subscriber: &Subscriber,
+    ) -> Result<Vec<DateTime<Utc>>, SubscribeError> {
+        let sent = sqlx::query_scalar!(
+            r#"SELECT t.created_at FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            WHERE s.subscriber_id = $1
+            ORDER BY t.created_at"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the confirmation requests of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        Ok(sent)
+    }
+
+    async fn insert_subscription(
+        &self,
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+        expected_requests: usize,
+    ) -> Result<(), SubscribeError> {
+        let subscriber = subscription.subscriber();
+
+        let mut tx = self
+            .client
+            .pool()
+            .begin()
+            .await
+            .context("failed to start a transaction")?;
+
+        let (_, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        if sent != expected_requests {
+            return Err(SubscribeError::ChangedConcurrently {
+                email: subscriber.email().clone(),
+            });
+        }
+
+        Self::save_subscriber(&mut tx, subscriber).await?;
 
         sqlx::query!(
             r#"INSERT INTO subscriptions(id, subscriber_id, status, subscribed_at) VALUES ($1, $2, $3, $4)"#,
@@ -69,9 +267,107 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         .await
         .with_context(|| format!("failed to save subscription {}", subscription.id().as_uuid()))?;
 
+        Self::save_token(&mut tx, subscription, token).await?;
+
         tx.commit()
             .await
             .context("failed to commit the subscription")?;
+
+        Ok(())
+    }
+
+    async fn renew_confirmation_request(
+        &self,
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+        expected_requests: usize,
+    ) -> Result<(), SubscribeError> {
+        let subscriber = subscription.subscriber();
+
+        let mut tx = self
+            .client
+            .pool()
+            .begin()
+            .await
+            .context("failed to start a transaction")?;
+
+        let (latest, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        let pending = SubscriptionStatus::Pending.as_str();
+        if latest.as_ref().map(|(id, status)| (*id, status.as_str()))
+            != Some((subscription.id().as_uuid(), pending))
+            || sent != expected_requests
+        {
+            return Err(SubscribeError::ChangedConcurrently {
+                email: subscriber.email().clone(),
+            });
+        }
+
+        Self::save_subscriber(&mut tx, subscriber).await?;
+        Self::save_token(&mut tx, subscription, token).await?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the confirmation request")?;
+
+        Ok(())
+    }
+
+    async fn find_subscription_by_token(
+        &self,
+        token: &ConfirmationToken,
+    ) -> Result<Option<Subscription>, ConfirmError> {
+        let row = sqlx::query!(
+            r#"SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email,
+                (SELECT max(l.created_at) FROM subscription_tokens l WHERE l.subscription_id = s.id)
+                    AS "confirmation_requested_at!"
+            FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            JOIN subscribers b ON b.id = s.subscriber_id
+            WHERE t.token = $1"#,
+            token.as_ref(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a confirmation token")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("subscription {} is stored with invalid data", row.id);
+        let subscriber = Subscriber::restore(
+            SubscriberId::from(row.subscriber_id),
+            SubscriberName::new(&row.name).with_context(context)?,
+            EmailAddress::new(&row.email).with_context(context)?,
+        );
+        let subscription = Subscription::restore(
+            SubscriptionId::from(row.id),
+            subscriber,
+            SubscriptionStatus::try_from(row.status.as_str()).with_context(context)?,
+            row.subscribed_at,
+            row.confirmation_requested_at,
+        );
+
+        Ok(Some(subscription))
+    }
+
+    async fn update_subscription_status(
+        &self,
+        subscription: &Subscription,
+    ) -> Result<(), ConfirmError> {
+        sqlx::query!(
+            r#"UPDATE subscriptions SET status = $1, updated_at = now() WHERE id = $2"#,
+            subscription.status().as_str(),
+            subscription.id().as_uuid(),
+        )
+        .execute(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to update the status of subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
 
         Ok(())
     }

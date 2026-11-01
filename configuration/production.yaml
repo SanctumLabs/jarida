@@ -1,5 +1,6 @@
 application:
   host: 0.0.0.0
+  base_url: "https://example.com"
 
 database:
   require_ssl: true
@@ -15,6 +16,13 @@ redis:
   pool_size: 20
   timeout_seconds: 5
   default_ttl: 7200
+
+# Set the API key with APP_EMAIL__RESEND__API_KEY.
+email:
+  provider: resend
+  resend:
+    base_url: "https://api.resend.com"
+    timeout_milliseconds: 10000
 
 cors:
   allowed_origins:

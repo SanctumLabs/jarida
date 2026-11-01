@@ -12,7 +12,7 @@ Each module under `src/lib/` has one job, and dependencies point inward to `doma
 
 - `domain/<context>/`: entities, value objects, port traits (`ports/`), and the service that implements the service port. Domain rules live here: the service builds entities (identity, status, timestamps) and the datastore only stores them. It depends only on std, `chrono`, `uuid`, `thiserror`, `anyhow` and validation crates. It never depends on actix or sqlx.
 - `inbound/http/`: actix adapters. Handlers are generic over a service port (`subscribe<S: SubscriptionServicePort>`), parse DTOs into domain requests, and call the port.
-- `outbound/`: sqlx adapters that implement the datastore ports, plus the clients they use.
+- `outbound/`: sqlx adapters that implement the datastore ports, plus the clients they use, and the email adapters (`outbound/email/`) that implement `EmailSenderPort`.
 - `app/`: configuration and the composition root (`application.rs`), the one place where concrete adapters are built and named.
 
 ## Request path conventions
