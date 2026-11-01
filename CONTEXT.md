@@ -44,14 +44,26 @@ _Avoid_: unconfirmed, inactive, new
 A Subscription whose Subscriber has proved they own the Email Address. Only Confirmed Subscriptions receive the Newsletter.
 _Avoid_: active, verified, enabled
 
+**Confirmation Window**:
+How long a Pending Subscription can wait to be Confirmed. It is configurable; the default is 24 hours.
+_Avoid_: timeout, TTL, grace period
+
+**Expired**:
+A Pending Subscription whose Confirmation Window has passed. It can no longer be Confirmed.
+_Avoid_: invalid, stale, lapsed
+
+**Current Subscription**:
+A Subscriber's Subscription that is Confirmed, or Pending and not yet Expired. A Subscriber has at most one.
+_Avoid_: active subscription, live subscription
+
 **Subscribed At**:
-The moment a Subscription was requested, when it became Pending.
+The moment a Subscription was requested, when it became Pending. Its Confirmation Window starts here.
 _Avoid_: created at, join date
 
 ### Actions and outcomes
 
 **Subscribe**:
-To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding creates a Pending Subscription.
+To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding creates a new Pending Subscription, for a new Subscriber or for the existing Subscriber with that Email Address.
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:
@@ -67,14 +79,15 @@ An Admin ending a Subscription. The Subscriber did not necessarily ask for it.
 _Avoid_: ban, delete, unsubscribe (when an Admin did it)
 
 **Duplicate Subscription**:
-An attempt to subscribe with an Email Address that already belongs to a Subscriber. It is refused, never merged.
+An attempt to Subscribe with an Email Address whose Subscriber already has a Current Subscription. It is refused, never merged.
 _Avoid_: conflict, already exists
 
 ## Relationships
 
 - The **Newsletter** has many **Subscribers**.
-- A **Subscriber** holds at most one **Subscription**.
-- A **Subscription** starts **Pending**, becomes **Confirmed** when the Subscriber **Confirms**, and ends by **Unsubscribe** or **Removal**.
+- A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription**.
+- A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
+- Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
 
 ## Example dialogue
@@ -84,8 +97,10 @@ _Avoid_: conflict, already exists
 >
 > **Dev:** "An Admin took Ursula off the Newsletter. Is that an Unsubscribe?"
 > **Domain expert:** "No, that's a Removal. Only Ursula can Unsubscribe."
+>
+> **Dev:** "Ursula never clicked her link and subscribed again two days later. Duplicate Subscription?"
+> **Domain expert:** "No. Her first Subscription Expired after 24 hours, so she has no Current Subscription. She gets a new Pending one, and she's still the same Subscriber."
 
 ## Flagged ambiguities
 
-- After an **Unsubscribe** or **Removal**, can the same **Subscriber** **Subscribe** again, and does that make a new **Subscription** or resume the old one? Is a **Removed** Subscriber allowed back at all?
-- Does a **Pending** **Subscription** expire if it is never **Confirmed**?
+- When a returning **Subscriber** gives a different **Subscriber Name**, does the new name replace the old one?
