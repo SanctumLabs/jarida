@@ -1,5 +1,5 @@
 use crate::inbound::http::responses::api_response_body::ApiResponseBody;
-use actix_web::http::StatusCode;
+use actix_web::http::{StatusCode, header};
 use actix_web::{HttpResponse, ResponseError};
 use thiserror::Error;
 
@@ -19,6 +19,13 @@ pub enum ApiError {
     #[error("{0}")]
     Gone(String),
 
+    /// Sent with a `Retry-After` header saying how many seconds to wait.
+    #[error("{message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_seconds: u64,
+    },
+
     /// The message is logged but never sent to the client.
     #[error("{0}")]
     InternalServerError(String),
@@ -37,6 +44,7 @@ impl ResponseError for ApiError {
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Gone(_) => StatusCode::GONE,
+            ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -51,9 +59,18 @@ impl ResponseError for ApiError {
             ApiError::BadRequest(message)
             | ApiError::Conflict(message)
             | ApiError::NotFound(message)
-            | ApiError::Gone(message) => message.clone(),
+            | ApiError::Gone(message)
+            | ApiError::TooManyRequests { message, .. } => message.clone(),
         };
 
-        HttpResponse::build(status).json(ApiResponseBody::new_error(status, message))
+        let mut response = HttpResponse::build(status);
+        if let ApiError::TooManyRequests {
+            retry_after_seconds,
+            ..
+        } = self
+        {
+            response.insert_header((header::RETRY_AFTER, retry_after_seconds.to_string()));
+        }
+        response.json(ApiResponseBody::new_error(status, message))
     }
 }

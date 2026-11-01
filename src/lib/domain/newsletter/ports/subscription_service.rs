@@ -17,6 +17,8 @@ pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
     ///
     /// - [SubscribeError::Duplicate] if the Subscriber with the Email Address already has a
     ///   Confirmed Subscription.
+    /// - [SubscribeError::TooManyConfirmationRequests] if the Subscriber has been sent as many
+    ///   Confirmation Requests as the Confirmation Request Limit allows.
     fn subscribe(
         &self,
         req: &SubscribeRequest,

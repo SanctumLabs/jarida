@@ -207,3 +207,45 @@ async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
     .expect("Failed to count confirmation tokens.");
     assert_eq!(new_tokens, 2);
 }
+
+#[tokio::test]
+async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_period_passes() {
+    let test_app = spawn_app().await;
+    let address = test_app.get_address();
+    let pool = test_app.get_test_db().pool();
+    // The default limit is 3 Confirmation Requests an hour.
+    for _ in 0..3 {
+        assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    }
+
+    let refused = reqwest::Client::new()
+        .post(format!("{address}/api/v1/subscriptions"))
+        .header("Content-Type", "application/json")
+        .body(VALID_BODY)
+        .send()
+        .await
+        .expect("Failed to execute request.");
+
+    assert_eq!(refused.status().as_u16(), 429);
+    let retry_after: u64 = refused
+        .headers()
+        .get("Retry-After")
+        .expect("No Retry-After header.")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((3590..=3600).contains(&retry_after), "{retry_after}");
+    let tokens: i64 = sqlx::query_scalar("SELECT count(*) FROM subscription_tokens")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to count confirmation tokens.");
+    assert_eq!(tokens, 3);
+
+    // An hour later the earlier Confirmation Requests no longer count.
+    sqlx::query("UPDATE subscription_tokens SET created_at = created_at - interval '61 minutes'")
+        .execute(&pool)
+        .await
+        .expect("Failed to backdate the confirmation requests.");
+    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+}

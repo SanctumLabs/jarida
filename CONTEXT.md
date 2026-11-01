@@ -68,6 +68,10 @@ _Avoid_: verification code, activation key, confirmation link (the link only car
 The message sent to a Subscriber's Email Address each time they Subscribe, carrying a new Confirmation Token for their Pending Subscription. It is the only thing a Pending Subscription receives. Every Confirmation Request restarts the Confirmation Window, and the tokens from earlier ones keep working.
 _Avoid_: welcome email, verification email, invite
 
+**Confirmation Request Limit**:
+How many Confirmation Requests a Subscriber can be sent within a rolling period, however many times they Subscribe and whatever Subscriber Name they give. Subscribing past it is refused until enough earlier requests leave the period. It is configurable; the default is 3 an hour.
+_Avoid_: rate limit, throttle, quota
+
 ### Actions and outcomes
 
 **Subscribe**:
@@ -100,7 +104,7 @@ _Avoid_: conflict, already exists
 - A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription**.
 - A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
 - Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. If they give a different **Subscriber Name**, the new one replaces the old.
-- Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again.
+- Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again. The **Confirmation Request Limit** caps how often.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
 
@@ -117,7 +121,3 @@ _Avoid_: conflict, already exists
 >
 > **Dev:** "Ursula subscribed an hour ago, but the email never arrived, so she subscribed again. Duplicate Subscription?"
 > **Domain expert:** "No. It's the same Pending Subscription; she gets another Confirmation Request, and her Confirmation Window starts again from it."
-
-## Flagged ambiguities
-
-- Should repeated **Subscribes** be limited, so nobody can flood an **Email Address** with **Confirmation Requests**?

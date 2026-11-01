@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.created_at FROM subscription_tokens t\n            JOIN subscriptions s ON s.id = t.subscription_id\n            WHERE s.subscriber_id = $1\n            ORDER BY t.created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "subscription_tokens",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "84ba695a665bc85d31cbe46151869134dc34210de2b3a7cfce51b4fd6f9c7edf"
+}

@@ -52,3 +52,6 @@ email:
 subscriptions:
   # How long a Pending Subscription can wait to be Confirmed before it is Expired.
   confirmation_window_hours: 24
+  # At most this many Confirmation Requests per Subscriber in any rolling period of this length.
+  confirmation_requests_per_period: 3
+  confirmation_request_period_minutes: 60

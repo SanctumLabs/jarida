@@ -10,6 +10,7 @@ use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use anyhow::{Context, anyhow};
+use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -36,12 +37,13 @@ impl SubscriptionDatastore {
     }
 
     /// Locks a returning Subscriber's row until `tx` ends, so concurrent Subscribes for them run
-    /// one at a time, then reads their latest Subscription's id and status. A new Subscriber has
-    /// no row to lock; a concurrent insert of them fails on the unique email instead.
-    async fn lock_and_read_latest(
+    /// one at a time, then reads their latest Subscription's id and status and how many
+    /// Confirmation Requests they have been sent. A new Subscriber has no row to lock; a
+    /// concurrent insert of them fails on the unique email instead.
+    async fn lock_and_read(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
-    ) -> Result<Option<(Uuid, String)>, anyhow::Error> {
+    ) -> Result<(Option<(Uuid, String)>, usize), anyhow::Error> {
         sqlx::query!(
             r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
             subscriber.id().as_uuid(),
@@ -66,7 +68,25 @@ impl SubscriptionDatastore {
             )
         })?;
 
-        Ok(latest.map(|row| (row.id, row.status)))
+        let sent = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            WHERE s.subscriber_id = $1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to count the confirmation requests of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        Ok((
+            latest.map(|row| (row.id, row.status)),
+            usize::try_from(sent).context("negative confirmation request count")?,
+        ))
     }
 
     /// Inserts a new Subscriber, or gives a returning one (same id) the name they gave this time.
@@ -189,11 +209,34 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         )))
     }
 
+    async fn find_confirmation_requests(
+        &self,
+        subscriber: &Subscriber,
+    ) -> Result<Vec<DateTime<Utc>>, SubscribeError> {
+        let sent = sqlx::query_scalar!(
+            r#"SELECT t.created_at FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            WHERE s.subscriber_id = $1
+            ORDER BY t.created_at"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the confirmation requests of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        Ok(sent)
+    }
+
     async fn insert_subscription(
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
-        expected_latest: Option<SubscriptionId>,
+        expected_requests: usize,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -204,8 +247,8 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
-        let latest = Self::lock_and_read_latest(&mut tx, subscriber).await?;
-        if latest.map(|(id, _)| id) != expected_latest.map(|id| id.as_uuid()) {
+        let (_, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        if sent != expected_requests {
             return Err(SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),
             });
@@ -237,6 +280,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
+        expected_requests: usize,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -247,10 +291,11 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
-        let latest = Self::lock_and_read_latest(&mut tx, subscriber).await?;
+        let (latest, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
         let pending = SubscriptionStatus::Pending.as_str();
         if latest.as_ref().map(|(id, status)| (*id, status.as_str()))
             != Some((subscription.id().as_uuid(), pending))
+            || sent != expected_requests
         {
             return Err(SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),
