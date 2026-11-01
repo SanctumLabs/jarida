@@ -1,13 +1,16 @@
-use crate::app::config::email_settings::EmailProvider;
+use crate::app::config::email_settings::{EmailProvider, EmailSettings};
 use crate::app::config::settings::Settings;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
+use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
+use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use actix_web::{App, HttpServer, dev::Server, web};
 use std::net::TcpListener;
+use std::time::Duration;
 // use tracing_actix_web::TracingLogger;
 
 pub struct Application {
@@ -61,9 +64,8 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let subscription_datastore = SubscriptionDatastore::new(postgres_client);
-    let email_sender = match configuration.email.provider {
-        EmailProvider::Log => LogEmailSender::new(configuration.application.base_url.clone()),
-    };
+    let email_sender = email_sender(&configuration.email, &configuration.application.base_url)
+        .map_err(std::io::Error::other)?;
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
@@ -90,4 +92,32 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     .run();
 
     Ok(server)
+}
+
+/// Builds the [`EmailSender`] for the configured `email.provider`.
+///
+/// # Errors
+/// Returns an error if the provider is `resend` but `email.resend` is missing, or if its HTTP
+/// client cannot be built.
+fn email_sender(
+    settings: &EmailSettings,
+    app_base_url: &str,
+) -> Result<EmailSender, anyhow::Error> {
+    match settings.provider {
+        EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
+            app_base_url.to_string(),
+        ))),
+        EmailProvider::Resend => {
+            let resend = settings.resend.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("email.provider is resend but email.resend is not set")
+            })?;
+            Ok(EmailSender::Resend(ResendEmailSender::new(
+                resend.base_url.clone(),
+                resend.api_key.clone(),
+                settings.sender.clone(),
+                app_base_url.to_string(),
+                Duration::from_millis(resend.timeout_milliseconds),
+            )?))
+        }
+    }
 }

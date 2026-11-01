@@ -44,6 +44,7 @@ cors:
   supports_credentials: false
   max_age: 3600
 
-# Only `log` exists until a real email provider is chosen: messages are logged, not sent.
+# `log` writes messages to the log instead of sending them; `resend` sends them through Resend.
 email:
   provider: log
+  sender: "Jarida <newsletter@example.com>"

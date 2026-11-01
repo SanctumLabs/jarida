@@ -66,9 +66,13 @@ _Avoid_: register, sign up, create subscription, opt in
 To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing.
 _Avoid_: verify, activate, validate
 
+**Expiry**:
+A Pending Subscription that is never Confirmed expires: it and its Subscriber are dropped, so the Email Address can Subscribe again. A Confirmed Subscription never expires.
+_Avoid_: timeout, cleanup, purge, Removal (an Admin did not act)
+
 **Unknown Token**:
-A Confirmation Token that was never given to any Subscription. Confirming with one is refused.
-_Avoid_: invalid token (a malformed token is not even a Confirmation Token), expired token
+A Confirmation Token that belongs to no Subscription, because it was never given or because its Subscription expired. Confirming with one is refused.
+_Avoid_: invalid token (a malformed token is not even a Confirmation Token)
 
 **Unsubscribe**:
 The Subscriber's own choice to end their Subscription.
@@ -86,7 +90,7 @@ _Avoid_: conflict, already exists
 
 - The **Newsletter** has many **Subscribers**.
 - A **Subscriber** holds at most one **Subscription**.
-- A **Subscription** starts **Pending**, becomes **Confirmed** when the Subscriber **Confirms**, and ends by **Unsubscribe** or **Removal**.
+- A **Subscription** starts **Pending**, becomes **Confirmed** when the Subscriber **Confirms**, and ends by **Unsubscribe** or **Removal**. A **Pending** one can also end by **Expiry**.
 - **Subscribing** sends one **Confirmation Request**, carrying the **Confirmation Token** of the new **Pending** **Subscription**.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed**, so presenting it again is not an **Unknown Token**.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
@@ -102,5 +106,5 @@ _Avoid_: conflict, already exists
 ## Flagged ambiguities
 
 - After an **Unsubscribe** or **Removal**, can the same **Subscriber** **Subscribe** again, and does that make a new **Subscription** or resume the old one? Is a **Removed** Subscriber allowed back at all?
-- Does a **Pending** **Subscription** expire if it is never **Confirmed**? If so, does its **Confirmation Token** stop working at the same moment, and what does a Subscriber who presents it then see?
+- How long does a **Pending** **Subscription** have to be **Confirmed** before **Expiry**? Should a Subscriber who presents the **Confirmation Token** of an expired Subscription be told it expired, rather than that it is an **Unknown Token**?
 - Can a **Pending** Subscriber ask for another **Confirmation Request** (for example after losing the first), and does that replace the **Confirmation Token** or add a second one?
