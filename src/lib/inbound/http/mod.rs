@@ -1,3 +1,4 @@
 pub mod api;
 pub mod monitoring;
-pub mod newsletter;
+mod responses;
+pub mod subscriptions;

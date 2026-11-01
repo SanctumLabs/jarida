@@ -1,17 +1,16 @@
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
-use secrecy::{SecretString, ExposeSecret};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgSslMode;
-
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct DatabaseSettings {
     pub username: String,
     pub password: SecretString,
-    #[serde(deserialize_with= "deserialize_number_from_string")]
-    pub host: String,
+    #[serde(deserialize_with = "deserialize_number_from_string")]
     pub port: u16,
+    pub host: String,
     pub database_name: String,
     /// If true, forces an SSL connection; otherwise, attempts it but allows fallback.
     pub require_ssl: bool,

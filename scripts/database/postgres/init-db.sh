@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+# Creates the database inside the Postgres container.
+#
+# Docker's official postgres image runs every executable script placed in
+# /docker-entrypoint-initdb.d/ exactly once, on first boot, while the data
+# directory is still empty. The database will be created and owned by POSTGRES_USER.
+#
+# Re-provisioning: because init scripts only run on an empty data volume, run
+# `docker compose down -v` (or `make docker.reset`) to wipe the volume and re-create
+# the databases from scratch.
+
+set -x
+set -eo pipefail
+
+# Check if a custom user has been set, otherwise default to 'postgres'
+DATABASE_USER="${POSTGRES_USER:=postgres}"
+# Check if a custom password has been set, otherwise default to 'password'
+DATABASE_PASSWORD="${POSTGRES_PASSWORD:=password}"
+# Check if a custom database name has been set, otherwise default to 'jaridadb'
+DATABASE_NAME="${POSTGRES_DB:=jaridadb}"
+# Check if a custom port has been set, otherwise default to '5432'
+DATABASE_PORT="${POSTGRES_PORT:=5432}"
+# Check if a custom host has been set, otherwise default to 'localhost'
+DATABASE_HOST="${POSTGRES_HOST:=localhost}”

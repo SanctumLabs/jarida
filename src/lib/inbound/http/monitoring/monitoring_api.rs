@@ -1,6 +1,6 @@
-use actix_web::{web, Scope};
-use actix_web::web::{get};
-use crate::inbound::http::monitoring::handlers::{health_check,liveness_check};
+use crate::inbound::http::monitoring::handlers::{health_check, liveness_check};
+use actix_web::web::get;
+use actix_web::{Scope, web};
 
 pub struct MonitoringApi;
 

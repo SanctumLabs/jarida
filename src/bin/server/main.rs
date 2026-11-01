@@ -1,5 +1,5 @@
-use newsletter_lib::app::application::Application;
-use newsletter_lib::app::config::settings::get_configuration;
+use jarida_lib::app::application::Application;
+use jarida_lib::app::config::settings::get_configuration;
 
 #[tokio::main]
 async fn main() -> Result<(), std::io::Error> {

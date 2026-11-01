@@ -2,13 +2,12 @@
 pub enum Environment {
     Local,
     Docker,
-    Production
-
+    Production,
 }
 
 impl Environment {
     /// Returns the environment name as a string slice.
-    pub fn as_str(&self) -> &'static str{
+    pub fn as_str(&self) -> &'static str {
         match self {
             Environment::Local => "local",
             Environment::Docker => "docker",
@@ -29,7 +28,7 @@ impl TryFrom<String> for Environment {
                 "{} is not a supported environment. \
                 Use either 'local', 'docker' or 'production'.",
                 other
-            ))
+            )),
         }
     }
 }

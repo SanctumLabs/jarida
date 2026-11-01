@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage build for the events-service server.
+# Multi-stage build for the jarida-service server.
 #
 #   chef     -> base with the Rust toolchain and cargo-chef
 #   planner  -> computes a dependency "recipe" from the manifests only
 #   builder  -> compiles dependencies from the recipe (cached layer), then the app
-#   runtime  -> distroless image holding just the binary, running as non-root
+#   runtime  -> distroless image holding the binary and its configuration, running as non-root
 #
 # Dependencies only rebuild when Cargo.toml / Cargo.lock change, not on every source edit.
 #
@@ -30,15 +30,15 @@ RUN cargo chef prepare --recipe-path recipe.json
 # ---------------------------------------------------------------------------------------------
 FROM chef AS builder
 
-# pq-sys (bundled libpq) and openssl-sys (vendored OpenSSL) compile C from source, so the build
-# needs make and a full perl. Neither ends up in the runtime image: both libraries link statically.
+# sqlx's native-tls backend links the system OpenSSL through openssl-sys, which needs pkg-config and
+# the libssl-dev headers to build. The runtime image provides the matching libssl3 shared library.
 # Unpinned on purpose (DL3008): this stage is discarded, and pinned Debian versions break on point releases.
 # hadolint ignore=DL3008
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update \
-    && apt-get install -y --no-install-recommends make perl pkg-config
+    && apt-get install -y --no-install-recommends make perl pkg-config libssl-dev
 
 # Smaller binary. Set here rather than in Cargo.toml so local release builds stay unchanged.
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
@@ -49,11 +49,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     cargo chef cook --release --locked --recipe-path recipe.json
 
+# sqlx checks `query!` SQL at compile time. There is no database here, so it reads the query
+# metadata committed in .sqlx/ instead (refresh it with `make db.prepare`).
+ENV SQLX_OFFLINE=true
+
 COPY Cargo.toml Cargo.lock ./
+COPY .sqlx ./.sqlx
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release --locked --bin events_server
+    cargo build --release --locked --bin jarida_server
 
 # ---------------------------------------------------------------------------------------------
 # cc-debian12 carries glibc, libgcc and CA certificates and nothing else (no shell, no package
@@ -61,11 +66,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # newer glibc than the runtime has. The :nonroot tag runs as uid/gid 65532.
 FROM gcr.io/distroless/${DISTROLESS_VARIANT}:nonroot AS runtime
 
-COPY --from=builder /app/target/release/events_server /usr/local/bin/events_server
+# The server reads configuration/base.yaml and configuration/<APP_ENVIRONMENT>.yaml relative to
+# its working directory, then APP_* environment variables (e.g. APP_DATABASE__HOST).
+WORKDIR /app
+COPY configuration ./configuration
+COPY --from=builder /app/target/release/jarida_server /usr/local/bin/jarida_server
 
-ENV SERVER_PORT=8080 \
-    RUST_LOG=events_lib=info,tower_http=info
+ENV APP_ENVIRONMENT=production \
+    APP_APPLICATION__PORT=8080 \
+    RUST_LOG=jarida_lib=info,tower_http=info
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/events_server"]
+ENTRYPOINT ["/usr/local/bin/jarida_server"]

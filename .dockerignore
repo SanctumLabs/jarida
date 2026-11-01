@@ -1,0 +1,13 @@
+# Only Cargo.toml, Cargo.lock, .sqlx/, src/ and configuration/ are copied into the image. Keep the
+# rest out of the build context so it uploads quickly and never ships secrets.
+target/
+**/target/
+.git/
+.github/
+.claude/
+.idea/
+.env
+.env.*
+!.env.example
+docs/
+tests/
