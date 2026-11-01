@@ -60,3 +60,68 @@ async fn subscribe_returns_409_when_email_is_already_subscribed() {
         .expect("Failed to count subscribers.");
     assert_eq!(subscribers, 1);
 }
+
+#[tokio::test]
+async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name() {
+    let test_app = spawn_app().await;
+    let address = test_app.get_address();
+    let pool = test_app.get_test_db().pool();
+    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    let first_token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the first confirmation token.");
+
+    // Let the first Subscription's 24-hour Confirmation Window pass.
+    sqlx::query("UPDATE subscriptions SET subscribed_at = subscribed_at - interval '25 hours'")
+        .execute(&pool)
+        .await
+        .expect("Failed to backdate the subscription.");
+
+    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@gmail.com"}"#;
+    assert_eq!(200, post_subscribe(&address, renamed).await);
+
+    let subscribers: Vec<(String, String)> = sqlx::query_as("SELECT email, name FROM subscribers")
+        .fetch_all(&pool)
+        .await
+        .expect("Failed to fetch subscribers.");
+    assert_eq!(
+        subscribers,
+        vec![(
+            "ursula_le_guin@gmail.com".to_string(),
+            "Ursula K. Le Guin".to_string()
+        )]
+    );
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM subscriptions ORDER BY subscribed_at")
+            .fetch_all(&pool)
+            .await
+            .expect("Failed to fetch subscriptions.");
+    assert_eq!(statuses, vec!["pending", "pending"]);
+
+    // The Expired Subscription can no longer be Confirmed; the new one can.
+    let second_token: String =
+        sqlx::query_scalar("SELECT token FROM subscription_tokens WHERE token <> $1")
+            .bind(&first_token)
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to fetch the second confirmation token.");
+    let client = reqwest::Client::new();
+    let confirm = |token: String| {
+        client
+            .get(format!(
+                "{address}/api/v1/subscriptions/confirm?token={token}"
+            ))
+            .send()
+    };
+    let expired = confirm(first_token)
+        .await
+        .expect("Failed to execute request.");
+    let current = confirm(second_token)
+        .await
+        .expect("Failed to execute request.");
+    assert_eq!(
+        (expired.status().as_u16(), current.status().as_u16()),
+        (410, 200)
+    );
+}

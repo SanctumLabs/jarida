@@ -15,7 +15,8 @@ use anyhow::{Context, anyhow};
 ///
 /// A [`Subscription`] is stored across three tables: its Subscriber in `subscribers`, the
 /// Subscription itself in `subscriptions`, and its Confirmation Token in `subscription_tokens`.
-/// Writes to all three happen in one transaction.
+/// Writes to all three happen in one transaction. A Subscriber has one row however many
+/// Subscriptions they have had.
 #[derive(Debug, Clone)]
 pub struct SubscriptionDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -33,6 +34,63 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
+    async fn find_subscriber(
+        &self,
+        email: &EmailAddress,
+    ) -> Result<Option<Subscriber>, SubscribeError> {
+        let row = sqlx::query!(
+            r#"SELECT id, name, email FROM subscribers WHERE email = $1"#,
+            email.as_ref(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a subscriber by email address")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("subscriber {} is stored with invalid data", row.id);
+        Ok(Some(Subscriber::restore(
+            SubscriberId::from(row.id),
+            SubscriberName::new(&row.name).with_context(context)?,
+            EmailAddress::new(&row.email).with_context(context)?,
+        )))
+    }
+
+    async fn find_latest_subscription(
+        &self,
+        subscriber: &Subscriber,
+    ) -> Result<Option<Subscription>, SubscribeError> {
+        let row = sqlx::query!(
+            r#"SELECT id, status, subscribed_at FROM subscriptions
+            WHERE subscriber_id = $1
+            ORDER BY subscribed_at DESC
+            LIMIT 1"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to look up the latest subscription of subscriber {}",
+                subscriber.id().as_uuid()
+            )
+        })?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        Ok(Some(Subscription::restore(
+            SubscriptionId::from(row.id),
+            subscriber.clone(),
+            SubscriptionStatus::try_from(row.status.as_str())
+                .with_context(|| format!("subscription {} is stored with invalid data", row.id))?,
+            row.subscribed_at,
+        )))
+    }
+
     async fn insert_subscription(
         &self,
         subscription: &Subscription,
@@ -47,8 +105,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
+        // A returning Subscriber keeps their id; the name they gave this time replaces the old one.
         sqlx::query!(
-            r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)"#,
+            r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)
+            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = now()"#,
             subscriber.id().as_uuid(),
             subscriber.name().as_ref(),
             subscriber.email().as_ref(),

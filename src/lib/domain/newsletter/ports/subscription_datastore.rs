@@ -1,20 +1,35 @@
+use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::email::EmailAddress;
 
 /// `SubscriptionDatastorePort` represents a store of Subscriptions and their Subscribers.
 ///
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
 pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
-    /// Asynchronously persist a new [Subscription] together with its Subscriber and the
-    /// [ConfirmationToken] that Confirms it, all or nothing.
+    /// Asynchronously find the Subscriber with `email`, if any.
+    fn find_subscriber(
+        &self,
+        email: &EmailAddress,
+    ) -> impl Future<Output = Result<Option<Subscriber>, SubscribeError>> + Send;
+
+    /// Asynchronously find `subscriber`'s most recent [Subscription] by Subscribed At, if any.
+    fn find_latest_subscription(
+        &self,
+        subscriber: &Subscriber,
+    ) -> impl Future<Output = Result<Option<Subscription>, SubscribeError>> + Send;
+
+    /// Asynchronously persist a new [Subscription] and the [ConfirmationToken] that Confirms it,
+    /// all or nothing. Its Subscriber is stored too: inserted when new, or given the
+    /// Subscription's Subscriber Name when they already exist.
     ///
     /// # Errors
     ///
-    /// - MUST return [SubscribeError::Duplicate] if a Subscriber with the same Email Address
-    ///   already exists. Nothing is persisted in that case.
+    /// - MUST return [SubscribeError::Duplicate] if a different Subscriber with the same Email
+    ///   Address already exists. Nothing is persisted in that case.
     fn insert_subscription(
         &self,
         subscription: &Subscription,

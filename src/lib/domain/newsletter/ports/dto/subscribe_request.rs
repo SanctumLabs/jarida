@@ -25,7 +25,8 @@ impl SubscribeRequest {
 
 #[derive(Debug, Error)]
 pub enum SubscribeError {
-    /// A Duplicate Subscription: the Email Address already belongs to a Subscriber.
+    /// A Duplicate Subscription: the Subscriber with this Email Address already has a Current
+    /// Subscription.
     #[error("{email} is already subscribed")]
     Duplicate { email: EmailAddress },
 

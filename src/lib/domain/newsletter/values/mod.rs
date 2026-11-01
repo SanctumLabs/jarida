@@ -1,4 +1,5 @@
 pub mod confirmation_token;
+pub mod confirmation_window;
 pub mod email;
 pub mod safe_string;
 pub mod subscriber_name;

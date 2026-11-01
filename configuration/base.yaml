@@ -48,3 +48,7 @@ cors:
 email:
   provider: log
   sender: "Jarida <newsletter@example.com>"
+
+subscriptions:
+  # How long a Pending Subscription can wait to be Confirmed before it is Expired.
+  confirmation_window_hours: 24

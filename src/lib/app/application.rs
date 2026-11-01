@@ -1,6 +1,7 @@
 use crate::app::config::email_settings::{EmailProvider, EmailSettings};
 use crate::app::config::settings::Settings;
 use crate::domain::newsletter::service::SubscriptionService;
+use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::outbound::clients::postgres_client::PostgresClient;
@@ -66,10 +67,14 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     let subscription_datastore = SubscriptionDatastore::new(postgres_client);
     let email_sender = email_sender(&configuration.email, &configuration.application.base_url)
         .map_err(std::io::Error::other)?;
+    let confirmation_window =
+        ConfirmationWindow::from_hours(configuration.subscriptions.confirmation_window_hours)
+            .map_err(std::io::Error::other)?;
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
         email_sender,
+        confirmation_window,
     ));
 
     // let openapi = ApiDoc::openapi();

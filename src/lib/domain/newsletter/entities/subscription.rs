@@ -1,8 +1,10 @@
 use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
+use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use chrono::{DateTime, Utc};
 use std::fmt::{Display, Formatter};
+use thiserror::Error;
 
 /// A [`Subscriber`]'s standing request to receive the Newsletter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -11,6 +13,13 @@ pub struct Subscription {
     subscriber: Subscriber,
     status: SubscriptionStatus,
     subscribed_at: DateTime<Utc>,
+}
+
+/// Why [`Subscription::confirm`] refused: the Subscription is Expired.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("the subscription expired at {expired_at} before it was confirmed")]
+pub struct SubscriptionExpired {
+    pub expired_at: DateTime<Utc>,
 }
 
 impl Display for Subscription {
@@ -52,10 +61,36 @@ impl Subscription {
         }
     }
 
-    /// Confirm: the Subscriber has proved they own the Email Address, so the Subscription is
-    /// Confirmed. Confirming a Confirmed Subscription changes nothing.
-    pub fn confirm(&mut self) {
+    /// Whether this is a Pending Subscription whose Confirmation Window has passed at `now`.
+    /// A Confirmed Subscription never expires.
+    pub fn is_expired(&self, now: &DateTime<Utc>, window: &ConfirmationWindow) -> bool {
+        self.status == SubscriptionStatus::Pending && *now >= window.closes_at(&self.subscribed_at)
+    }
+
+    /// Whether this is its Subscriber's Current Subscription at `now`: Confirmed, or Pending and
+    /// not yet Expired.
+    pub fn is_current(&self, now: &DateTime<Utc>, window: &ConfirmationWindow) -> bool {
+        !self.is_expired(now, window)
+    }
+
+    /// Confirm at `now`: the Subscriber has proved they own the Email Address, so the
+    /// Subscription is Confirmed. Confirming a Confirmed Subscription changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [SubscriptionExpired] if the Subscription is Expired at `now`. It stays Pending.
+    pub fn confirm(
+        &mut self,
+        now: &DateTime<Utc>,
+        window: &ConfirmationWindow,
+    ) -> Result<(), SubscriptionExpired> {
+        if self.is_expired(now, window) {
+            return Err(SubscriptionExpired {
+                expired_at: window.closes_at(&self.subscribed_at),
+            });
+        }
         self.status = SubscriptionStatus::Confirmed;
+        Ok(())
     }
 
     pub fn id(&self) -> &SubscriptionId {
@@ -77,36 +112,88 @@ impl Subscription {
 
 #[cfg(test)]
 mod tests {
-    use super::Subscription;
+    use super::{Subscription, SubscriptionExpired};
+    use crate::domain::newsletter::entities::id::SubscriptionId;
     use crate::domain::newsletter::entities::subscriber::Subscriber;
+    use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use claims::{assert_err_eq, assert_ok};
 
-    fn pending() -> Subscription {
-        Subscription::pending(Subscriber::new(
-            SubscriberName::new("le guin").unwrap(),
-            EmailAddress::new("ursula@example.com").unwrap(),
-        ))
+    fn window() -> ConfirmationWindow {
+        ConfirmationWindow::from_hours(24).unwrap()
+    }
+
+    fn subscribed_at(status: SubscriptionStatus, at: DateTime<Utc>) -> Subscription {
+        Subscription::restore(
+            SubscriptionId::new(),
+            Subscriber::new(
+                SubscriberName::new("le guin").unwrap(),
+                EmailAddress::new("ursula@example.com").unwrap(),
+            ),
+            status,
+            at,
+        )
     }
 
     #[test]
     fn confirming_a_pending_subscription_makes_it_confirmed() {
-        let mut subscription = pending();
+        let now = Utc::now();
+        let mut subscription = subscribed_at(SubscriptionStatus::Pending, now);
 
-        subscription.confirm();
+        assert_ok!(subscription.confirm(&now, &window()));
 
         assert_eq!(subscription.status(), SubscriptionStatus::Confirmed);
     }
 
     #[test]
     fn confirming_twice_changes_nothing() {
-        let mut subscription = pending();
-        subscription.confirm();
+        let now = Utc::now();
+        let mut subscription = subscribed_at(SubscriptionStatus::Pending, now);
+        assert_ok!(subscription.confirm(&now, &window()));
         let confirmed = subscription.clone();
 
-        subscription.confirm();
+        assert_ok!(subscription.confirm(&(now + TimeDelta::days(30)), &window()));
 
         assert_eq!(subscription, confirmed);
+    }
+
+    #[test]
+    fn a_pending_subscription_expires_when_its_confirmation_window_closes() {
+        let subscribed = Utc::now();
+        let subscription = subscribed_at(SubscriptionStatus::Pending, subscribed);
+        let closes = subscribed + TimeDelta::hours(24);
+
+        assert!(!subscription.is_expired(&(closes - TimeDelta::seconds(1)), &window()));
+        assert!(subscription.is_current(&(closes - TimeDelta::seconds(1)), &window()));
+        assert!(subscription.is_expired(&closes, &window()));
+        assert!(!subscription.is_current(&closes, &window()));
+    }
+
+    #[test]
+    fn a_confirmed_subscription_never_expires() {
+        let subscription = subscribed_at(
+            SubscriptionStatus::Confirmed,
+            Utc::now() - TimeDelta::days(365),
+        );
+
+        assert!(!subscription.is_expired(&Utc::now(), &window()));
+        assert!(subscription.is_current(&Utc::now(), &window()));
+    }
+
+    #[test]
+    fn an_expired_subscription_cannot_be_confirmed() {
+        let subscribed = Utc::now() - TimeDelta::hours(25);
+        let mut subscription = subscribed_at(SubscriptionStatus::Pending, subscribed);
+
+        assert_err_eq!(
+            subscription.confirm(&Utc::now(), &window()),
+            SubscriptionExpired {
+                expired_at: subscribed + TimeDelta::hours(24)
+            }
+        );
+        assert_eq!(subscription.status(), SubscriptionStatus::Pending);
     }
 }

@@ -17,11 +17,13 @@ impl From<ParseConfirmHttpRequestError> for ApiError {
 
 /// An unknown Confirmation Token is a 404, not a 401: the token names a confirmation that does
 /// not exist, and there are no credentials the client could present to change that (a 401 would
-/// also oblige us to send a `WWW-Authenticate` challenge).
+/// also oblige us to send a `WWW-Authenticate` challenge). An Expired Subscription is a 410: the
+/// token is known, but what it confirmed is gone for good, and Subscribing again is the way on.
 impl From<ConfirmError> for ApiError {
     fn from(e: ConfirmError) -> Self {
         match e {
             ConfirmError::UnknownToken => Self::NotFound(e.to_string()),
+            ConfirmError::Expired(_) => Self::Gone(e.to_string()),
             ConfirmError::Unknown(cause) => cause.into(),
         }
     }
@@ -43,23 +45,26 @@ pub async fn confirm<S: SubscriptionServicePort>(
 #[cfg(test)]
 mod tests {
     use crate::domain::newsletter::entities::subscriber::Subscriber;
-    use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::entities::subscription::{Subscription, SubscriptionExpired};
     use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
     use crate::domain::newsletter::ports::dto::subscribe_request::{
         SubscribeError, SubscribeRequest,
     };
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+    use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
     use actix_web::{App, test, web};
     use anyhow::anyhow;
+    use chrono::Utc;
 
     /// Stub adapter for [SubscriptionServicePort] that answers every confirmation the same way.
     #[derive(Debug, Clone)]
     enum StubService {
         Confirms,
         UnknownToken,
+        Expired,
         Fails,
     }
 
@@ -75,10 +80,16 @@ mod tests {
                         SubscriberName::new("le guin").unwrap(),
                         EmailAddress::new("ursula@example.com").unwrap(),
                     ));
-                    subscription.confirm();
+                    subscription
+                        .confirm(&Utc::now(), &ConfirmationWindow::from_hours(24).unwrap())
+                        .unwrap();
                     Ok(subscription)
                 }
                 StubService::UnknownToken => Err(ConfirmError::UnknownToken),
+                StubService::Expired => Err(SubscriptionExpired {
+                    expired_at: Utc::now(),
+                }
+                .into()),
                 StubService::Fails => Err(anyhow!("connection refused").into()),
             }
         }
@@ -112,6 +123,14 @@ mod tests {
     async fn an_unknown_token_returns_404() {
         let (status, _) = get_confirm(StubService::UnknownToken, VALID_QUERY).await;
         assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn an_expired_subscription_returns_410_with_the_reason() {
+        let (status, body) = get_confirm(StubService::Expired, VALID_QUERY).await;
+
+        assert_eq!(status, 410);
+        assert!(body.contains("expired"), "{body}");
     }
 
     #[actix_web::test]

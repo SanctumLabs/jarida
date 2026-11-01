@@ -16,6 +16,9 @@ pub enum ApiError {
     #[error("{0}")]
     NotFound(String),
 
+    #[error("{0}")]
+    Gone(String),
+
     /// The message is logged but never sent to the client.
     #[error("{0}")]
     InternalServerError(String),
@@ -33,6 +36,7 @@ impl ResponseError for ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Gone(_) => StatusCode::GONE,
             ApiError::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -46,7 +50,8 @@ impl ResponseError for ApiError {
             }
             ApiError::BadRequest(message)
             | ApiError::Conflict(message)
-            | ApiError::NotFound(message) => message.clone(),
+            | ApiError::NotFound(message)
+            | ApiError::Gone(message) => message.clone(),
         };
 
         HttpResponse::build(status).json(ApiResponseBody::new_error(status, message))
