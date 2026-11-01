@@ -13,6 +13,9 @@ pub enum ApiError {
     #[error("{0}")]
     Conflict(String),
 
+    #[error("{0}")]
+    NotFound(String),
+
     /// The message is logged but never sent to the client.
     #[error("{0}")]
     InternalServerError(String),
@@ -29,6 +32,7 @@ impl ResponseError for ApiError {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -40,7 +44,9 @@ impl ResponseError for ApiError {
                 tracing::error!("{}", e);
                 "Internal server error".to_string()
             }
-            ApiError::BadRequest(message) | ApiError::Conflict(message) => message.clone(),
+            ApiError::BadRequest(message)
+            | ApiError::Conflict(message)
+            | ApiError::NotFound(message) => message.clone(),
         };
 
         HttpResponse::build(status).json(ApiResponseBody::new_error(status, message))

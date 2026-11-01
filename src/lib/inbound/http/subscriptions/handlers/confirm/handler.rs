@@ -1,0 +1,148 @@
+use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
+use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::responses::api_error::ApiError;
+use crate::inbound::http::responses::api_success::ApiSuccess;
+use crate::inbound::http::subscriptions::handlers::confirm::confirm_request_dto::{
+    ConfirmRequestDto, ParseConfirmHttpRequestError,
+};
+use crate::inbound::http::subscriptions::handlers::dto::subscription_dto::SubscriptionResponseDto;
+use actix_web::http::StatusCode;
+use actix_web::web;
+
+impl From<ParseConfirmHttpRequestError> for ApiError {
+    fn from(e: ParseConfirmHttpRequestError) -> Self {
+        Self::BadRequest(e.to_string())
+    }
+}
+
+/// An unknown Confirmation Token is a 404, not a 401: the token names a confirmation that does
+/// not exist, and there are no credentials the client could present to change that (a 401 would
+/// also oblige us to send a `WWW-Authenticate` challenge).
+impl From<ConfirmError> for ApiError {
+    fn from(e: ConfirmError) -> Self {
+        match e {
+            ConfirmError::UnknownToken => Self::NotFound(e.to_string()),
+            ConfirmError::Unknown(cause) => cause.into(),
+        }
+    }
+}
+
+pub async fn confirm<S: SubscriptionServicePort>(
+    query: web::Query<ConfirmRequestDto>,
+    subscription_service: web::Data<S>,
+) -> Result<ApiSuccess<SubscriptionResponseDto>, ApiError> {
+    let domain_req = query.try_into_domain()?;
+    let subscription = subscription_service.confirm(&domain_req).await?;
+
+    Ok(ApiSuccess::new(
+        StatusCode::OK,
+        SubscriptionResponseDto::from(&subscription),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::newsletter::entities::subscriber::Subscriber;
+    use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
+    use crate::domain::newsletter::ports::dto::subscribe_request::{
+        SubscribeError, SubscribeRequest,
+    };
+    use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+    use crate::domain::newsletter::values::email::EmailAddress;
+    use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+    use anyhow::anyhow;
+
+    /// Stub adapter for [SubscriptionServicePort] that answers every confirmation the same way.
+    #[derive(Debug, Clone)]
+    enum StubService {
+        Confirms,
+        UnknownToken,
+        Fails,
+    }
+
+    impl SubscriptionServicePort for StubService {
+        async fn subscribe(&self, _: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
+            unimplemented!("the confirm handler never subscribes")
+        }
+
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+            match self {
+                StubService::Confirms => {
+                    let mut subscription = Subscription::pending(Subscriber::new(
+                        SubscriberName::new("le guin").unwrap(),
+                        EmailAddress::new("ursula@example.com").unwrap(),
+                    ));
+                    subscription.confirm();
+                    Ok(subscription)
+                }
+                StubService::UnknownToken => Err(ConfirmError::UnknownToken),
+                StubService::Fails => Err(anyhow!("connection refused").into()),
+            }
+        }
+    }
+
+    /// GETs the confirm route with `query` against `service`; returns the status and body.
+    async fn get_confirm(service: StubService, query: &str) -> (u16, String) {
+        let app =
+            test::init_service(App::new().service(ApiV1::scope(web::Data::new(service)))).await;
+        let request = test::TestRequest::get()
+            .uri(&format!("/api/v1/subscriptions/confirm{query}"))
+            .to_request();
+        let response = test::call_service(&app, request).await;
+        let status = response.status().as_u16();
+        let body = test::read_body(response).await;
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    const VALID_QUERY: &str = "?token=0123456789abcdef0123456789abcdef";
+
+    #[actix_web::test]
+    async fn a_valid_token_returns_the_confirmed_subscription() {
+        let (status, body) = get_confirm(StubService::Confirms, VALID_QUERY).await;
+
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""status":"confirmed""#), "{body}");
+        assert!(body.contains(r#""email":"ursula@example.com""#), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_token_returns_404() {
+        let (status, _) = get_confirm(StubService::UnknownToken, VALID_QUERY).await;
+        assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_failure_returns_500_without_its_cause() {
+        let (status, body) = get_confirm(StubService::Fails, VALID_QUERY).await;
+
+        assert_eq!(status, 500);
+        assert!(!body.contains("connection refused"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn a_malformed_token_returns_400_with_the_reason() {
+        for query in [
+            "?token=",
+            "?token=not-a-token",
+            "?token=0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            let (status, body) = get_confirm(StubService::Confirms, query).await;
+            assert_eq!(status, 400, "{query}");
+            assert!(
+                body.contains("confirmation token must be 32 lowercase hexadecimal characters"),
+                "{query} -> {body}"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn a_missing_token_returns_400() {
+        for query in ["", "?tokn=0123456789abcdef0123456789abcdef"] {
+            let (status, _) = get_confirm(StubService::Confirms, query).await;
+            assert_eq!(status, 400, "{query}");
+        }
+    }
+}

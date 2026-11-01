@@ -1,13 +1,21 @@
+use crate::domain::newsletter::entities::id::{SubscriberId, SubscriptionId};
+use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
+use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
+use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::email::EmailAddress;
+use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use anyhow::{Context, anyhow};
 
 /// A PostgreSQL-backed implementation of the [`SubscriptionDatastorePort`] trait.
 ///
-/// A [`Subscription`] is stored across two tables: its Subscriber in `subscribers` and the
-/// Subscription itself in `subscriptions`. Writes to both happen in one transaction.
+/// A [`Subscription`] is stored across three tables: its Subscriber in `subscribers`, the
+/// Subscription itself in `subscriptions`, and its Confirmation Token in `subscription_tokens`.
+/// Writes to all three happen in one transaction.
 #[derive(Debug, Clone)]
 pub struct SubscriptionDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -25,7 +33,11 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
-    async fn insert_subscription(&self, subscription: &Subscription) -> Result<(), SubscribeError> {
+    async fn insert_subscription(
+        &self,
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+    ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
         let mut tx = self
@@ -69,9 +81,80 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         .await
         .with_context(|| format!("failed to save subscription {}", subscription.id().as_uuid()))?;
 
+        sqlx::query!(
+            r#"INSERT INTO subscription_tokens(token, subscription_id) VALUES ($1, $2)"#,
+            token.as_ref(),
+            subscription.id().as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to save the confirmation token of subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
+
         tx.commit()
             .await
             .context("failed to commit the subscription")?;
+
+        Ok(())
+    }
+
+    async fn find_subscription_by_token(
+        &self,
+        token: &ConfirmationToken,
+    ) -> Result<Option<Subscription>, ConfirmError> {
+        let row = sqlx::query!(
+            r#"SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email
+            FROM subscription_tokens t
+            JOIN subscriptions s ON s.id = t.subscription_id
+            JOIN subscribers b ON b.id = s.subscriber_id
+            WHERE t.token = $1"#,
+            token.as_ref(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a confirmation token")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("subscription {} is stored with invalid data", row.id);
+        let subscriber = Subscriber::restore(
+            SubscriberId::from(row.subscriber_id),
+            SubscriberName::new(&row.name).with_context(context)?,
+            EmailAddress::new(&row.email).with_context(context)?,
+        );
+        let subscription = Subscription::restore(
+            SubscriptionId::from(row.id),
+            subscriber,
+            SubscriptionStatus::try_from(row.status.as_str()).with_context(context)?,
+            row.subscribed_at,
+        );
+
+        Ok(Some(subscription))
+    }
+
+    async fn update_subscription_status(
+        &self,
+        subscription: &Subscription,
+    ) -> Result<(), ConfirmError> {
+        sqlx::query!(
+            r#"UPDATE subscriptions SET status = $1, updated_at = now() WHERE id = $2"#,
+            subscription.status().as_str(),
+            subscription.id().as_uuid(),
+        )
+        .execute(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to update the status of subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
 
         Ok(())
     }

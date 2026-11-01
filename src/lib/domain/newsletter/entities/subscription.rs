@@ -52,6 +52,12 @@ impl Subscription {
         }
     }
 
+    /// Confirm: the Subscriber has proved they own the Email Address, so the Subscription is
+    /// Confirmed. Confirming a Confirmed Subscription changes nothing.
+    pub fn confirm(&mut self) {
+        self.status = SubscriptionStatus::Confirmed;
+    }
+
     pub fn id(&self) -> &SubscriptionId {
         &self.id
     }
@@ -66,5 +72,41 @@ impl Subscription {
 
     pub fn subscribed_at(&self) -> &DateTime<Utc> {
         &self.subscribed_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Subscription;
+    use crate::domain::newsletter::entities::subscriber::Subscriber;
+    use crate::domain::newsletter::values::email::EmailAddress;
+    use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+    use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+
+    fn pending() -> Subscription {
+        Subscription::pending(Subscriber::new(
+            SubscriberName::new("le guin").unwrap(),
+            EmailAddress::new("ursula@example.com").unwrap(),
+        ))
+    }
+
+    #[test]
+    fn confirming_a_pending_subscription_makes_it_confirmed() {
+        let mut subscription = pending();
+
+        subscription.confirm();
+
+        assert_eq!(subscription.status(), SubscriptionStatus::Confirmed);
+    }
+
+    #[test]
+    fn confirming_twice_changes_nothing() {
+        let mut subscription = pending();
+        subscription.confirm();
+        let confirmed = subscription.clone();
+
+        subscription.confirm();
+
+        assert_eq!(subscription, confirmed);
     }
 }

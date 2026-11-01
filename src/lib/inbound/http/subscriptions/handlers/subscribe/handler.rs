@@ -41,6 +41,7 @@ pub async fn subscribe<S: SubscriptionServicePort>(
 mod tests {
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
     use crate::domain::newsletter::ports::dto::subscribe_request::{
         SubscribeError, SubscribeRequest,
     };
@@ -69,6 +70,10 @@ mod tests {
                 }),
                 StubService::Fails => Err(anyhow!("connection refused").into()),
             }
+        }
+
+        async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+            unimplemented!("the subscribe handler never confirms")
         }
     }
 
