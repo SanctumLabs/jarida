@@ -18,7 +18,9 @@ impl From<ParseSubscribeHttpRequestError> for ApiError {
 impl From<SubscribeError> for ApiError {
     fn from(e: SubscribeError) -> Self {
         match e {
-            SubscribeError::Duplicate { .. } => Self::Conflict(e.to_string()),
+            SubscribeError::Duplicate { .. } | SubscribeError::ChangedConcurrently { .. } => {
+                Self::Conflict(e.to_string())
+            }
             SubscribeError::Unknown(cause) => cause.into(),
         }
     }

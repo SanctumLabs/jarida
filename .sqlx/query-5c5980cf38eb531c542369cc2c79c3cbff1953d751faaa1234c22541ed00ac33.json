@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email\n            FROM subscription_tokens t\n            JOIN subscriptions s ON s.id = t.subscription_id\n            JOIN subscribers b ON b.id = s.subscriber_id\n            WHERE t.token = $1",
+  "query": "SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email,\n                (SELECT max(l.created_at) FROM subscription_tokens l WHERE l.subscription_id = s.id)\n                    AS \"confirmation_requested_at!\"\n            FROM subscription_tokens t\n            JOIN subscriptions s ON s.id = t.subscription_id\n            JOIN subscribers b ON b.id = s.subscriber_id\n            WHERE t.token = $1",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,12 @@
             "name": "email"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "confirmation_requested_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -81,8 +87,9 @@
       false,
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "e38c1fcffceb223155e4a51276bddb1d574cb5120ec97338a6f82b3a7c3b60b6"
+  "hash": "5c5980cf38eb531c542369cc2c79c3cbff1953d751faaa1234c22541ed00ac33"
 }

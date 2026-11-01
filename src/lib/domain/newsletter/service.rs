@@ -3,7 +3,6 @@ Module `service` provides the canonical implementation of the [SubscriptionServi
 subscription-domain logic is defined here.
 */
 
-use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
@@ -43,63 +42,59 @@ where
         }
     }
 
-    /// The Subscriber a Subscribe request is for, and their latest Subscription's id as seen
-    /// now: the existing Subscriber with its Email Address, now addressed by the requested
-    /// Subscriber Name, or a new one with no Subscriptions.
+    /// One attempt at Subscribing: persist a Confirmation Request for the right Pending
+    /// Subscription, then send it.
     ///
     /// # Errors
     ///
-    /// - [SubscribeError::Duplicate] if the existing Subscriber has a Current Subscription.
-    async fn subscriber_for(
-        &self,
-        req: &SubscribeRequest,
-    ) -> Result<(Subscriber, Option<SubscriptionId>), SubscribeError> {
-        let Some(mut subscriber) = self.datastore.find_subscriber(req.email()).await? else {
-            return Ok((
-                Subscriber::new(req.name().clone(), req.email().clone()),
-                None,
-            ));
+    /// - As [SubscriptionServicePort::subscribe], and [SubscribeError::ChangedConcurrently] when
+    ///   a concurrent Subscribe changed what this attempt read.
+    async fn try_subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
+        let token = ConfirmationToken::generate();
+        let subscription = match self.datastore.find_subscriber(req.email()).await? {
+            None => {
+                let subscriber = Subscriber::new(req.name().clone(), req.email().clone());
+                let subscription = Subscription::pending(subscriber);
+                self.datastore
+                    .insert_subscription(&subscription, &token, None)
+                    .await?;
+                subscription
+            }
+            Some(mut subscriber) => {
+                let latest = self.datastore.find_latest_subscription(&subscriber).await?;
+                let now = Utc::now();
+                match latest {
+                    Some(latest) if latest.status() == SubscriptionStatus::Confirmed => {
+                        return Err(SubscribeError::Duplicate {
+                            email: req.email().clone(),
+                        });
+                    }
+                    // Still Pending and not Expired: send another Confirmation Request for it.
+                    Some(mut latest) if latest.is_current(&now, &self.confirmation_window) => {
+                        latest.change_subscriber_name(req.name().clone());
+                        latest.request_confirmation_again();
+                        self.datastore
+                            .renew_confirmation_request(&latest, &token)
+                            .await?;
+                        latest
+                    }
+                    // No Current Subscription: start a new one.
+                    latest => {
+                        subscriber.change_name(req.name().clone());
+                        let subscription = Subscription::pending(subscriber);
+                        self.datastore
+                            .insert_subscription(
+                                &subscription,
+                                &token,
+                                latest.map(|latest| *latest.id()),
+                            )
+                            .await?;
+                        subscription
+                    }
+                }
+            }
         };
 
-        let latest = self.datastore.find_latest_subscription(&subscriber).await?;
-        let now = Utc::now();
-        if latest
-            .as_ref()
-            .is_some_and(|s| s.is_current(&now, &self.confirmation_window))
-        {
-            return Err(SubscribeError::Duplicate {
-                email: req.email().clone(),
-            });
-        }
-
-        subscriber.change_name(req.name().clone());
-        Ok((subscriber, latest.map(|s| *s.id())))
-    }
-}
-
-impl<D, E> SubscriptionServicePort for SubscriptionService<D, E>
-where
-    D: SubscriptionDatastorePort,
-    E: EmailSenderPort,
-{
-    /// The Subscriber gets a new Pending [Subscription] and a [ConfirmationToken], which are
-    /// persisted before the Confirmation Request is sent and the Subscription is returned.
-    ///
-    /// # Errors
-    ///
-    /// - [SubscribeError::Duplicate] if the Subscriber already has a Current Subscription, or
-    ///   gained one from a concurrent Subscribe after it was checked.
-    /// - Propagates any [SubscribeError] returned by the [SubscriptionDatastorePort].
-    /// - [SubscribeError::Unknown] if the Confirmation Request cannot be sent. The Subscription
-    ///   stays persisted in that case.
-    async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
-        let (subscriber, latest) = self.subscriber_for(req).await?;
-        let subscription = Subscription::pending(subscriber);
-        let token = ConfirmationToken::generate();
-
-        self.datastore
-            .insert_subscription(&subscription, &token, latest)
-            .await?;
         self.email_sender
             .send_confirmation_request(subscription.subscriber(), &token)
             .await
@@ -112,6 +107,32 @@ where
         // todo: add metrics
 
         Ok(subscription)
+    }
+}
+
+impl<D, E> SubscriptionServicePort for SubscriptionService<D, E>
+where
+    D: SubscriptionDatastorePort,
+    E: EmailSenderPort,
+{
+    /// A Confirmation Request and its [ConfirmationToken] are persisted before the request is
+    /// sent and the Pending [Subscription] is returned.
+    ///
+    /// # Errors
+    ///
+    /// - [SubscribeError::Duplicate] if the Subscriber already has a Confirmed Subscription.
+    /// - [SubscribeError::ChangedConcurrently] if concurrent Subscribes for the Email Address
+    ///   won the race twice in a row.
+    /// - Propagates any other [SubscribeError] returned by the [SubscriptionDatastorePort].
+    /// - [SubscribeError::Unknown] if the Confirmation Request cannot be sent. What was persisted
+    ///   stays, so the Subscription is still Pending and Subscribing again resends.
+    async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
+        // A concurrent Subscribe for the same Email Address (a double-clicked form) can write
+        // between this one's read and write. Reading again makes this one a resend of its result.
+        match self.try_subscribe(req).await {
+            Err(SubscribeError::ChangedConcurrently { .. }) => self.try_subscribe(req).await,
+            result => result,
+        }
     }
 
     /// The [Subscription] given the token becomes Confirmed, and its new status is persisted. An
@@ -164,7 +185,7 @@ mod tests {
     use chrono::TimeDelta;
     use claims::{assert_matches, assert_ok};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// In-memory adapter for [SubscriptionDatastorePort]: Subscribers keyed by Email Address,
@@ -181,9 +202,10 @@ mod tests {
         /// Every saved Subscription, with its Subscriber as currently stored, oldest first.
         fn saved(&self) -> Vec<Subscription> {
             let subscriptions = self.subscriptions.lock().unwrap().clone();
+            let subscribers = self.subscribers.lock().unwrap();
             subscriptions
                 .iter()
-                .map(|s| self.with_stored_subscriber(s))
+                .map(|s| with_subscriber(s, &subscribers[s.subscriber().email()]))
                 .collect()
         }
 
@@ -195,7 +217,8 @@ mod tests {
             self.status_updates.load(Ordering::SeqCst)
         }
 
-        /// Moves every saved Subscription's Subscribed At `hours` into the past.
+        /// Moves every saved Subscription's Subscribed At and latest Confirmation Request `hours`
+        /// into the past.
         fn backdate(&self, hours: i64) {
             for subscription in self.subscriptions.lock().unwrap().iter_mut() {
                 *subscription = Subscription::restore(
@@ -203,21 +226,32 @@ mod tests {
                     subscription.subscriber().clone(),
                     subscription.status(),
                     *subscription.subscribed_at() - TimeDelta::hours(hours),
+                    *subscription.confirmation_requested_at() - TimeDelta::hours(hours),
                 );
             }
         }
+    }
 
-        /// `subscription` with its Subscriber as currently stored, as a join would return it.
-        fn with_stored_subscriber(&self, subscription: &Subscription) -> Subscription {
-            let subscribers = self.subscribers.lock().unwrap();
-            let subscriber = &subscribers[subscription.subscriber().email()];
-            Subscription::restore(
-                *subscription.id(),
-                subscriber.clone(),
-                subscription.status(),
-                *subscription.subscribed_at(),
-            )
-        }
+    /// `subscription` with `subscriber` as its Subscriber, as a join would return it.
+    fn with_subscriber(subscription: &Subscription, subscriber: &Subscriber) -> Subscription {
+        Subscription::restore(
+            *subscription.id(),
+            subscriber.clone(),
+            subscription.status(),
+            *subscription.subscribed_at(),
+            *subscription.confirmation_requested_at(),
+        )
+    }
+
+    /// The latest of `subscriber`'s Subscriptions in `subscriptions`.
+    fn latest_of<'a>(
+        subscriptions: &'a [Subscription],
+        subscriber: &Subscriber,
+    ) -> Option<&'a Subscription> {
+        subscriptions
+            .iter()
+            .filter(|s| s.subscriber().id() == subscriber.id())
+            .max_by_key(|s| *s.subscribed_at())
     }
 
     impl SubscriptionDatastorePort for InMemorySubscriptionDatastore {
@@ -232,11 +266,7 @@ mod tests {
             &self,
             subscriber: &Subscriber,
         ) -> Result<Option<Subscription>, SubscribeError> {
-            Ok(self
-                .saved()
-                .into_iter()
-                .filter(|s| s.subscriber().id() == subscriber.id())
-                .max_by_key(|s| *s.subscribed_at()))
+            Ok(latest_of(&self.saved(), subscriber).cloned())
         }
 
         async fn insert_subscription(
@@ -246,7 +276,7 @@ mod tests {
             expected_latest: Option<SubscriptionId>,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
-            let duplicate = || SubscribeError::Duplicate {
+            let changed = || SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),
             };
             // Both locks are held from the check to the insert, so the two are atomic.
@@ -256,18 +286,43 @@ mod tests {
                 .get(subscriber.email())
                 .is_some_and(|stored| stored.id() != subscriber.id())
             {
-                return Err(duplicate());
+                return Err(changed());
             }
-            let latest = subscriptions
-                .iter()
-                .filter(|s| s.subscriber().id() == subscriber.id())
-                .max_by_key(|s| *s.subscribed_at())
-                .map(|s| *s.id());
-            if latest != expected_latest {
-                return Err(duplicate());
+            if latest_of(&subscriptions, subscriber).map(|s| *s.id()) != expected_latest {
+                return Err(changed());
             }
             subscribers.insert(subscriber.email().clone(), subscriber.clone());
             subscriptions.push(subscription.clone());
+            self.tokens
+                .lock()
+                .unwrap()
+                .insert(token.clone(), *subscription.id());
+            Ok(())
+        }
+
+        async fn renew_confirmation_request(
+            &self,
+            subscription: &Subscription,
+            token: &ConfirmationToken,
+        ) -> Result<(), SubscribeError> {
+            let subscriber = subscription.subscriber();
+            // Both locks are held from the check to the writes, so the two are atomic.
+            let mut subscribers = self.subscribers.lock().unwrap();
+            let mut subscriptions = self.subscriptions.lock().unwrap();
+            let still_latest_and_pending = latest_of(&subscriptions, subscriber).is_some_and(|s| {
+                s.id() == subscription.id() && s.status() == SubscriptionStatus::Pending
+            });
+            if !still_latest_and_pending {
+                return Err(SubscribeError::ChangedConcurrently {
+                    email: subscriber.email().clone(),
+                });
+            }
+            subscribers.insert(subscriber.email().clone(), subscriber.clone());
+            let saved = subscriptions
+                .iter_mut()
+                .find(|s| s.id() == subscription.id())
+                .unwrap();
+            *saved = subscription.clone();
             self.tokens
                 .lock()
                 .unwrap()
@@ -301,6 +356,7 @@ mod tests {
                 saved.subscriber().clone(),
                 subscription.status(),
                 *saved.subscribed_at(),
+                *saved.confirmation_requested_at(),
             );
             self.status_updates.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -308,19 +364,16 @@ mod tests {
     }
 
     /// In-memory adapter for [EmailSenderPort] that records every Confirmation Request, or fails
-    /// every send when built with [InMemoryEmailSender::failing].
+    /// every send while [InMemoryEmailSender::set_failing] is on.
     #[derive(Debug, Clone, Default)]
     struct InMemoryEmailSender {
         confirmation_requests: Arc<Mutex<Vec<(EmailAddress, ConfirmationToken)>>>,
-        fails: bool,
+        fails: Arc<AtomicBool>,
     }
 
     impl InMemoryEmailSender {
-        fn failing() -> Self {
-            Self {
-                fails: true,
-                ..Self::default()
-            }
+        fn set_failing(&self, fails: bool) {
+            self.fails.store(fails, Ordering::SeqCst);
         }
 
         fn sent_confirmation_requests(&self) -> Vec<(EmailAddress, ConfirmationToken)> {
@@ -339,7 +392,7 @@ mod tests {
             subscriber: &Subscriber,
             token: &ConfirmationToken,
         ) -> Result<(), anyhow::Error> {
-            if self.fails {
+            if self.fails.load(Ordering::SeqCst) {
                 return Err(anyhow!("mail server unavailable"));
             }
             self.confirmation_requests
@@ -383,6 +436,13 @@ mod tests {
         )
     }
 
+    async fn confirm(
+        service: &TestService,
+        token: &ConfirmationToken,
+    ) -> Result<Subscription, ConfirmError> {
+        service.confirm(&ConfirmRequest::new(token.clone())).await
+    }
+
     #[tokio::test]
     async fn subscribing_creates_a_pending_subscription() {
         let (service, datastore, _) = setup();
@@ -415,10 +475,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribing_while_pending_is_a_duplicate_subscription_and_keeps_the_name() {
+    async fn subscribing_while_pending_sends_another_confirmation_request_for_it() {
+        let (service, datastore, email_sender) = setup();
+        let first = subscribe_ursula(&service).await;
+        let first_token = email_sender.last_token();
+        datastore.backdate(23);
+
+        let resent = assert_ok!(
+            service
+                .subscribe(&request("Ursula K. Le Guin", "ursula@example.com"))
+                .await
+        );
+
+        assert_eq!(resent.id(), first.id());
+        assert_eq!(resent.status(), SubscriptionStatus::Pending);
+        assert_eq!(resent.subscriber().id(), first.subscriber().id());
+        assert_eq!(resent.subscriber().name().as_ref(), "Ursula K. Le Guin");
+        assert_eq!(datastore.saved(), vec![resent.clone()]);
+        let second_token = email_sender.last_token();
+        assert_ne!(second_token, first_token);
+        assert_eq!(email_sender.sent_confirmation_requests().len(), 2);
+        assert_eq!(
+            datastore.saved_tokens(),
+            HashMap::from([(first_token, *first.id()), (second_token, *first.id())])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resent_confirmation_request_restarts_the_window_for_every_token() {
         let (service, datastore, email_sender) = setup();
         subscribe_ursula(&service).await;
+        let first_token = email_sender.last_token();
         datastore.backdate(23);
+        subscribe_ursula(&service).await;
+        // 46 hours after Subscribed At, but 23 after the latest Confirmation Request.
+        datastore.backdate(23);
+
+        let confirmed = assert_ok!(confirm(&service, &first_token).await);
+
+        assert_eq!(confirmed.status(), SubscriptionStatus::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn subscribing_after_a_failed_send_sends_the_confirmation_request_again() {
+        let (service, datastore, email_sender) = setup();
+        email_sender.set_failing(true);
+        let failed = service
+            .subscribe(&request("le guin", "ursula@example.com"))
+            .await;
+        assert_matches!(failed, Err(SubscribeError::Unknown(_)));
+        email_sender.set_failing(false);
+
+        let resent = subscribe_ursula(&service).await;
+
+        assert_eq!(datastore.saved(), vec![resent]);
+        let token = email_sender.last_token();
+        assert_ok!(confirm(&service, &token).await);
+    }
+
+    #[tokio::test]
+    async fn subscribing_while_confirmed_is_a_duplicate_subscription_and_keeps_the_name() {
+        let (service, datastore, email_sender) = setup();
+        subscribe_ursula(&service).await;
+        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        datastore.backdate(24 * 365);
 
         let second = service
             .subscribe(&request("Ursula", "ursula@example.com"))
@@ -429,25 +549,6 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].subscriber().name().as_ref(), "le guin");
         assert_eq!(email_sender.sent_confirmation_requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn subscribing_while_confirmed_is_a_duplicate_subscription() {
-        let (service, datastore, email_sender) = setup();
-        subscribe_ursula(&service).await;
-        assert_ok!(
-            service
-                .confirm(&ConfirmRequest::new(email_sender.last_token()))
-                .await
-        );
-        datastore.backdate(24 * 365);
-
-        let second = service
-            .subscribe(&request("le guin", "ursula@example.com"))
-            .await;
-
-        assert_matches!(second, Err(SubscribeError::Duplicate { .. }));
-        assert_eq!(datastore.saved().len(), 1);
     }
 
     #[tokio::test]
@@ -478,30 +579,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribing_fails_when_the_confirmation_request_cannot_be_sent() {
-        let service = SubscriptionService::new(
-            InMemorySubscriptionDatastore::default(),
-            InMemoryEmailSender::failing(),
-            ConfirmationWindow::from_hours(24).unwrap(),
-        );
-
-        let result = service
-            .subscribe(&request("le guin", "ursula@example.com"))
-            .await;
-
-        assert_matches!(result, Err(SubscribeError::Unknown(_)));
-    }
-
-    #[tokio::test]
     async fn confirming_makes_the_pending_subscription_confirmed() {
         let (service, datastore, email_sender) = setup();
         subscribe_ursula(&service).await;
 
-        let confirmed = assert_ok!(
-            service
-                .confirm(&ConfirmRequest::new(email_sender.last_token()))
-                .await
-        );
+        let confirmed = assert_ok!(confirm(&service, &email_sender.last_token()).await);
 
         assert_eq!(confirmed.status(), SubscriptionStatus::Confirmed);
         assert_eq!(datastore.saved(), vec![confirmed]);
@@ -512,9 +594,9 @@ mod tests {
         let (service, datastore, email_sender) = setup();
         subscribe_ursula(&service).await;
         let token = email_sender.last_token();
-        let first = assert_ok!(service.confirm(&ConfirmRequest::new(token.clone())).await);
+        let first = assert_ok!(confirm(&service, &token).await);
 
-        let second = assert_ok!(service.confirm(&ConfirmRequest::new(token)).await);
+        let second = assert_ok!(confirm(&service, &token).await);
 
         assert_eq!(second, first);
         assert_eq!(datastore.saved(), vec![first]);
@@ -526,9 +608,7 @@ mod tests {
         let (service, datastore, _) = setup();
         subscribe_ursula(&service).await;
 
-        let result = service
-            .confirm(&ConfirmRequest::new(ConfirmationToken::generate()))
-            .await;
+        let result = confirm(&service, &ConfirmationToken::generate()).await;
 
         assert_matches!(result, Err(ConfirmError::UnknownToken));
         assert_eq!(datastore.status_updates(), 0);
@@ -540,11 +620,7 @@ mod tests {
         subscribe_ursula(&service).await;
         datastore.backdate(23);
 
-        let confirmed = assert_ok!(
-            service
-                .confirm(&ConfirmRequest::new(email_sender.last_token()))
-                .await
-        );
+        let confirmed = assert_ok!(confirm(&service, &email_sender.last_token()).await);
 
         assert_eq!(confirmed.status(), SubscriptionStatus::Confirmed);
     }
@@ -555,9 +631,7 @@ mod tests {
         subscribe_ursula(&service).await;
         datastore.backdate(24);
 
-        let result = service
-            .confirm(&ConfirmRequest::new(email_sender.last_token()))
-            .await;
+        let result = confirm(&service, &email_sender.last_token()).await;
 
         assert_matches!(result, Err(ConfirmError::Expired(_)));
         assert_eq!(datastore.saved()[0].status(), SubscriptionStatus::Pending);
@@ -567,7 +641,7 @@ mod tests {
     /// Two Subscribes for a returning Subscriber that both saw the Expired Subscription as the
     /// latest: only the first insert may succeed.
     #[tokio::test]
-    async fn an_insert_whose_expected_latest_subscription_is_stale_is_a_duplicate() {
+    async fn an_insert_whose_expected_latest_subscription_is_stale_is_refused() {
         let (service, datastore, _) = setup();
         let expired = subscribe_ursula(&service).await;
         datastore.backdate(24);
@@ -584,9 +658,25 @@ mod tests {
             .insert_subscription(&second, &ConfirmationToken::generate(), Some(*expired.id()))
             .await;
 
-        assert_matches!(stale, Err(SubscribeError::Duplicate { .. }));
+        assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
         let ids: Vec<_> = datastore.saved().iter().map(|s| *s.id()).collect();
         assert_eq!(ids, vec![*expired.id(), *first.id()]);
         assert_eq!(datastore.saved_tokens().len(), 2);
+    }
+
+    /// A resend that read the Subscription as Pending, but lost the race to a Confirm.
+    #[tokio::test]
+    async fn a_resend_for_a_subscription_that_is_no_longer_pending_is_refused() {
+        let (service, datastore, email_sender) = setup();
+        let mut pending = subscribe_ursula(&service).await;
+        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        pending.request_confirmation_again();
+
+        let stale = datastore
+            .renew_confirmation_request(&pending, &ConfirmationToken::generate())
+            .await;
+
+        assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
+        assert_eq!(datastore.saved_tokens().len(), 1);
     }
 }

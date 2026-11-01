@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, status, subscribed_at FROM subscriptions\n            WHERE subscriber_id = $1\n            ORDER BY subscribed_at DESC, id DESC\n            LIMIT 1",
+  "query": "SELECT s.id, s.status, s.subscribed_at,\n                COALESCE(\n                    (SELECT max(t.created_at) FROM subscription_tokens t WHERE t.subscription_id = s.id),\n                    s.subscribed_at\n                ) AS \"confirmation_requested_at!\"\n            FROM subscriptions s\n            WHERE s.subscriber_id = $1\n            ORDER BY s.subscribed_at DESC, s.id DESC\n            LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,12 @@
             "name": "subscribed_at"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "confirmation_requested_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -45,8 +51,9 @@
     "nullable": [
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "a54ec594a7eb28dc60e0bc92774631034e24c99e1b38cc42bc7a244441e9c28b"
+  "hash": "bc125833f6d63f6e075830b5f1d3213c6bb851cf5eaa2031c3b1f8d4d11f20ad"
 }

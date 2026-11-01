@@ -17,7 +17,8 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         email: &EmailAddress,
     ) -> impl Future<Output = Result<Option<Subscriber>, SubscribeError>> + Send;
 
-    /// Asynchronously find `subscriber`'s most recent [Subscription] by Subscribed At, if any.
+    /// Asynchronously find `subscriber`'s most recent [Subscription] by Subscribed At, if any. Its
+    /// `confirmation_requested_at` is when its newest Confirmation Token was issued.
     fn find_latest_subscription(
         &self,
         subscriber: &Subscriber,
@@ -35,8 +36,8 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     ///
     /// # Errors
     ///
-    /// - MUST return [SubscribeError::Duplicate] if a different Subscriber with the same Email
-    ///   Address already exists, or if the Subscriber's latest Subscription is no longer
+    /// - MUST return [SubscribeError::ChangedConcurrently] if a different Subscriber with the same
+    ///   Email Address already exists, or if the Subscriber's latest Subscription is no longer
     ///   `expected_latest`. Nothing is persisted in either case.
     fn insert_subscription(
         &self,
@@ -45,7 +46,27 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         expected_latest: Option<SubscriptionId>,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
-    /// Asynchronously find the [Subscription] that was given `token`, if any.
+    /// Asynchronously record another Confirmation Request for an existing Pending [Subscription]:
+    /// store `token` as its newest Confirmation Token, issued at the Subscription's
+    /// `confirmation_requested_at`, and store its Subscriber's current Subscriber Name. Earlier
+    /// tokens keep identifying the Subscription.
+    ///
+    /// The caller decided from `subscription` being the Subscriber's latest Subscription and
+    /// Pending that a resend is allowed, so, as for [Self::insert_subscription], the check and
+    /// the writes MUST be atomic.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [SubscribeError::ChangedConcurrently] if `subscription` is no longer its
+    ///   Subscriber's latest Subscription, or is no longer Pending. Nothing is persisted then.
+    fn renew_confirmation_request(
+        &self,
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+    ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
+
+    /// Asynchronously find the [Subscription] that was given `token`, if any. Its
+    /// `confirmation_requested_at` is when its newest token was issued.
     fn find_subscription_by_token(
         &self,
         token: &ConfirmationToken,

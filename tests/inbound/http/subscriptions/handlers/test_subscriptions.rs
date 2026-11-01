@@ -5,6 +5,31 @@ use crate::conf::test_app::spawn_app;
 
 const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula_le_guin@gmail.com"}"#;
 
+/// Moves every Subscription and Confirmation Request 25 hours into the past, so each
+/// 24-hour Confirmation Window has passed.
+async fn expire_subscriptions(pool: &sqlx::PgPool) {
+    sqlx::query("UPDATE subscriptions SET subscribed_at = subscribed_at - interval '25 hours'")
+        .execute(pool)
+        .await
+        .expect("Failed to backdate the subscriptions.");
+    sqlx::query("UPDATE subscription_tokens SET created_at = created_at - interval '25 hours'")
+        .execute(pool)
+        .await
+        .expect("Failed to backdate the confirmation requests.");
+}
+
+async fn get_confirm(address: &str, token: &str) -> u16 {
+    reqwest::Client::new()
+        .get(format!(
+            "{address}/api/v1/subscriptions/confirm?token={token}"
+        ))
+        .send()
+        .await
+        .expect("Failed to execute request.")
+        .status()
+        .as_u16()
+}
+
 async fn post_subscribe(address: &str, body: &'static str) -> u16 {
     reqwest::Client::new()
         .post(format!("{address}/api/v1/subscriptions"))
@@ -45,14 +70,19 @@ async fn subscribe_persists_a_pending_subscription() {
 }
 
 #[tokio::test]
-async fn subscribe_returns_409_when_email_is_already_subscribed() {
+async fn subscribe_returns_409_when_the_subscription_is_confirmed() {
     let test_app = spawn_app().await;
     let address = test_app.get_address();
+    let pool = test_app.get_test_db().pool();
 
-    let first = post_subscribe(&address, VALID_BODY).await;
-    let second = post_subscribe(&address, VALID_BODY).await;
+    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    let token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the confirmation token.");
+    assert_eq!(200, get_confirm(&address, &token).await);
 
-    assert_eq!((200, 409), (first, second));
+    assert_eq!(409, post_subscribe(&address, VALID_BODY).await);
 
     let subscribers: i64 = sqlx::query_scalar("SELECT count(*) FROM subscribers")
         .fetch_one(&test_app.get_test_db().pool())
@@ -73,10 +103,7 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
         .expect("Failed to fetch the first confirmation token.");
 
     // Let the first Subscription's 24-hour Confirmation Window pass.
-    sqlx::query("UPDATE subscriptions SET subscribed_at = subscribed_at - interval '25 hours'")
-        .execute(&pool)
-        .await
-        .expect("Failed to backdate the subscription.");
+    expire_subscriptions(&pool).await;
 
     let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@gmail.com"}"#;
     assert_eq!(200, post_subscribe(&address, renamed).await);
@@ -106,24 +133,48 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
             .fetch_one(&pool)
             .await
             .expect("Failed to fetch the second confirmation token.");
-    let client = reqwest::Client::new();
-    let confirm = |token: String| {
-        client
-            .get(format!(
-                "{address}/api/v1/subscriptions/confirm?token={token}"
-            ))
-            .send()
-    };
-    let expired = confirm(first_token)
-        .await
-        .expect("Failed to execute request.");
-    let current = confirm(second_token)
-        .await
-        .expect("Failed to execute request.");
     assert_eq!(
-        (expired.status().as_u16(), current.status().as_u16()),
+        (
+            get_confirm(&address, &first_token).await,
+            get_confirm(&address, &second_token).await
+        ),
         (410, 200)
     );
+}
+
+#[tokio::test]
+async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
+    let test_app = spawn_app().await;
+    let address = test_app.get_address();
+    let pool = test_app.get_test_db().pool();
+    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@gmail.com"}"#;
+
+    assert_eq!(200, post_subscribe(&address, renamed).await);
+
+    let tokens: Vec<(String, uuid::Uuid)> = sqlx::query_as(
+        "SELECT token, subscription_id FROM subscription_tokens ORDER BY created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("Failed to fetch confirmation tokens.");
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(
+        tokens[0].1, tokens[1].1,
+        "both tokens are for one subscription"
+    );
+    let name: String = sqlx::query_scalar("SELECT name FROM subscribers")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the subscriber.");
+    assert_eq!(name, "Ursula K. Le Guin");
+
+    assert_eq!(200, get_confirm(&address, &tokens[1].0).await);
+    let status: String = sqlx::query_scalar("SELECT status FROM subscriptions")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the subscription status.");
+    assert_eq!(status, "confirmed");
 }
 
 #[tokio::test]
@@ -132,10 +183,7 @@ async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
     let address = test_app.get_address();
     let pool = test_app.get_test_db().pool();
     assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
-    sqlx::query("UPDATE subscriptions SET subscribed_at = subscribed_at - interval '25 hours'")
-        .execute(&pool)
-        .await
-        .expect("Failed to backdate the subscription.");
+    expire_subscriptions(&pool).await;
 
     // A double-clicked form: both requests see the Expired Subscription as the latest.
     let (first, second) = tokio::join!(
@@ -143,12 +191,19 @@ async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
         post_subscribe(&address, VALID_BODY)
     );
 
-    let mut statuses = [first, second];
-    statuses.sort();
-    assert_eq!(statuses, [200, 409]);
+    // The loser re-reads and becomes a resend for the winner's new Pending Subscription.
+    assert_eq!((first, second), (200, 200));
     let subscriptions: i64 = sqlx::query_scalar("SELECT count(*) FROM subscriptions")
         .fetch_one(&pool)
         .await
         .expect("Failed to count subscriptions.");
     assert_eq!(subscriptions, 2);
+    let new_tokens: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM subscription_tokens t JOIN subscriptions s ON s.id = t.subscription_id \
+         WHERE s.subscribed_at > now() - interval '1 hour'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count confirmation tokens.");
+    assert_eq!(new_tokens, 2);
 }

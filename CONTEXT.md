@@ -45,7 +45,7 @@ A Subscription whose Subscriber has proved they own the Email Address. Only Conf
 _Avoid_: active, verified, enabled
 
 **Confirmation Window**:
-How long a Pending Subscription can wait to be Confirmed. It is configurable; the default is 24 hours.
+How long a Pending Subscription can wait to be Confirmed, counted from its latest Confirmation Request. It is configurable; the default is 24 hours.
 _Avoid_: timeout, TTL, grace period
 
 **Expired**:
@@ -57,7 +57,7 @@ A Subscriber's Subscription that is Confirmed, or Pending and not yet Expired. A
 _Avoid_: active subscription, live subscription
 
 **Subscribed At**:
-The moment a Subscription was requested, when it became Pending. Its Confirmation Window starts here.
+The moment a Subscription was first requested, when it became Pending. Subscribing again while Pending does not change it.
 _Avoid_: created at, join date
 
 **Confirmation Token**:
@@ -65,13 +65,13 @@ The secret given to a Subscription when it becomes Pending. Presenting it is how
 _Avoid_: verification code, activation key, confirmation link (the link only carries the token)
 
 **Confirmation Request**:
-The message sent to a Subscriber's Email Address when they Subscribe, carrying the Confirmation Token of the new Pending Subscription. It is the only thing a Pending Subscription receives.
+The message sent to a Subscriber's Email Address each time they Subscribe, carrying a new Confirmation Token for their Pending Subscription. It is the only thing a Pending Subscription receives. Every Confirmation Request restarts the Confirmation Window, and the tokens from earlier ones keep working.
 _Avoid_: welcome email, verification email, invite
 
 ### Actions and outcomes
 
 **Subscribe**:
-To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding creates a new Pending Subscription, for a new Subscriber or for the existing Subscriber with that Email Address.
+To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request for a Pending Subscription: the Subscriber's Current one if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address.
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:
@@ -91,7 +91,7 @@ An Admin ending a Subscription. The Subscriber did not necessarily ask for it.
 _Avoid_: ban, delete, unsubscribe (when an Admin did it)
 
 **Duplicate Subscription**:
-An attempt to Subscribe with an Email Address whose Subscriber already has a Current Subscription. It is refused, never merged.
+An attempt to Subscribe with an Email Address whose Subscriber already has a Confirmed Subscription. It is refused, never merged.
 _Avoid_: conflict, already exists
 
 ## Relationships
@@ -100,7 +100,7 @@ _Avoid_: conflict, already exists
 - A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription**.
 - A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
 - Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. If they give a different **Subscriber Name**, the new one replaces the old.
-- Each **Subscribe** sends one **Confirmation Request**, carrying the **Confirmation Token** of the new **Pending** **Subscription**.
+- Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
 
@@ -114,7 +114,10 @@ _Avoid_: conflict, already exists
 >
 > **Dev:** "Ursula never clicked her link and subscribed again two days later. Duplicate Subscription?"
 > **Domain expert:** "No. Her first Subscription Expired after 24 hours, so she has no Current Subscription. She gets a new Pending one, and she's still the same Subscriber."
+>
+> **Dev:** "Ursula subscribed an hour ago, but the email never arrived, so she subscribed again. Duplicate Subscription?"
+> **Domain expert:** "No. It's the same Pending Subscription; she gets another Confirmation Request, and her Confirmation Window starts again from it."
 
 ## Flagged ambiguities
 
-- Can a Subscriber with a **Pending** **Subscription** ask for another **Confirmation Request** (for example after losing the first) without waiting for it to be **Expired**?
+- Should repeated **Subscribes** be limited, so nobody can flood an **Email Address** with **Confirmation Requests**?

@@ -7,14 +7,16 @@ use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, S
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
 pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
-    /// Subscribe, creating a Pending [Subscription] and sending its Confirmation Request. A new
-    /// Email Address makes a new Subscriber; a known one reuses its Subscriber, whose Subscriber
-    /// Name becomes the one in the request.
+    /// Subscribe, sending a Confirmation Request for a Pending [Subscription] and returning it. A
+    /// new Email Address makes a new Subscriber; a known one reuses its Subscriber, whose
+    /// Subscriber Name becomes the one in the request. A Subscriber whose latest Subscription is
+    /// Pending and not Expired gets that Subscription back with a new Confirmation Token and a
+    /// restarted Confirmation Window; otherwise a new Pending Subscription is created.
     ///
     /// # Errors
     ///
     /// - [SubscribeError::Duplicate] if the Subscriber with the Email Address already has a
-    ///   Current Subscription.
+    ///   Confirmed Subscription.
     fn subscribe(
         &self,
         req: &SubscribeRequest,
