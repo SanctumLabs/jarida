@@ -78,6 +78,9 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Option<Subscription>, ConfirmError>> + Send;
 
     /// Asynchronously store the current Subscription Status of an existing [Subscription].
+    ///
+    /// MUST be serialized with the Subscribe writes for the same Subscriber, so a Confirmation
+    /// Request is never recorded for a Subscription after it became Confirmed.
     fn update_subscription_status(
         &self,
         subscription: &Subscription,

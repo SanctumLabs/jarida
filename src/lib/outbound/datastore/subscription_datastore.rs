@@ -36,6 +36,24 @@ impl SubscriptionDatastore {
         Self { client }
     }
 
+    /// Locks a Subscriber's row until `tx` ends. Every write that depends on a Subscription's
+    /// status takes this lock first (Subscribe writes and Confirm), so those writes for one
+    /// Subscriber run one at a time. A Subscriber with no row yet has nothing to lock.
+    async fn lock_subscriber(
+        tx: &mut Transaction<'_, Postgres>,
+        subscriber: &Subscriber,
+    ) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
+            subscriber.id().as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock subscriber {}", subscriber.id().as_uuid()))?;
+
+        Ok(())
+    }
+
     /// Locks a returning Subscriber's row until `tx` ends, so concurrent Subscribes for them run
     /// one at a time, then reads their latest Subscription's id and status and how many
     /// Confirmation Requests they have been sent. A new Subscriber has no row to lock; a
@@ -44,13 +62,7 @@ impl SubscriptionDatastore {
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
     ) -> Result<(Option<(Uuid, String)>, usize), anyhow::Error> {
-        sqlx::query!(
-            r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
-            subscriber.id().as_uuid(),
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .with_context(|| format!("failed to lock subscriber {}", subscriber.id().as_uuid()))?;
+        Self::lock_subscriber(tx, subscriber).await?;
 
         let latest = sqlx::query!(
             r#"SELECT id, status FROM subscriptions
@@ -355,12 +367,23 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         &self,
         subscription: &Subscription,
     ) -> Result<(), ConfirmError> {
+        let mut tx = self
+            .client
+            .pool()
+            .begin()
+            .await
+            .context("failed to start a transaction")?;
+
+        // Wait for any Subscribe write in progress for this Subscriber, so a resend that checked
+        // the Subscription was Pending finishes before it becomes Confirmed, never after.
+        Self::lock_subscriber(&mut tx, subscription.subscriber()).await?;
+
         sqlx::query!(
             r#"UPDATE subscriptions SET status = $1, updated_at = now() WHERE id = $2"#,
             subscription.status().as_str(),
             subscription.id().as_uuid(),
         )
-        .execute(self.client.pool())
+        .execute(&mut *tx)
         .await
         .with_context(|| {
             format!(
@@ -368,6 +391,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                 subscription.id().as_uuid()
             )
         })?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the subscription status")?;
 
         Ok(())
     }
