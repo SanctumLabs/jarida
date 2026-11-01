@@ -1,3 +1,3 @@
 pub mod id;
+pub mod subscriber;
 pub mod subscription;
-pub mod subscription_name;

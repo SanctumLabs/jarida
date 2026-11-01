@@ -1,20 +1,18 @@
 use crate::domain::newsletter::entities::subscription::Subscription;
-use crate::domain::newsletter::ports::dto::create_subscription_request::{
-    CreateSubscriptionError, CreateSubscriptionRequest,
-};
+use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 
-/// Subscription service for handling newsletter subscriptions.
+/// The Newsletter's subscription operations, as consumed by inbound adapters.
 ///
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
-pub trait SubscriptionServicePort: Send + Clone + Sync + 'static {
-    /// Asynchronously create a new [Subscription].
+pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
+    /// Subscribe a new Subscriber, creating a Pending [Subscription].
     ///
     /// # Errors
     ///
-    /// - [CreateSubscriptionError::Duplicate] if a [Subscription] with the same [EmailAddress] already exists.
-    fn create_subscription(
+    /// - [SubscribeError::Duplicate] if the Email Address already belongs to a Subscriber.
+    fn subscribe(
         &self,
-        req: &CreateSubscriptionRequest,
-    ) -> impl Future<Output = Result<Subscription, CreateSubscriptionError>> + Send;
+        req: &SubscribeRequest,
+    ) -> impl Future<Output = Result<Subscription, SubscribeError>> + Send;
 }

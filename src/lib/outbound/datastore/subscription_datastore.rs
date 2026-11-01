@@ -1,17 +1,13 @@
-use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscription::Subscription;
-use crate::domain::newsletter::ports::dto::create_subscription_request::{
-    CreateSubscriptionError, CreateSubscriptionRequest,
-};
+use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
 use crate::outbound::clients::postgres_client::PostgresClient;
-use crate::outbound::datastore::models::subscription_model::SubscriptionModel;
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 
 /// A PostgreSQL-backed implementation of the [`SubscriptionDatastorePort`] trait.
 ///
-/// This datastore handles the persistence logic for [`Subscription`] domain entities
-/// using `sqlx` and a PostgreSQL connection pool.
+/// A [`Subscription`] is stored across two tables: its Subscriber in `subscribers` and the
+/// Subscription itself in `subscriptions`. Writes to both happen in one transaction.
 #[derive(Debug, Clone)]
 pub struct SubscriptionDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -29,37 +25,55 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
-    async fn create_subscription(
-        &self,
-        req: &CreateSubscriptionRequest,
-    ) -> Result<Subscription, CreateSubscriptionError> {
-        let subscription_id = SubscriptionId::new();
-        let subscription =
-            Subscription::new(subscription_id, req.name().clone(), req.email().clone());
-        let model = SubscriptionModel::from(&subscription);
+    async fn insert_subscription(&self, subscription: &Subscription) -> Result<(), SubscribeError> {
+        let subscriber = subscription.subscriber();
+
+        let mut tx = self
+            .client
+            .pool()
+            .begin()
+            .await
+            .context("failed to start a transaction")?;
 
         sqlx::query!(
-            r#"INSERT INTO subscriptions(id, email, name, subscribed_at) values ($1, $2, $3, $4)"#,
-            model.id,
-            model.email,
-            model.name,
-            model.subscribed_at
+            r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)"#,
+            subscriber.id().as_uuid(),
+            subscriber.name().as_ref(),
+            subscriber.email().as_ref(),
         )
-        .execute(self.client.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             if is_unique_constraint_violation(&e) {
-                CreateSubscriptionError::Duplicate {
-                    email: req.email().clone(),
+                SubscribeError::Duplicate {
+                    email: subscriber.email().clone(),
                 }
             } else {
                 anyhow!(e)
-                    .context(format!("failed to save subscription {}", model.id))
+                    .context(format!(
+                        "failed to save subscriber {}",
+                        subscriber.id().as_uuid()
+                    ))
                     .into()
             }
         })?;
 
-        Ok(subscription)
+        sqlx::query!(
+            r#"INSERT INTO subscriptions(id, subscriber_id, status, subscribed_at) VALUES ($1, $2, $3, $4)"#,
+            subscription.id().as_uuid(),
+            subscriber.id().as_uuid(),
+            subscription.status().as_str(),
+            subscription.subscribed_at(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to save subscription {}", subscription.id().as_uuid()))?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the subscription")?;
+
+        Ok(())
     }
 }
 

@@ -22,6 +22,8 @@ env:
   CARGO_INCREMENTAL: 0
   # Keep in step with RUST_VERSION in .gitlab-ci.yml and the default in the Dockerfile.
   RUST_VERSION: "1.97"
+  # sqlx checks `query!` SQL against the metadata committed in .sqlx/ instead of a live database.
+  SQLX_OFFLINE: "true"
 
 jobs:
   fmt:
@@ -45,14 +47,25 @@ jobs:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-  test:
-    name: Test
+  unit-test:
+    name: Unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
-      # Includes doc tests. The suite needs no database or network.
-      - run: cargo test --locked --workspace
+      # Lib, bin and doc tests. These run in-process and need no database or Docker.
+      - run: cargo test --locked --workspace --lib --bins
+      - run: cargo test --locked --workspace --doc
+
+  integration-test:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      # Each test starts its own Postgres container through testcontainers, using the runner's
+      # Docker daemon.
+      - run: cargo test --locked --workspace --test integration
 
   coverage:
     name: Coverage
@@ -68,6 +81,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      # Runs unit and integration tests, so it also needs the runner's Docker daemon.
       - name: Generate coverage report
         run: cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7
@@ -108,10 +122,10 @@ jobs:
           cache-to: type=gha,mode=max
 
   # Publishes to GitHub Container Registry and Docker Hub from main and from v* tags, once fmt,
-  # clippy and tests pass.
+  # clippy, unit and integration tests pass.
   publish:
     name: Publish image
-    needs: [fmt, clippy, test, scripts, image]
+    needs: [fmt, clippy, unit-test, integration-test, scripts, image]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

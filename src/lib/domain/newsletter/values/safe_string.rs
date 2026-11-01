@@ -1,4 +1,8 @@
+use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
+
+const MAX_GRAPHEMES: usize = 256;
+const FORBIDDEN_CHARACTERS: [char; 11] = ['[', ']', '/', '(', ')', '"', '<', '>', '\\', '{', '}'];
 
 /// A validated, non-empty, and sanitized string wrapper.
 ///
@@ -17,55 +21,42 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Debug, Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]
 pub struct SafeString(String);
 
+/// The reason a string was rejected by [`SafeString::parse`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SafeStringError {
+    #[error("must not be empty")]
+    Empty,
+
+    #[error("must be at most {max} characters long")]
+    TooLong { max: usize },
+
+    #[error("must not contain '{0}'")]
+    ForbiddenCharacter(char),
+}
+
 impl SafeString {
     /// Parses and validates a raw string into a `SafeString`.
     ///
     /// This is the only way to create a `SafeString`, ensuring the "Always-Valid"
     /// property of the domain model.
     ///
-    /// ### Arguments
-    /// * `s` - The raw `String` to be validated.
-    ///
     /// ### Errors
-    /// Returns a `String` error message if any validation constraint is violated:
-    /// * **Length Error**: If the string exceeds 256 Unicode graphemes.
-    /// * **Format Error**: If the string is empty or contains forbidden characters.
-    ///
-    /// ### Examples
-    ///
-    /// **Valid Input:**
-    /// ```ignore
-    /// # use crate::domain::SafeString;
-    /// let name = SafeString::parse("Jane Doe".to_string());
-    /// assert!(name.is_ok());
-    /// ```
-    ///
-    /// **Invalid Input (Forbidden Character):**
-    /// ```ignore
-    /// # use crate::domain::SafeString;
-    /// let bad_input = SafeString::parse("user<script>".to_string());
-    /// assert!(bad_input.is_err());
-    /// ```
-    ///
-    /// **Invalid Input (Too Long):**
-    /// ```ignore
-    /// # use crate::domain::SafeString;
-    /// let long_str = "a".repeat(257);
-    /// assert!(SafeString::parse(long_str).is_err());
-    /// ```
-    pub fn parse(s: String) -> Result<SafeString, String> {
-        let is_empty_or_whitespaces = s.trim().is_empty();
-
-        let is_too_long = s.graphemes(true).count() > 256;
-
-        let forbidden_characters = ['[', ']', '/', '(', ')', '"', '<', '>', '\\', '{', '}'];
-        let contains_forbidden_characters = s.chars().any(|g| forbidden_characters.contains(&g));
-
-        if is_empty_or_whitespaces || is_too_long || contains_forbidden_characters {
-            Err(format!("{} is not a valid subscriber name.", s))
-        } else {
-            Ok(Self(s))
+    /// Returns the first [`SafeStringError`] found, checked in this order: empty, too long,
+    /// forbidden character.
+    pub fn parse(s: String) -> Result<SafeString, SafeStringError> {
+        if s.trim().is_empty() {
+            return Err(SafeStringError::Empty);
         }
+
+        if s.graphemes(true).count() > MAX_GRAPHEMES {
+            return Err(SafeStringError::TooLong { max: MAX_GRAPHEMES });
+        }
+
+        if let Some(forbidden) = s.chars().find(|c| FORBIDDEN_CHARACTERS.contains(c)) {
+            return Err(SafeStringError::ForbiddenCharacter(forbidden));
+        }
+
+        Ok(Self(s))
     }
 }
 
@@ -77,8 +68,8 @@ impl AsRef<str> for SafeString {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::newsletter::values::safe_string::SafeString;
-    use claims::{assert_err, assert_ok};
+    use super::{SafeString, SafeStringError};
+    use claims::{assert_err_eq, assert_ok};
 
     #[test]
     fn a_grapheme_long_name_is_valid() {
@@ -89,26 +80,30 @@ mod tests {
     #[test]
     fn a_name_longer_than_256_graphemes_is_rejected() {
         let name = "a".repeat(257);
-        assert_err!(SafeString::parse(name));
+        assert_err_eq!(
+            SafeString::parse(name),
+            SafeStringError::TooLong { max: 256 }
+        );
     }
 
     #[test]
     fn whitespace_only_names_are_rejected() {
-        let name = " ".to_string();
-        assert_err!(SafeString::parse(name));
+        assert_err_eq!(SafeString::parse(" ".to_string()), SafeStringError::Empty);
     }
 
     #[test]
     fn empty_string_is_rejected() {
-        let name = "".to_string();
-        assert_err!(SafeString::parse(name));
+        assert_err_eq!(SafeString::parse("".to_string()), SafeStringError::Empty);
     }
 
     #[test]
     fn names_containing_an_invalid_character_are_rejected() {
-        for name in &['[', ']', '/', '(', ')', '"', '<', '>', '\\', '{', '}'] {
-            let name = name.to_string();
-            assert_err!(SafeString::parse(name));
+        for forbidden in ['[', ']', '/', '(', ')', '"', '<', '>', '\\', '{', '}'] {
+            let name = format!("Ursula {forbidden}");
+            assert_err_eq!(
+                SafeString::parse(name),
+                SafeStringError::ForbiddenCharacter(forbidden)
+            );
         }
     }
 

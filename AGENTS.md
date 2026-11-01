@@ -4,33 +4,39 @@ A newsletter service in Rust (actix-web, sqlx, Postgres), built with domain-driv
 
 ## Domain language
 
-Read [CONTEXT.md](CONTEXT.md) before naming anything in `src/lib/domain` or a public HTTP field. Use its terms (Subscriber, Subscription, Subscriber Name, Subscribe, Duplicate Subscription). When a new concept appears, or a term turns out fuzzy, update `CONTEXT.md` in the same change. Its "Flagged ambiguities" are open decisions for the user, so ask before building on one of them.
+Read [CONTEXT.md](CONTEXT.md) before naming anything in `src/lib/domain` or a public HTTP field. Use its terms in code, in the same words: `Subscriber`, `SubscriberName`, `Subscription`, `SubscriptionStatus::Pending`, `subscribe`, `SubscribeError::Duplicate`. When a new concept appears, or a term turns out fuzzy, update `CONTEXT.md` in the same change. Its "Flagged ambiguities" are open decisions for the user, so ask before building on one of them.
 
 ## Dependency direction
 
 Each module under `src/lib/` has one job, and dependencies point inward to `domain`:
 
-- `domain/<context>/`: entities, value objects, port traits (`ports/`), and the service that implements the service port. It depends only on std, `chrono`, `uuid`, `thiserror`, `anyhow` and validation crates. It never depends on actix or sqlx.
-- `inbound/http/`: actix adapters. Handlers parse DTOs into domain requests and call a service port.
+- `domain/<context>/`: entities, value objects, port traits (`ports/`), and the service that implements the service port. Domain rules live here: the service builds entities (identity, status, timestamps) and the datastore only stores them. It depends only on std, `chrono`, `uuid`, `thiserror`, `anyhow` and validation crates. It never depends on actix or sqlx.
+- `inbound/http/`: actix adapters. Handlers are generic over a service port (`subscribe<S: SubscriptionServicePort>`), parse DTOs into domain requests, and call the port.
 - `outbound/`: sqlx adapters that implement the datastore ports, plus the clients they use.
-- `app/`: configuration and the composition root (`application.rs`), the one place where adapters are built and wired together.
-
-A handler that names an outbound type (for example `SubscriptionDatastore`) is existing debt. Point new code at the port trait.
+- `app/`: configuration and the composition root (`application.rs`), the one place where concrete adapters are built and named.
 
 ## Request path conventions
 
-- **Value objects are always valid.** Their constructor is the only way to build one (`EmailAddress::new`, `SubscriptionName::new`). Parse raw input at the inbound edge in the DTO's `try_into_domain`; the domain receives only parsed types.
-- **Each domain operation has its own error enum** (`CreateSubscriptionError`). Outbound adapters translate driver errors into it (a Postgres unique violation becomes `Duplicate`). Handlers return `Result<ApiSuccess<T>, ApiError>`, and the `From<DomainError> for ApiError` impls live next to the handler. The request path propagates errors with `?`.
-- **App data must be registered as `web::Data::new(x)`.** Actix looks app data up by exact type, so `.app_data(x)` paired with a `web::Data<X>` extractor fails at request time with "Requested application data is not configured correctly". Register each shared value once, in `application.rs`.
+- **Value objects are always valid.** Their constructor is the only way to build one (`EmailAddress::new`, `SubscriberName::new`), and its error says why the input was rejected. Parse raw input at the inbound edge in the DTO's `try_into_domain`; the domain receives only parsed types.
+- **Each domain operation has its own error enum** (`SubscribeError`). Outbound adapters translate driver errors into it (a Postgres unique violation becomes `Duplicate`). Handlers return `Result<ApiSuccess<T>, ApiError>`, and the `From<DomainError> for ApiError` impls live next to the handler. The request path propagates errors with `?`.
+- **Services reach handlers through `ApiV1::scope(web::Data<S>)`**, which registers the app data and the routes that extract it under the same type parameter. Actix looks app data up by exact type, and a mismatch fails only at request time ("Requested application data is not configured correctly"), so add a new service as another argument to that scope.
 - One folder per use case: `inbound/http/<resource>/handlers/<use_case>/{handler.rs, *_dto.rs}`.
 
-## Building and testing
+## Tests
 
-- **sqlx `query!` checks SQL at compile time.** With `DATABASE_URL` set (`.env` sets it), every build connects to Postgres. With no database running, build with `SQLX_OFFLINE=true` to use the cached query metadata in `.sqlx/`. After adding or changing a `query!`, start the database and run `make db.prepare` to refresh `.sqlx/`.
-- **Integration tests start one Postgres container per test** through testcontainers, so Docker must be running. `tests/conf/spawn_app()` points the app at that container. Assert on persisted rows through `get_test_db().pool()`.
-- Unit tests for value objects and entities go in a `#[cfg(test)]` module in the same file.
-- `make ci.check` runs the CI gate: fmt, clippy with `-D warnings`, tests, and the CI script tests.
-- Schema changes are new files in `migrations/`, created with `make db.migrate.add MIGRATION_NAME=<name>`. Never edit a migration that has already been applied.
+Test each module through its interface, and pick the cheapest seam that exercises the behaviour:
+
+- **Domain services**: `#[cfg(test)]` module next to the service, using an in-memory adapter for the datastore port.
+- **Handlers**: `#[cfg(test)]` module next to the handler, mounting `ApiV1::scope` with a stub service in `actix_web::test`. Request validation and status-code mapping belong here.
+- **Value objects and entities**: `#[cfg(test)]` module in the same file.
+- **Integration** (`tests/integration.rs`): only what needs real Postgres, such as persistence and database constraints. Each test starts its own Postgres container through testcontainers, so Docker must be running. `tests/conf/spawn_app()` points the app at that container; assert on rows through `get_test_db().pool()`.
+
+`make test.unit` runs everything except integration, `make test.integration` runs the Docker-backed suite, and `make ci.check` runs the full CI gate (fmt, clippy with `-D warnings`, both suites).
+
+## Database
+
+- **sqlx `query!` checks SQL at compile time.** With `DATABASE_URL` set (`.env` sets it), every build connects to Postgres. With no database running, build with `SQLX_OFFLINE=true` to use the committed query metadata in `.sqlx/`; CI always builds this way. After adding or changing a `query!`, start the database, run the migrations, run `make db.prepare`, and commit the updated `.sqlx/`.
+- Schema changes are new files in `migrations/`, created with `make db.migrate.add MIGRATION_NAME=<name>`. Never edit a migration that has already been applied. A migration that reshapes existing tables must carry their existing rows forward.
 
 ## Configuration
 

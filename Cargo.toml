@@ -35,7 +35,6 @@ derive_more = { version = "2.1.1" , features = ["from"]}
 chrono = { version = "0.4.45", features = ["serde"] }
 
 [dev-dependencies]
-cargo-expand = "1.0.127"
 reqwest = "0.13.5"
 #testcontainers = "0.28.0"
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "cockroach_db"] }

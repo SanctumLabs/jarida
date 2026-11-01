@@ -22,14 +22,6 @@ impl PostgresClient {
         Ok(Self { pool })
     }
 
-    /// Creates a [`PgPool`] with "lazy" connection logic.
-    ///
-    /// Lazy connections do not attempt to connect until the pool is first used,
-    /// allowing the application to start even if the database is momentarily unavailable.
-    pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
     /// Retrieves the database pool
     pub fn pool(&self) -> &PgPool {
         &self.pool

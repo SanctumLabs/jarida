@@ -1,8 +1,8 @@
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------
-// Identifiers — newtype wrappers so a VenueId can never be silently
-// passed where a SeatId is expected, even though both wrap a Uuid.
+// Identifiers — newtype wrappers so a SubscriberId can never be silently
+// passed where a SubscriptionId is expected, even though both wrap a Uuid.
 // ---------------------------------------------------------------------
 
 macro_rules! define_id {
@@ -13,10 +13,6 @@ macro_rules! define_id {
         impl $name {
             pub fn new() -> Self {
                 Self(Uuid::new_v4())
-            }
-
-            pub fn from_uuid(id: Uuid) -> Self {
-                Self(id)
             }
 
             pub fn as_uuid(&self) -> Uuid {
@@ -32,4 +28,5 @@ macro_rules! define_id {
     };
 }
 
+define_id!(SubscriberId);
 define_id!(SubscriptionId);

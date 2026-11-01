@@ -1,9 +1,9 @@
-# GitLab CI for events-service. See docs/development/ci.md for the variables this pipeline uses.
+# GitLab CI for jarida-service. See docs/development/ci.md for the variables this pipeline uses.
 #
-# Every push to a branch, and every tag, runs: fmt, clippy, test, coverage, the CI script tests and
-# a Docker build. Pushes to the default branch and v* tags then publish the image to the GitLab
-# Container Registry and to Docker Hub. The dependency audit runs when Cargo.toml / Cargo.lock
-# change and on a pipeline schedule.
+# Every push to a branch, and every tag, runs: fmt, clippy, unit tests, integration tests, coverage,
+# the CI script tests and a Docker build. Pushes to the default branch and v* tags then publish the
+# image to the GitLab Container Registry and to Docker Hub. The dependency audit runs when
+# Cargo.toml / Cargo.lock change and on a pipeline schedule.
 
 workflow:
   # A newer push to a branch cancels the previous pipeline's interruptible jobs. The publish job is
@@ -29,6 +29,8 @@ variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # sqlx checks `query!` SQL against the metadata committed in .sqlx/ instead of a live database.
+  SQLX_OFFLINE: "true"
 
 default:
   interruptible: true
@@ -64,6 +66,18 @@ default:
       - .cargo/git
       - target
 
+# For Rust jobs that run the integration tests: each test starts a Postgres container through
+# testcontainers, which talks to this Docker-in-Docker service over plain TCP. Containers it starts
+# are reached at the service's hostname, `docker`.
+.testcontainers:
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+
 .docker:
   extends: .skip-on-schedule
   image: docker:${DOCKER_VERSION}
@@ -98,14 +112,21 @@ clippy:
     - rustup component add clippy
     - cargo clippy --locked --workspace --all-targets -- -D warnings
 
-test:
+unit-test:
   extends: .rust
   script:
-    # Includes doc tests. The suite needs no database or network.
-    - cargo test --locked --workspace
+    # Lib, bin and doc tests. These run in-process and need no database or Docker.
+    - cargo test --locked --workspace --lib --bins
+    - cargo test --locked --workspace --doc
+
+integration-test:
+  extends: [.rust, .testcontainers]
+  script:
+    - cargo test --locked --workspace --test integration
 
 coverage:
-  extends: .rust
+  # Runs unit and integration tests, so it needs Docker too.
+  extends: [.rust, .testcontainers]
   script:
     - rustup component add llvm-tools-preview
     - curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-$(uname -m)-unknown-linux-gnu.tar.gz" | tar -xz -C /usr/local/bin
@@ -177,13 +198,13 @@ image-build:
         .
 
 # Publishes to the GitLab Container Registry and Docker Hub from the default branch and from v* tags,
-# once fmt, clippy and tests pass.
+# once fmt, clippy, unit and integration tests pass.
 #   main     -> main, sha-<short>
 #   v1.2.3   -> 1.2.3, 1.2, 1, latest, sha-<short>
 publish-image:
   extends: .docker
   stage: publish
-  needs: [fmt, clippy, test, ci-scripts, image-build]
+  needs: [fmt, clippy, unit-test, integration-test, ci-scripts, image-build]
   # Not interruptible: cancelling mid-push could leave some tags pointing at a different build.
   interruptible: false
   variables:

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage build for the events-service server.
+# Multi-stage build for the jarida-service server.
 #
 #   chef     -> base with the Rust toolchain and cargo-chef
 #   planner  -> computes a dependency "recipe" from the manifests only
@@ -53,7 +53,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release --locked --bin events_server
+    cargo build --release --locked --bin jarida_server
 
 # ---------------------------------------------------------------------------------------------
 # cc-debian12 carries glibc, libgcc and CA certificates and nothing else (no shell, no package
@@ -61,11 +61,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # newer glibc than the runtime has. The :nonroot tag runs as uid/gid 65532.
 FROM gcr.io/distroless/${DISTROLESS_VARIANT}:nonroot AS runtime
 
-COPY --from=builder /app/target/release/events_server /usr/local/bin/events_server
+COPY --from=builder /app/target/release/jarida_server /usr/local/bin/jarida_server
 
 ENV SERVER_PORT=8080 \
-    RUST_LOG=events_lib=info,tower_http=info
+    RUST_LOG=jarida_lib=info,tower_http=info
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/events_server"]
+ENTRYPOINT ["/usr/local/bin/jarida_server"]

@@ -1,11 +1,15 @@
-use crate::inbound::http::subscriptions::handlers::create_subscription::handler::subscribe;
+use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::subscriptions::handlers::subscribe::handler::subscribe;
 use actix_web::Scope;
 use actix_web::web::{post, scope};
 
 pub struct SubscriptionsApiV1;
 
 impl SubscriptionsApiV1 {
-    pub fn routes() -> Scope {
-        scope("subscriptions").route("", post().to(subscribe))
+    /// Routes for Subscriptions. Handlers extract `web::Data<S>`, which [`ApiV1::scope`] registers.
+    ///
+    /// [`ApiV1::scope`]: crate::inbound::http::api::ApiV1::scope
+    pub fn routes<S: SubscriptionServicePort>() -> Scope {
+        scope("subscriptions").route("", post().to(subscribe::<S>))
     }
 }

@@ -46,15 +46,16 @@ pub async fn spawn_app() -> TestApp {
 
     let address = format!("http://127.0.0.1:{}", application.port());
 
-    let _ = tokio::spawn(application.run());
+    // The server runs until the test's runtime shuts down; nothing waits on its handle.
+    drop(tokio::spawn(application.run()));
 
     // Wait for the server to be ready before proceeding
     let client = reqwest::Client::new();
     for _ in 0..50 {
-        if let Ok(resp) = client.get(&format!("{}/health", &address)).send().await {
-            if resp.status().is_success() {
-                break;
-            }
+        if let Ok(resp) = client.get(format!("{address}/health")).send().await
+            && resp.status().is_success()
+        {
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

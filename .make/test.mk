@@ -3,9 +3,18 @@
 ####################################################
 
 .PHONY: test
-test: ## Runs tests on the project, e.g. make test
-	@echo "Running tests"
-	cargo test
+test: test.unit test.integration ## Runs unit and integration tests, e.g. make test
+
+.PHONY: test.unit
+test.unit: ## Runs the in-process tests (lib, bins and doc tests). Needs no database or Docker, e.g. make test.unit
+	@echo "Running unit tests"
+	cargo test --lib --bins
+	cargo test --doc
+
+.PHONY: test.integration
+test.integration: ## Runs the integration tests in tests/. Each test starts a Postgres container, so Docker must be running, e.g. make test.integration
+	@echo "Running integration tests"
+	cargo test --test integration
 
 # Ref: https://github.com/xd009642/tarpaulin
 .PHONY: test.coverage
@@ -16,4 +25,4 @@ test.coverage: ## Runs coverage checks with tarpaulin (e.g make coverage)
 test.check: ## Runs format check, clippy and tests, the same gate CI should run, e.g. make check
 	cargo fmt --check
 	cargo clippy --all-targets
-	cargo test
+	$(MAKE) test

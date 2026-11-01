@@ -50,18 +50,17 @@ impl Application {
 
 /// Configures and starts the [`HttpServer`].
 ///
-/// This is where the Actix-web application is defined, including:
-/// * **Middleware**: [`TracingLogger`] for structured logging.
-/// * **Routes**: Endpoints like `/health`.
-/// * **State**: Sharing the database pool via [`web::Data`].
+/// This is the composition root: the one place where outbound adapters are built and handed to
+/// the domain, and where domain services are handed to the inbound adapters.
 ///
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
-/// * `db_pool`: The shared database connection pool.
+/// * `configuration`: Settings for the database the datastores connect to.
 fn run(listener: TcpListener, configuration: &DatabaseSettings) -> Result<Server, std::io::Error> {
-    let postgres_client = PostgresClient::new(configuration).unwrap();
-    let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
-    let subscription_service = SubscriptionService::new(subscription_datastore.clone());
+    let postgres_client = PostgresClient::new(configuration).map_err(std::io::Error::other)?;
+    let subscription_datastore = SubscriptionDatastore::new(postgres_client);
+    // Built once, outside the worker factory, so every worker shares the same service.
+    let subscription_service = web::Data::new(SubscriptionService::new(subscription_datastore));
 
     // let openapi = ApiDoc::openapi();
 
@@ -69,14 +68,11 @@ fn run(listener: TcpListener, configuration: &DatabaseSettings) -> Result<Server
         App::new()
             // .wrap(cors_settings.build_cors())
             // .wrap(TracingLogger::default())
-            .app_data(postgres_client.clone())
-            .app_data(subscription_datastore.clone())
-            .app_data(web::Data::new(subscription_service.clone()))
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
             // .wrap(RefreshTokenMiddleware::new())
-            .service(api::ApiV1::routes())
+            .service(api::ApiV1::scope(subscription_service.clone()))
             .service(monitoring_api::MonitoringApi::routes())
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
         //     .url("/api-docs/openapi.json", openapi.clone())
