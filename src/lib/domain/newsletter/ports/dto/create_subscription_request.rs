@@ -26,7 +26,7 @@ impl CreateSubscriptionRequest {
 
 #[derive(Debug, Error)]
 pub enum CreateSubscriptionError {
-    #[error("subscription with name {email} already exists")]
+    #[error("subscription with email {email} already exists")]
     Duplicate { email: EmailAddress },
 
     #[error(transparent)]

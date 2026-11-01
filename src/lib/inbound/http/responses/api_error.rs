@@ -1,12 +1,21 @@
 use crate::inbound::http::responses::api_response_body::ApiResponseBody;
-use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
-use actix_web::web::Json;
+use actix_web::{HttpResponse, ResponseError};
+use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors returned by HTTP handlers. Each variant maps to one HTTP status code and is rendered
+/// as an [`ApiResponseBody`] carrying an error message.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+
+    #[error("{0}")]
+    Conflict(String),
+
+    /// The message is logged but never sent to the client.
+    #[error("{0}")]
     InternalServerError(String),
-    UnprocessableEntity(String),
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -15,29 +24,25 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-// impl IntoResponse for ApiError {
-//     fn into_response(self) -> HttpResponse {
-//         use ApiError::*;
-//
-//         match self {
-//             InternalServerError(e) => {
-//                 tracing::error!("{}", e);
-//                 HttpResponse::InternalServerError()
-//                     .body(
-//                         Json(ApiResponseBody::new_error(
-//                         StatusCode::INTERNAL_SERVER_ERROR,
-//                         "Internal server error".to_string(),
-//                     )))
-//             }
-//             UnprocessableEntity(message) => (
-//                 HttpResponse::UnprocessableEntity()
-//                     .body(
-//                         Json(ApiResponseBody::new_error(
-//                             StatusCode::UNPROCESSABLE_ENTITY,
-//                             message
-//                         ))
-//                     )
-//             )
-//         }
-//     }
-// }
+impl ResponseError for ApiError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        let status = self.status_code();
+        let message = match self {
+            ApiError::InternalServerError(e) => {
+                tracing::error!("{}", e);
+                "Internal server error".to_string()
+            }
+            ApiError::BadRequest(message) | ApiError::Conflict(message) => message.clone(),
+        };
+
+        HttpResponse::build(status).json(ApiResponseBody::new_error(status, message))
+    }
+}

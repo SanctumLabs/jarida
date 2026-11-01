@@ -5,7 +5,7 @@ use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::outbound::clients::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
-use actix_web::{App, HttpServer, dev::Server};
+use actix_web::{App, HttpServer, dev::Server, web};
 use std::net::TcpListener;
 // use tracing_actix_web::TracingLogger;
 
@@ -71,7 +71,7 @@ fn run(listener: TcpListener, configuration: &DatabaseSettings) -> Result<Server
             // .wrap(TracingLogger::default())
             .app_data(postgres_client.clone())
             .app_data(subscription_datastore.clone())
-            .app_data(subscription_service.clone())
+            .app_data(web::Data::new(subscription_service.clone()))
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())

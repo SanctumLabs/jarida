@@ -1,17 +1,22 @@
 use jarida_lib::app::config::database_settings::DatabaseSettings;
 use jarida_lib::app::config::settings::get_configuration;
 use secrecy::ExposeSecret;
-use sqlx::{Connection, Executor, PgConnection, PgPool};
+use sqlx::PgPool;
+use std::sync::Arc;
 use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
-use uuid::Uuid;
 
 /// Lightweight DB-only test context (no HTTP server).
 /// Use this for use-case tests that only need a database.
+///
+/// Each `TestDb` owns its own Postgres container, so tests are isolated from each other.
+/// The container is stopped when the last clone of the `TestDb` is dropped.
 #[derive(Debug, Clone)]
 pub struct TestDb {
     db_pool: PgPool,
+    settings: DatabaseSettings,
+    _container: Arc<ContainerAsync<Postgres>>,
 }
 
 impl TestDb {
@@ -19,96 +24,49 @@ impl TestDb {
         self.db_pool.clone()
     }
 
-    pub async fn cleanup(self) {
-        let db_name = self
-            .db_pool
-            .connect_options()
-            .get_database()
-            .unwrap()
-            .to_string();
-        self.db_pool.close().await;
-
-        let config = get_configuration().expect("Failed to read configuration");
-        let maintenance_settings = DatabaseSettings {
-            database_name: "postgres".to_string(),
-            ..config.database
-        };
-
-        let mut connection = PgConnection::connect_with(&maintenance_settings.connect_options())
-            .await
-            .expect("Failed to connect to Postgres");
-
-        connection
-            .execute(sqlx::query(r#"DROP DATABASE $1 WITH (FORCE);"#).bind(db_name))
-            .await
-            .expect("Failed to drop database");
-    }
-
+    /// Settings pointing at this test database, for wiring the application under test.
     pub fn db_settings(&self) -> DatabaseSettings {
-        let config = get_configuration().expect("Failed to read configuration");
-        DatabaseSettings {
-            database_name: self
-                .db_pool
-                .connect_options()
-                .get_database()
-                .unwrap()
-                .to_string(),
-            ..config.database
-        }
+        self.settings.clone()
     }
 }
 
-/// Spawn a DB-only test context: creates an isolated database
-/// but does NOT start an HTTP server. Much lighter than `spawn_app()`.
+/// Spawn a DB-only test context: starts a Postgres container and runs the migrations,
+/// but does NOT start a HTTP server. Much lighter than `spawn_app()`.
 pub async fn spawn_db() -> TestDb {
-    // LazyLock::force(&TRACING);
-    let mut settings = get_configuration().expect("Failed to read configuration.");
+    let mut settings = get_configuration()
+        .expect("Failed to read configuration.")
+        .database;
 
-    let postgres_database_container = start_postgres_database_container(&settings.database).await;
-
-    let configuration = {
-        settings.database.port = postgres_database_container
-            .get_host_port_ipv4(settings.database.port)
-            .await
-            .unwrap();
-        settings
-    };
-
-    let db_pool = configure_postgres_database(&configuration.database).await;
-
-    TestDb { db_pool }
-}
-
-async fn configure_postgres_database(settings: &DatabaseSettings) -> PgPool {
-    let mut connection = PgConnection::connect_with(&settings.connect_options())
+    let container = Postgres::default()
+        .with_db_name(settings.database_name.as_str())
+        .with_user(settings.username.as_str())
+        .with_password(settings.password.expose_secret())
+        .start()
         .await
-        .expect("Failed to connect to database");
+        .expect("Failed to start Postgres container");
 
-    connection
-        .execute(sqlx::query(r#"CREATE DATABASE "{}";"#).bind(&settings.database_name))
+    settings.host = container
+        .get_host()
         .await
-        .expect("Failed to create database.");
+        .expect("Failed to get container host")
+        .to_string();
+    settings.port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("Failed to get container port");
 
-    //Migrate the database
-    let connection_pool = PgPool::connect_with(settings.connect_options())
+    let db_pool = PgPool::connect_with(settings.connect_options())
         .await
-        .expect("Failed to connect Postgres.");
+        .expect("Failed to connect to Postgres.");
 
     sqlx::migrate!("./migrations")
-        .run(&connection_pool)
+        .run(&db_pool)
         .await
         .expect("Failed to migrate the database");
 
-    connection_pool
-}
-
-async fn start_postgres_database_container(
-    settings: &DatabaseSettings,
-) -> ContainerAsync<Postgres> {
-    let postgres_database = Postgres::default()
-        .with_db_name(settings.database_name.as_str())
-        .with_user(settings.username.as_str())
-        .with_password(settings.password.expose_secret());
-
-    postgres_database.start().await.unwrap()
+    TestDb {
+        db_pool,
+        settings,
+        _container: Arc::new(container),
+    }
 }

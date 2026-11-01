@@ -28,53 +28,17 @@ impl TestApp {
     pub fn get_test_db(&self) -> TestDb {
         self.test_db.clone()
     }
-
-    /// Performs cleanup operations for the application.
-    ///
-    /// This asynchronous function is responsible for releasing resources that were
-    /// used by the application. It specifically cleans up the test database by
-    /// invoking its `cleanup` method.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use your_module::YourStruct;
-    ///
-    /// #[tokio::main]
-    /// async fn main() {
-    ///     let app = YourStruct::new();
-    ///     app.cleanup().await;
-    /// }
-    /// ```
-    ///
-    /// # Remarks
-    ///
-    /// Make sure to call this function before shutting down the application to
-    /// ensure all resources are properly released.
-    ///
-    /// # Asynchronous Behavior
-    ///
-    /// This function is `async` and should be awaited to complete the cleanup
-    /// process.
-    ///
-    /// # Errors
-    ///
-    /// Any errors occurring during the cleanup operation will propagate from the
-    /// `test_db.cleanup()` method.
-    pub async fn cleanup(self) {
-        // cleanup resources used by the application
-        self.test_db.cleanup().await
-    }
 }
 
 pub async fn spawn_app() -> TestApp {
+    let database = spawn_db().await;
+
     let configuration = {
         let mut c = get_configuration().expect("Failed to read configuration.");
         c.application.port = 0;
+        c.database = database.db_settings();
         c
     };
-
-    let database = spawn_db().await;
 
     let application: Application = Application::build(configuration.clone())
         .await
