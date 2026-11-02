@@ -4,6 +4,7 @@ use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::email_settings::EmailSettings;
 use crate::app::config::environment::Environment;
 use crate::app::config::subscription_settings::SubscriptionSettings;
+use crate::app::config::telemetry_settings::TelemetrySettings;
 use serde::Deserialize;
 
 /// Top-level application settings.
@@ -17,6 +18,7 @@ pub struct Settings {
     pub cors: CorsSettings,
     pub email: EmailSettings,
     pub subscriptions: SubscriptionSettings,
+    pub telemetry: TelemetrySettings,
 }
 
 /// Loads the application configuration from multiple sources.

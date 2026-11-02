@@ -40,6 +40,8 @@ pub async fn subscribe<S: SubscriptionServicePort>(
     request: web::Json<SubscribeRequestDto>,
     subscription_service: web::Data<S>,
 ) -> Result<ApiSuccess<SubscriptionResponseDto>, ApiError> {
+    let request_span = tracing::info_span!("Received subscription request", request=%request.0);
+    let _request_span_guard = request_span.enter();
     let domain_req = request.try_into_domain()?;
     let subscription = subscription_service.subscribe(&domain_req).await?;
 

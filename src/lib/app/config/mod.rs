@@ -5,3 +5,4 @@ pub mod email_settings;
 pub mod environment;
 pub mod settings;
 pub mod subscription_settings;
+mod telemetry_settings;

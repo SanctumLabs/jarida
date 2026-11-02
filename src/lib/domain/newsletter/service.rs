@@ -61,20 +61,30 @@ where
         let token = ConfirmationToken::generate();
         let subscription = match self.datastore.find_subscriber(req.email()).await? {
             None => {
+                tracing::info!(
+                    "Subscriber with email {} not found, creating a new one",
+                    req.email().as_ref()
+                );
                 let subscriber = Subscriber::new(req.name().clone(), req.email().clone());
                 let subscription = Subscription::pending(subscriber);
                 // A new Subscriber has been sent nothing yet.
                 self.datastore
                     .insert_subscription(&subscription, &token, 0)
                     .await?;
+                tracing::info!("Saved subscription: {}", subscription.id().as_uuid());
                 subscription
             }
             Some(mut subscriber) => {
+                tracing::info!(
+                    "Subscriber {} found, finding latest subscription",
+                    subscriber.id().as_uuid()
+                );
                 let latest = self.datastore.find_latest_subscription(&subscriber).await?;
                 if latest
                     .as_ref()
                     .is_some_and(|latest| latest.status() == SubscriptionStatus::Confirmed)
                 {
+                    tracing::error!("Subscriber already confirmed, flagging as duplicate");
                     return Err(SubscribeError::Duplicate {
                         email: req.email().clone(),
                     });
@@ -87,6 +97,7 @@ where
                 let now = Utc::now();
                 if let Some(retry_at) = self.confirmation_request_limit.next_allowed_at(&sent, &now)
                 {
+                    tracing::error!("Too many confirmation requests for email {}", req.email());
                     return Err(SubscribeError::TooManyConfirmationRequests {
                         email: req.email().clone(),
                         retry_at,
@@ -120,6 +131,10 @@ where
             .send_confirmation_request(subscription.subscriber(), &token)
             .await
             .with_context(|| {
+                tracing::error!(
+                    "Failed to send the confirmation request for subscription {}",
+                    subscription.id().as_uuid()
+                );
                 format!(
                     "failed to send the confirmation request for subscription {}",
                     subscription.id().as_uuid()
@@ -153,8 +168,16 @@ where
         // A concurrent Subscribe for the same Email Address (a double-clicked form) can write
         // between this one's read and write. Reading again makes this one a resend of its result.
         match self.try_subscribe(req).await {
-            Err(SubscribeError::ChangedConcurrently { .. }) => self.try_subscribe(req).await,
-            result => result,
+            Err(SubscribeError::ChangedConcurrently { .. }) => {
+                tracing::warn!(
+                    "Subscription failed due to concurrent change, trying re-subscription"
+                );
+                self.try_subscribe(req).await
+            }
+            result => {
+                tracing::info!("Subscription result: {:?}", result);
+                result
+            }
         }
     }
 
@@ -167,6 +190,7 @@ where
     /// - [ConfirmError::Expired] if its Confirmation Window has passed.
     /// - Propagates any [ConfirmError] returned by the [SubscriptionDatastorePort].
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+        tracing::debug!("Confirming the subscription with token {}", req.token());
         let mut subscription = self
             .datastore
             .find_subscription_by_token(req.token())

@@ -62,6 +62,10 @@ impl EmailSenderPort for ResendEmailSender {
         subscriber: &Subscriber,
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
+        tracing::info!(
+            "Sending the confirmation request for email {}",
+            subscriber.email()
+        );
         let link = confirmation_link(&self.app_base_url, token);
         let html = format!(
             "<p>Hello {name},</p>\

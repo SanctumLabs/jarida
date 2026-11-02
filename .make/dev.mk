@@ -7,10 +7,13 @@ update: ## Runs an update with the latest versions of all dependencies, e.g make
 	@echo "Updating all dependencies to latest versions"
 	cargo update
 
+# log level to use when running the application locally. Other options are info, trace, warn, error
+LOG_LEVEL ?= debug
+
 .PHONY: run
-run: ## Runs the application, e.g make run
+run: ## Runs the application, e.g make run LOG_LEVEL=debug, LOG_LEVEL is optional and defaults to debug
 	@echo "Running application"
-	cargo run
+	RUST_LOG=$(LOG_LEVEL) cargo run
 
 .PHONY: expand
 expand: ## Expands the application's macros for inspection, e.g make expand
