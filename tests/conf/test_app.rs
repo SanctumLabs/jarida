@@ -1,14 +1,21 @@
 use crate::conf::test_db::{TestDb, spawn_db};
 use jarida_lib::app::application::Application;
-use jarida_lib::app::config::settings::{Settings, get_configuration};
-use jarida_lib::infra::telemetry::logging::setup_logging;
+use jarida_lib::app::config::settings::get_configuration;
+use jarida_lib::infra::telemetry::logging::{get_logger_subscriber, init_logger_subscriber};
 use once_cell::sync::Lazy;
 
-// Ensure that the `tracing` stack is only initialised once using `once_cell`
-static TRACING: Lazy<Settings> = Lazy::new(|| {
-    let config = get_configuration().expect("Failed to load configuration.");
-    setup_logging(config.clone());
-    config
+/// Initialises the `tracing` stack once for the whole test binary. Logs go to stdout when
+/// `TEST_LOG` is set to anything but `false` or `0` (`make test.integration` sets it to `true`),
+/// and are discarded otherwise. `RUST_LOG` overrides the `debug` default.
+static TRACING: Lazy<()> = Lazy::new(|| {
+    let name = "jarida-test".to_string();
+    let level = "debug".to_string();
+    let show_logs = std::env::var("TEST_LOG").is_ok_and(|v| v != "false" && v != "0");
+    if show_logs {
+        init_logger_subscriber(get_logger_subscriber(name, level, std::io::stdout));
+    } else {
+        init_logger_subscriber(get_logger_subscriber(name, level, std::io::sink));
+    }
 });
 
 #[derive(Debug)]
@@ -45,14 +52,10 @@ pub async fn spawn_app() -> TestApp {
     let configuration = {
         let mut c = get_configuration().expect("Failed to read configuration.");
         c.application.port = 0;
-        c.application.name = "jarida-test".to_string();
         c.database = database.db_settings();
-        c.telemetry.level = "debug".to_string();
         c
     };
 
-    // All other invocations will instead skip execution.
-    // Ensure that the `tracing` stack is only initialised once using `once_cell`
     Lazy::force(&TRACING);
 
     let application: Application = Application::build(configuration.clone())

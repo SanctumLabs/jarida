@@ -5,7 +5,7 @@ use jarida_lib::infra::telemetry::logging::setup_logging;
 #[tokio::main]
 async fn main() -> Result<(), std::io::Error> {
     let configuration = get_configuration().expect("Failed to read configuration");
-    setup_logging(configuration.clone());
+    setup_logging(&configuration);
 
     let application = Application::build(configuration).await?;
     application.run().await?;

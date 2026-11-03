@@ -68,13 +68,15 @@ FROM gcr.io/distroless/${DISTROLESS_VARIANT}:nonroot AS runtime
 
 # The server reads configuration/base.yaml and configuration/<APP_ENVIRONMENT>.yaml relative to
 # its working directory, then APP_* environment variables (e.g. APP_DATABASE__HOST).
+# The log level comes from `telemetry.level` (APP_TELEMETRY__LEVEL). RUST_LOG, when set at run
+# time, replaces it entirely, and any target it doesn't name (actix, sqlx, the request spans) is
+# then dropped, so it is left unset here.
 WORKDIR /app
 COPY configuration ./configuration
 COPY --from=builder /app/target/release/jarida_server /usr/local/bin/jarida_server
 
 ENV APP_ENVIRONMENT=production \
-    APP_APPLICATION__PORT=8080 \
-    RUST_LOG=jarida_lib=info,tower_http=info
+    APP_APPLICATION__PORT=8080
 
 EXPOSE 8080
 

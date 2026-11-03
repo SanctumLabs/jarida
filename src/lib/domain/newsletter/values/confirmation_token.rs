@@ -1,4 +1,4 @@
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -9,8 +9,15 @@ const TOKEN_LENGTH: usize = 32;
 ///
 /// A token is 32 lowercase hexadecimal characters. Generated tokens carry the 122 random bits of a
 /// v4 UUID, which come from the operating system's secure random number generator.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ConfirmationToken(String);
+
+/// Redacted: a token in a log line or a `{:?}` dump would let its reader Confirm the Subscription.
+impl Debug for ConfirmationToken {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfirmationToken(<redacted>)")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("confirmation token must be {TOKEN_LENGTH} lowercase hexadecimal characters")]
@@ -51,6 +58,12 @@ impl Display for ConfirmationToken {
 mod tests {
     use super::ConfirmationToken;
     use claims::{assert_err, assert_ok_eq};
+
+    #[test]
+    fn debug_output_does_not_reveal_the_token() {
+        let token = ConfirmationToken::generate();
+        assert!(!format!("{token:?}").contains(token.as_ref()));
+    }
 
     #[test]
     fn a_generated_token_is_well_formed() {

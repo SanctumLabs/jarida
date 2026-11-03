@@ -58,40 +58,33 @@ where
     /// - As [SubscriptionServicePort::subscribe], and [SubscribeError::ChangedConcurrently] when
     ///   a concurrent Subscribe changed what this attempt read.
     #[tracing::instrument(
-        name = "Attempt to subscribe a user",
-        skip(req, self),
-        fields(
-            request = %req
-        )
+        name = "Subscribe attempt",
+        skip_all,
+        fields(subscriber_id = tracing::field::Empty)
     )]
     async fn try_subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
         let token = ConfirmationToken::generate();
         let subscription = match self.datastore.find_subscriber(req.email()).await? {
             None => {
-                tracing::info!(
-                    "Subscriber with email {} not found, creating a new one",
-                    req.email().as_ref()
-                );
                 let subscriber = Subscriber::new(req.name().clone(), req.email().clone());
                 let subscription = Subscription::pending(subscriber);
                 // A new Subscriber has been sent nothing yet.
                 self.datastore
                     .insert_subscription(&subscription, &token, 0)
                     .await?;
-                tracing::info!("Saved subscription: {}", subscription.id().as_uuid());
                 subscription
             }
             Some(mut subscriber) => {
-                tracing::info!(
-                    "Subscriber {} found, finding latest subscription",
-                    subscriber.id().as_uuid()
+                tracing::Span::current().record(
+                    "subscriber_id",
+                    tracing::field::display(subscriber.id().as_uuid()),
                 );
                 let latest = self.datastore.find_latest_subscription(&subscriber).await?;
                 if latest
                     .as_ref()
                     .is_some_and(|latest| latest.status() == SubscriptionStatus::Confirmed)
                 {
-                    tracing::error!("Subscriber already confirmed, flagging as duplicate");
+                    tracing::info!("subscriber already has a confirmed subscription");
                     return Err(SubscribeError::Duplicate {
                         email: req.email().clone(),
                     });
@@ -104,7 +97,7 @@ where
                 let now = Utc::now();
                 if let Some(retry_at) = self.confirmation_request_limit.next_allowed_at(&sent, &now)
                 {
-                    tracing::error!("Too many confirmation requests for email {}", req.email());
+                    tracing::info!(%retry_at, "confirmation request limit reached");
                     return Err(SubscribeError::TooManyConfirmationRequests {
                         email: req.email().clone(),
                         retry_at,
@@ -138,15 +131,15 @@ where
             .send_confirmation_request(subscription.subscriber(), &token)
             .await
             .with_context(|| {
-                tracing::error!(
-                    "Failed to send the confirmation request for subscription {}",
-                    subscription.id().as_uuid()
-                );
                 format!(
                     "failed to send the confirmation request for subscription {}",
                     subscription.id().as_uuid()
                 )
             })?;
+        tracing::info!(
+            subscription_id = %subscription.id().as_uuid(),
+            "confirmation request sent"
+        );
         // todo: add metrics
 
         Ok(subscription)
@@ -171,27 +164,16 @@ where
     /// - Propagates any other [SubscribeError] returned by the [SubscriptionDatastorePort].
     /// - [SubscribeError::Unknown] if the Confirmation Request cannot be sent. What was persisted
     ///   stays, so the Subscription is still Pending and Subscribing again resends.
-    #[tracing::instrument(
-        name = "Subscribe a new user",
-        skip(req, self),
-        fields(
-            request = %req
-        )
-    )]
+    #[tracing::instrument(name = "Subscribe", skip_all)]
     async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
         // A concurrent Subscribe for the same Email Address (a double-clicked form) can write
         // between this one's read and write. Reading again makes this one a resend of its result.
         match self.try_subscribe(req).await {
             Err(SubscribeError::ChangedConcurrently { .. }) => {
-                tracing::warn!(
-                    "Subscription failed due to concurrent change, trying re-subscription"
-                );
+                tracing::info!("changed concurrently, subscribing again");
                 self.try_subscribe(req).await
             }
-            result => {
-                tracing::info!("Subscription result: {:?}", result);
-                result
-            }
+            result => result,
         }
     }
 
@@ -203,10 +185,8 @@ where
     /// - [ConfirmError::UnknownToken] if no Subscription was given the token.
     /// - [ConfirmError::Expired] if its Confirmation Window has passed.
     /// - Propagates any [ConfirmError] returned by the [SubscriptionDatastorePort].
-    ///
-    #[tracing::instrument(name = "Confirm a subscription from provided token", skip(req, self))]
+    #[tracing::instrument(name = "Confirm", skip_all)]
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
-        tracing::debug!("Confirming the subscription with token {}", req.token());
         let mut subscription = self
             .datastore
             .find_subscription_by_token(req.token())

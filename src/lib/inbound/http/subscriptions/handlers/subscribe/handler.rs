@@ -36,18 +36,11 @@ impl From<SubscribeError> for ApiError {
     }
 }
 
-#[tracing::instrument(
-    name = "Adding a new subscriber",
-    skip(request, subscription_service),
-    fields(
-        request = %request.0
-    )
-)]
+#[tracing::instrument(name = "Subscribe request", skip_all)]
 pub async fn subscribe<S: SubscriptionServicePort>(
     request: web::Json<SubscribeRequestDto>,
     subscription_service: web::Data<S>,
 ) -> Result<ApiSuccess<SubscriptionResponseDto>, ApiError> {
-    tracing::info!("Received subscription request");
     let domain_req = request.try_into_domain()?;
     let subscription = subscription_service.subscribe(&domain_req).await?;
 

@@ -41,16 +41,15 @@ impl SubscriptionDatastore {
     /// Subscriber run one at a time. A Subscriber with no row yet has nothing to lock.
     #[tracing::instrument(
         name = "Lock a subscriber row in the database",
-        skip(tx, subscriber),
+        skip_all,
         fields(
-            subscriber = %subscriber,
+            subscriber_id = %subscriber.id().as_uuid(),
         )
     )]
     async fn lock_subscriber(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
     ) -> Result<(), anyhow::Error> {
-        tracing::debug!("Locking subscriber: {}", subscriber.id().as_uuid());
         sqlx::query!(
             r#"SELECT id FROM subscribers WHERE id = $1 FOR UPDATE"#,
             subscriber.id().as_uuid(),
@@ -68,19 +67,15 @@ impl SubscriptionDatastore {
     /// concurrent insert of them fails on the unique email instead.
     #[tracing::instrument(
         name = "Lock and read a subscriber row in the database",
-        skip(tx, subscriber),
+        skip_all,
         fields(
-            subscriber = %subscriber,
+            subscriber_id = %subscriber.id().as_uuid(),
         )
     )]
     async fn lock_and_read(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
     ) -> Result<(Option<(Uuid, String)>, usize), anyhow::Error> {
-        tracing::debug!(
-            "Locking and reading subscriber: {}",
-            subscriber.id().as_uuid()
-        );
         Self::lock_subscriber(tx, subscriber).await?;
 
         let latest = sqlx::query!(
@@ -93,10 +88,6 @@ impl SubscriptionDatastore {
         .fetch_optional(&mut **tx)
         .await
         .with_context(|| {
-            tracing::error!(
-                "Failed to look up the latest subscription of subscriber {}",
-                subscriber.id().as_uuid()
-            );
             format!(
                 "failed to look up the latest subscription of subscriber {}",
                 subscriber.id().as_uuid()
@@ -112,10 +103,6 @@ impl SubscriptionDatastore {
         .fetch_one(&mut **tx)
         .await
         .with_context(|| {
-            tracing::error!(
-                "Failed to count the confirmation requests of subscriber {}",
-                subscriber.id().as_uuid()
-            );
             format!(
                 "failed to count the confirmation requests of subscriber {}",
                 subscriber.id().as_uuid()
@@ -131,16 +118,15 @@ impl SubscriptionDatastore {
     /// Inserts a new Subscriber, or gives a returning one (same id) the name they gave this time.
     #[tracing::instrument(
         name = "Save a new subscriber in the database",
-        skip(tx, subscriber),
+        skip_all,
         fields(
-            subscriber = %subscriber,
+            subscriber_id = %subscriber.id().as_uuid(),
         )
     )]
     async fn save_subscriber(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
     ) -> Result<(), SubscribeError> {
-        tracing::info!("Saving subscriber: {}", subscriber.email().as_ref());
         sqlx::query!(
             r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)
             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = now()"#,
@@ -152,16 +138,12 @@ impl SubscriptionDatastore {
         .await
         .map_err(|e| {
             if is_unique_constraint_violation(&e) {
-                tracing::error!(
-                    "Subscriber {} has changed concurrently",
-                    subscriber.id().as_uuid()
-                );
+                tracing::debug!("subscriber changed concurrently while saving");
                 // Another Subscribe created a Subscriber with this Email Address since we looked.
                 SubscribeError::ChangedConcurrently {
                     email: subscriber.email().clone(),
                 }
             } else {
-                tracing::error!("Failed to save subscriber {}", subscriber.email().as_ref());
                 anyhow!(e)
                     .context(format!(
                         "failed to save subscriber {}",
@@ -176,9 +158,9 @@ impl SubscriptionDatastore {
     /// Stores `token` for `subscription`, issued with its latest Confirmation Request.
     #[tracing::instrument(
         name = "Save token database",
-        skip(tx, subscription, token),
+        skip_all,
         fields(
-            subscription = %subscription,
+            subscription_id = %subscription.id().as_uuid(),
         )
     )]
     async fn save_token(
@@ -186,10 +168,6 @@ impl SubscriptionDatastore {
         subscription: &Subscription,
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
-        tracing::info!(
-            "Saving token for subscription: {}",
-            subscription.id().as_uuid()
-        );
         sqlx::query!(
             r#"INSERT INTO subscription_tokens(token, subscription_id, created_at) VALUES ($1, $2, $3)"#,
             token.as_ref(),
@@ -199,7 +177,6 @@ impl SubscriptionDatastore {
         .execute(&mut **tx)
         .await
         .with_context(|| {
-            tracing::error!("Failed to save a confirmation token of subscription {}", subscription.id().as_uuid());
             format!(
                 "failed to save a confirmation token of subscription {}",
                 subscription.id().as_uuid()
@@ -210,18 +187,11 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
-    #[tracing::instrument(
-        name = "Fetching a subscriber by email",
-        skip(email, self),
-        fields(
-            email = %email,
-        )
-    )]
+    #[tracing::instrument(name = "Fetching a subscriber by email", skip_all)]
     async fn find_subscriber(
         &self,
         email: &EmailAddress,
     ) -> Result<Option<Subscriber>, SubscribeError> {
-        tracing::info!("Fetching subscriber with email: {}", email.as_ref());
         let row = sqlx::query!(
             r#"SELECT id, name, email FROM subscribers WHERE email = $1"#,
             email.as_ref(),
@@ -244,19 +214,15 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
     #[tracing::instrument(
         name = "Find latest subscription for subscriber in the database",
-        skip(subscriber, self),
+        skip_all,
         fields(
-            subscriber = %subscriber,
+            subscriber_id = %subscriber.id().as_uuid(),
         )
     )]
     async fn find_latest_subscription(
         &self,
         subscriber: &Subscriber,
     ) -> Result<Option<Subscription>, SubscribeError> {
-        tracing::info!(
-            "Looking up the latest subscription of subscriber {}",
-            subscriber.id().as_uuid()
-        );
         let row = sqlx::query!(
             r#"SELECT s.id, s.status, s.subscribed_at,
                 COALESCE(
@@ -272,7 +238,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         .fetch_optional(self.client.pool())
         .await
         .with_context(|| {
-            tracing::error!("Failed to look up the latest subscription of subscriber {}", subscriber.id().as_uuid());
             format!(
                 "failed to look up the latest subscription of subscriber {}",
                 subscriber.id().as_uuid()
@@ -282,8 +247,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         let Some(row) = row else {
             return Ok(None);
         };
-
-        tracing::info!("Found latest subscription: {}", row.id);
 
         Ok(Some(Subscription::restore(
             SubscriptionId::from(row.id),
@@ -297,19 +260,15 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
     #[tracing::instrument(
         name = "Find confirmation requests of subscriber in the database",
-        skip(subscriber, self),
+        skip_all,
         fields(
-            subscriber = %subscriber,
+            subscriber_id = %subscriber.id().as_uuid(),
         )
     )]
     async fn find_confirmation_requests(
         &self,
         subscriber: &Subscriber,
     ) -> Result<Vec<DateTime<Utc>>, SubscribeError> {
-        tracing::info!(
-            "Looking up the confirmation requests of subscriber {}",
-            subscriber.id().as_uuid()
-        );
         let sent = sqlx::query_scalar!(
             r#"SELECT t.created_at FROM subscription_tokens t
             JOIN subscriptions s ON s.id = t.subscription_id
@@ -320,10 +279,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         .fetch_all(self.client.pool())
         .await
         .with_context(|| {
-            tracing::error!(
-                "Failed to look up the confirmation requests of subscriber {}",
-                subscriber.id().as_uuid()
-            );
             format!(
                 "failed to look up the confirmation requests of subscriber {}",
                 subscriber.id().as_uuid()
@@ -335,9 +290,9 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
     #[tracing::instrument(
         name = "Insert a new subscription in the database",
-        skip(subscription, token, expected_requests, self),
+        skip_all,
         fields(
-            subscription = %subscription,
+            subscription_id = %subscription.id().as_uuid(),
             expected_requests = %expected_requests,
         )
     )]
@@ -347,10 +302,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         token: &ConfirmationToken,
         expected_requests: usize,
     ) -> Result<(), SubscribeError> {
-        tracing::info!(
-            "Inserting subscription for subscriber: {}",
-            subscription.subscriber().email().as_ref()
-        );
         let subscriber = subscription.subscriber();
 
         let mut tx = self
@@ -362,10 +313,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
         let (_, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
         if sent != expected_requests {
-            tracing::error!(
-                "Subscription for subscriber {} has changed concurrently",
-                subscriber.email().as_ref()
-            );
+            tracing::debug!(sent, expected_requests, "subscriber changed concurrently");
             return Err(SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),
             });
@@ -390,16 +338,14 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to commit the subscription")?;
 
-        tracing::info!("Saved subscription: {}", subscription.id().as_uuid());
-
         Ok(())
     }
 
     #[tracing::instrument(
         name = "Renew confirmation request of a subscription in the database",
-        skip(subscription, expected_requests, self),
+        skip_all,
         fields(
-            subscription = %subscription,
+            subscription_id = %subscription.id().as_uuid(),
             expected_requests = %expected_requests,
         )
     )]
@@ -409,10 +355,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         token: &ConfirmationToken,
         expected_requests: usize,
     ) -> Result<(), SubscribeError> {
-        tracing::info!(
-            "Renewing the confirmation request of subscription {}",
-            subscription.id().as_uuid()
-        );
         let subscriber = subscription.subscriber();
 
         let mut tx = self
@@ -428,10 +370,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             != Some((subscription.id().as_uuid(), pending))
             || sent != expected_requests
         {
-            tracing::error!(
-                "Failed to renew the confirmation request of subscription {}",
-                subscription.id().as_uuid()
-            );
+            tracing::debug!(sent, expected_requests, "subscription changed concurrently");
             return Err(SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),
             });
@@ -447,7 +386,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(())
     }
 
-    #[tracing::instrument(name = "Find subscription by token in the database", skip(token, self))]
+    #[tracing::instrument(name = "Find subscription by token in the database", skip_all)]
     async fn find_subscription_by_token(
         &self,
         token: &ConfirmationToken,
@@ -489,9 +428,9 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
     #[tracing::instrument(
         name = "Update subscription status in the database",
-        skip(subscription, self),
+        skip_all,
         fields(
-            subscription = %subscription,
+            subscription_id = %subscription.id().as_uuid(),
         )
     )]
     async fn update_subscription_status(

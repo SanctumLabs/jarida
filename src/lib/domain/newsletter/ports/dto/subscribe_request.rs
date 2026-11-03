@@ -1,7 +1,6 @@
 use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use chrono::{DateTime, Utc};
-use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
 /// A request to Subscribe: who is asking, and where the Newsletter should go.
@@ -22,12 +21,6 @@ impl SubscribeRequest {
 
     pub fn email(&self) -> &EmailAddress {
         &self.email
-    }
-}
-
-impl Display for SubscribeRequest {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "(name={}, email={})", self.name, self.email)
     }
 }
 
