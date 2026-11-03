@@ -15,6 +15,7 @@ dependencies = [
  "derive_more",
  "env_logger",
  "fake",
+ "once_cell",
  "quickcheck",
  "quickcheck_macros",
  "rand 0.10.3",

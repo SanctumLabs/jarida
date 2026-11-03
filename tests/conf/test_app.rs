@@ -1,6 +1,15 @@
 use crate::conf::test_db::{TestDb, spawn_db};
 use jarida_lib::app::application::Application;
-use jarida_lib::app::config::settings::get_configuration;
+use jarida_lib::app::config::settings::{Settings, get_configuration};
+use jarida_lib::infra::telemetry::logging::setup_logging;
+use once_cell::sync::Lazy;
+
+// Ensure that the `tracing` stack is only initialised once using `once_cell`
+static TRACING: Lazy<Settings> = Lazy::new(|| {
+    let config = get_configuration().expect("Failed to load configuration.");
+    setup_logging(config.clone());
+    config
+});
 
 #[derive(Debug)]
 pub struct TestApp {
@@ -36,9 +45,15 @@ pub async fn spawn_app() -> TestApp {
     let configuration = {
         let mut c = get_configuration().expect("Failed to read configuration.");
         c.application.port = 0;
+        c.application.name = "jarida-test".to_string();
         c.database = database.db_settings();
+        c.telemetry.level = "debug".to_string();
         c
     };
+
+    // All other invocations will instead skip execution.
+    // Ensure that the `tracing` stack is only initialised once using `once_cell`
+    Lazy::force(&TRACING);
 
     let application: Application = Application::build(configuration.clone())
         .await

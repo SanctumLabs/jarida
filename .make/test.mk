@@ -2,6 +2,9 @@
 ## Testing utility commands
 ####################################################
 
+# default variables
+TEST_LOG ?= true
+
 .PHONY: test
 test: test.unit test.integration ## Runs unit and integration tests, e.g. make test
 
@@ -12,9 +15,9 @@ test.unit: ## Runs the in-process tests (lib, bins and doc tests). Needs no data
 	cargo test --doc
 
 .PHONY: test.integration
-test.integration: ## Runs the integration tests in tests/. Each test starts a Postgres container, so Docker must be running, e.g. make test.integration
+test.integration: ## Runs the integration tests in tests/. Each test starts a Postgres container, so Docker must be running, e.g. make test.integration TEST_LOG=false, TEST_LOG is defaulted to true
 	@echo "Running integration tests"
-	cargo test --test integration
+	TEST_LOG=$(TEST_LOG) cargo test --test integration
 
 # Ref: https://github.com/xd009642/tarpaulin
 .PHONY: test.coverage

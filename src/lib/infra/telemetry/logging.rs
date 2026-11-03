@@ -1,3 +1,5 @@
+use crate::app::config::settings::Settings;
+use std::env::var;
 use tracing::Subscriber;
 use tracing::subscriber::set_global_default;
 use tracing_bunyan_formatter::{BunyanFormattingLayer, JsonStorageLayer};
@@ -55,4 +57,18 @@ pub fn init_logger_subscriber(subscriber: impl Subscriber + Send + Sync) {
     LogTracer::init().expect("Failed to set logger");
     // Set the composed registry as the global default
     set_global_default(subscriber).expect("Failed to set subscriber");
+}
+
+pub fn setup_logging(configuration: Settings) {
+    if var("TEST_LOG").is_ok() {
+        let subscriber = get_logger_subscriber("jarida-test".into(), "test".into(), std::io::sink);
+        init_logger_subscriber(subscriber);
+    } else {
+        let subscriber = get_logger_subscriber(
+            configuration.clone().application.name.into(),
+            configuration.clone().telemetry.level.into(),
+            std::io::stdout,
+        );
+        init_logger_subscriber(subscriber);
+    }
 }

@@ -29,7 +29,7 @@ impl Display for Subscription {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} | {} | {} | {}",
+            "id={} | name={} | email={} | status={}",
             self.id.as_uuid(),
             self.subscriber.name(),
             self.subscriber.email(),

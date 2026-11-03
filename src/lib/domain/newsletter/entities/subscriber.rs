@@ -1,6 +1,7 @@
 use crate::domain::newsletter::entities::id::SubscriberId;
 use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+use std::fmt::{Display, Formatter};
 
 /// A person known to the Newsletter by their [`EmailAddress`] and [`SubscriberName`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,5 +37,17 @@ impl Subscriber {
 
     pub fn email(&self) -> &EmailAddress {
         &self.email
+    }
+}
+
+impl Display for Subscriber {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(id={}, name={}, email={})",
+            self.id.as_uuid(),
+            self.name,
+            self.email
+        )
     }
 }

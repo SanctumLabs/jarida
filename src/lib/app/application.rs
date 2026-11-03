@@ -5,13 +5,11 @@ use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationR
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
-use crate::infra::telemetry::logging::{get_logger_subscriber, init_logger_subscriber};
 use crate::outbound::clients::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
-use actix_web::middleware::Logger;
 use actix_web::{App, HttpServer, dev::Server, web};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -33,13 +31,6 @@ impl Application {
     /// # Errors
     /// Returns `std::io::Error` if binding to the address fails.
     pub async fn build(configuration: Settings) -> Result<Self, std::io::Error> {
-        let subscriber = get_logger_subscriber(
-            configuration.clone().application.name.into(),
-            configuration.clone().telemetry.level.into(),
-            std::io::stdout,
-        );
-        init_logger_subscriber(subscriber);
-
         let address = format!(
             "{}:{}",
             configuration.application.host, configuration.application.port
@@ -99,10 +90,8 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
 
     let server = HttpServer::new(move || {
         App::new()
-            .wrap(Logger::default())
             .wrap(TracingLogger::default())
             // .wrap(cors_settings.build_cors())
-            // .wrap(TracingLogger::default())
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())

@@ -39,6 +39,13 @@ impl SubscriptionDatastore {
     /// Locks a Subscriber's row until `tx` ends. Every write that depends on a Subscription's
     /// status takes this lock first (Subscribe writes and Confirm), so those writes for one
     /// Subscriber run one at a time. A Subscriber with no row yet has nothing to lock.
+    #[tracing::instrument(
+        name = "Lock a subscriber row in the database",
+        skip(tx, subscriber),
+        fields(
+            subscriber = %subscriber,
+        )
+    )]
     async fn lock_subscriber(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
@@ -59,6 +66,13 @@ impl SubscriptionDatastore {
     /// one at a time, then reads their latest Subscription's id and status and how many
     /// Confirmation Requests they have been sent. A new Subscriber has no row to lock; a
     /// concurrent insert of them fails on the unique email instead.
+    #[tracing::instrument(
+        name = "Lock and read a subscriber row in the database",
+        skip(tx, subscriber),
+        fields(
+            subscriber = %subscriber,
+        )
+    )]
     async fn lock_and_read(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
@@ -115,6 +129,13 @@ impl SubscriptionDatastore {
     }
 
     /// Inserts a new Subscriber, or gives a returning one (same id) the name they gave this time.
+    #[tracing::instrument(
+        name = "Save a new subscriber in the database",
+        skip(tx, subscriber),
+        fields(
+            subscriber = %subscriber,
+        )
+    )]
     async fn save_subscriber(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
@@ -153,6 +174,13 @@ impl SubscriptionDatastore {
     }
 
     /// Stores `token` for `subscription`, issued with its latest Confirmation Request.
+    #[tracing::instrument(
+        name = "Save token database",
+        skip(tx, subscription, token),
+        fields(
+            subscription = %subscription,
+        )
+    )]
     async fn save_token(
         tx: &mut Transaction<'_, Postgres>,
         subscription: &Subscription,
@@ -182,13 +210,13 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
-    // #[tracing::instrument(
-    //     name = "Fetching a subscriber.",
-    //     skip(email, self),
-    //     fields(
-    //         email = %email,
-    //     )
-    // )]
+    #[tracing::instrument(
+        name = "Fetching a subscriber by email",
+        skip(email, self),
+        fields(
+            email = %email,
+        )
+    )]
     async fn find_subscriber(
         &self,
         email: &EmailAddress,
@@ -214,6 +242,13 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         )))
     }
 
+    #[tracing::instrument(
+        name = "Find latest subscription for subscriber in the database",
+        skip(subscriber, self),
+        fields(
+            subscriber = %subscriber,
+        )
+    )]
     async fn find_latest_subscription(
         &self,
         subscriber: &Subscriber,
@@ -260,6 +295,13 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         )))
     }
 
+    #[tracing::instrument(
+        name = "Find confirmation requests of subscriber in the database",
+        skip(subscriber, self),
+        fields(
+            subscriber = %subscriber,
+        )
+    )]
     async fn find_confirmation_requests(
         &self,
         subscriber: &Subscriber,
@@ -291,6 +333,14 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(sent)
     }
 
+    #[tracing::instrument(
+        name = "Insert a new subscription in the database",
+        skip(subscription, token, expected_requests, self),
+        fields(
+            subscription = %subscription,
+            expected_requests = %expected_requests,
+        )
+    )]
     async fn insert_subscription(
         &self,
         subscription: &Subscription,
@@ -345,6 +395,14 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "Renew confirmation request of a subscription in the database",
+        skip(subscription, expected_requests, self),
+        fields(
+            subscription = %subscription,
+            expected_requests = %expected_requests,
+        )
+    )]
     async fn renew_confirmation_request(
         &self,
         subscription: &Subscription,
@@ -389,6 +447,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(())
     }
 
+    #[tracing::instrument(name = "Find subscription by token in the database", skip(token, self))]
     async fn find_subscription_by_token(
         &self,
         token: &ConfirmationToken,
@@ -428,6 +487,13 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(Some(subscription))
     }
 
+    #[tracing::instrument(
+        name = "Update subscription status in the database",
+        skip(subscription, self),
+        fields(
+            subscription = %subscription,
+        )
+    )]
     async fn update_subscription_status(
         &self,
         subscription: &Subscription,

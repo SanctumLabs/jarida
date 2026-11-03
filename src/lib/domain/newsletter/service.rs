@@ -57,6 +57,13 @@ where
     ///
     /// - As [SubscriptionServicePort::subscribe], and [SubscribeError::ChangedConcurrently] when
     ///   a concurrent Subscribe changed what this attempt read.
+    #[tracing::instrument(
+        name = "Attempt to subscribe a user",
+        skip(req, self),
+        fields(
+            request = %req
+        )
+    )]
     async fn try_subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
         let token = ConfirmationToken::generate();
         let subscription = match self.datastore.find_subscriber(req.email()).await? {
@@ -164,6 +171,13 @@ where
     /// - Propagates any other [SubscribeError] returned by the [SubscriptionDatastorePort].
     /// - [SubscribeError::Unknown] if the Confirmation Request cannot be sent. What was persisted
     ///   stays, so the Subscription is still Pending and Subscribing again resends.
+    #[tracing::instrument(
+        name = "Subscribe a new user",
+        skip(req, self),
+        fields(
+            request = %req
+        )
+    )]
     async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
         // A concurrent Subscribe for the same Email Address (a double-clicked form) can write
         // between this one's read and write. Reading again makes this one a resend of its result.
@@ -189,6 +203,8 @@ where
     /// - [ConfirmError::UnknownToken] if no Subscription was given the token.
     /// - [ConfirmError::Expired] if its Confirmation Window has passed.
     /// - Propagates any [ConfirmError] returned by the [SubscriptionDatastorePort].
+    ///
+    #[tracing::instrument(name = "Confirm a subscription from provided token", skip(req, self))]
     async fn confirm(&self, req: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
         tracing::debug!("Confirming the subscription with token {}", req.token());
         let mut subscription = self
