@@ -1,6 +1,12 @@
 application:
+  name: "jarida"
   port: 8900
   base_url: "http://127.0.0.1:8900"
+
+telemetry:
+  level: info
+  sink: stdout
+  format: json
 
 database:
   host: "localhost"

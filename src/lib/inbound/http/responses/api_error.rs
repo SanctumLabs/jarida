@@ -33,7 +33,8 @@ pub enum ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        Self::InternalServerError(e.to_string())
+        // `{:#}` keeps the whole context chain: this is where an internal error gets logged.
+        Self::InternalServerError(format!("{e:#}"))
     }
 }
 

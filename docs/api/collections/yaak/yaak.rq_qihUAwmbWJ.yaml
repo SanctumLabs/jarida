@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_qihUAwmbWJ
 createdAt: 2026-10-19T07:21:06.655075
-updatedAt: 2026-11-01T09:17:42.931568
+updatedAt: 2026-11-03T07:14:43.021255
 workspaceId: wk_HyRHACDA3C
 folderId: fl_46NRQub8kq
 authentication: {}
@@ -10,8 +10,8 @@ authenticationType: null
 body:
   text: |-
     {
-      "name": "Jane Doe",
-      "email": "janedoe@example.com"
+      "name": "Testing",
+      "email": "testing123@example.com"
     }
 bodyType: application/json
 description: ''

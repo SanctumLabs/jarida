@@ -36,6 +36,7 @@ impl From<SubscribeError> for ApiError {
     }
 }
 
+#[tracing::instrument(name = "Subscribe request", skip_all)]
 pub async fn subscribe<S: SubscriptionServicePort>(
     request: web::Json<SubscribeRequestDto>,
     subscription_service: web::Data<S>,

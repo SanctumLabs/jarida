@@ -13,7 +13,7 @@ use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use actix_web::{App, HttpServer, dev::Server, web};
 use std::net::TcpListener;
 use std::time::Duration;
-// use tracing_actix_web::TracingLogger;
+use tracing_actix_web::TracingLogger;
 
 pub struct Application {
     port: u16,
@@ -90,8 +90,8 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
 
     let server = HttpServer::new(move || {
         App::new()
+            .wrap(TracingLogger::default())
             // .wrap(cors_settings.build_cors())
-            // .wrap(TracingLogger::default())
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
