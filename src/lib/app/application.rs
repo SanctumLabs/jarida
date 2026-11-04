@@ -5,7 +5,7 @@ use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationR
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
-use crate::outbound::clients::postgres_client::PostgresClient;
+use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;

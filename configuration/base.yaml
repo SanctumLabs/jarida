@@ -13,7 +13,7 @@ database:
   port: 5432
   username: "jarida-user"
   password: "jarida-pass"
-  database_name: "jaridadb"
+  name: "jaridadb"
   require_ssl: false
 
 auth:

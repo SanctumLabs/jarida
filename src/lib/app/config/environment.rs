@@ -2,6 +2,7 @@
 pub enum Environment {
     Local,
     Docker,
+    Staging,
     Production,
 }
 
@@ -11,6 +12,7 @@ impl Environment {
         match self {
             Environment::Local => "local",
             Environment::Docker => "docker",
+            Environment::Staging => "staging",
             Environment::Production => "production",
         }
     }
@@ -23,10 +25,11 @@ impl TryFrom<String> for Environment {
         match s.to_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "docker" => Ok(Self::Docker),
+            "staging" => Ok(Self::Staging),
             "production" => Ok(Self::Production),
             other => Err(format!(
                 "{} is not a supported environment. \
-                Use either 'local', 'docker' or 'production'.",
+                Use either 'local', 'docker', 'staging' or 'production'.",
                 other
             )),
         }

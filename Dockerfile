@@ -76,8 +76,6 @@ COPY configuration ./configuration
 COPY --from=builder /app/target/release/jarida_server /usr/local/bin/jarida_server
 
 ENV APP_ENVIRONMENT=production \
-    APP_APPLICATION__PORT=8080
-
-EXPOSE 8080
+    APP_APPLICATION__PORT=8900
 
 ENTRYPOINT ["/usr/local/bin/jarida_server"]

@@ -38,7 +38,7 @@ pub async fn spawn_db() -> TestDb {
         .database;
 
     let container = Postgres::default()
-        .with_db_name(settings.database_name.as_str())
+        .with_db_name(settings.name.as_str())
         .with_user(settings.username.as_str())
         .with_password(settings.password.expose_secret())
         .start()

@@ -7,6 +7,8 @@
 DOCKER_FILE ?= Dockerfile
 DOCKER_IMAGE ?= jarida-service
 DOCKER_IMAGE_TAG ?= local
+DOCKER_PORT ?= 8900
+DOCKER_HOST_PORT ?= 8900
 
 .PHONY: docker.create.envfile
 docker.create.envfile: ## Create a docker environment file
@@ -26,8 +28,8 @@ docker.run: docker.create.envfile ## Run the Docker container e.g make docker.ru
 		echo "${GREEN} Done building docker Image $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG), running container"; \
 		docker run --env-file .env.docker -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
 	else \
-		echo "${GREEN} Running docker image $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG)"; \
-		docker run --env-file .env.docker -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
+		echo "${GREEN} Running docker image on $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG) on host port $(DOCKER_HOST_PORT)"; \
+		docker run --env-file .env.docker -p $(DOCKER_HOST_PORT):$(DOCKER_PORT) --name=$(DOCKER_IMAGE) -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
 	fi
 
 # See local hadolint install instructions: https://github.com/hadolint/hadolint

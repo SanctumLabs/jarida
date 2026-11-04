@@ -11,7 +11,7 @@ pub struct DatabaseSettings {
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub port: u16,
     pub host: String,
-    pub database_name: String,
+    pub name: String,
     /// If true, forces an SSL connection; otherwise, attempts it but allows fallback.
     pub require_ssl: bool,
 }
@@ -34,6 +34,6 @@ impl DatabaseSettings {
             .password(self.password.expose_secret())
             .port(self.port)
             .ssl_mode(ssl_mode)
-            .database(&self.database_name)
+            .database(&self.name)
     }
 }

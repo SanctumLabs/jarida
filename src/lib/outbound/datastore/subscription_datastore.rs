@@ -8,7 +8,7 @@ use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
-use crate::outbound::clients::postgres_client::PostgresClient;
+use crate::infra::database::postgres_client::PostgresClient;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
