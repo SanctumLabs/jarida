@@ -60,3 +60,7 @@ features = [
     "chrono",
     "migrate"
 ]
+
+# Release profile
+[profile.release]
+strip = true  # Automatically strip symbols from the binary. The binary can run without these symbols

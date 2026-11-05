@@ -29,6 +29,10 @@ pub enum ApiError {
     /// The message is logged but never sent to the client.
     #[error("{0}")]
     InternalServerError(String),
+
+    /// The message is logged but never sent to the client.
+    #[error("{0}")]
+    ServiceUnavailable(String),
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -47,6 +51,7 @@ impl ResponseError for ApiError {
             ApiError::Gone(_) => StatusCode::GONE,
             ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -56,6 +61,10 @@ impl ResponseError for ApiError {
             ApiError::InternalServerError(e) => {
                 tracing::error!("{}", e);
                 "Internal server error".to_string()
+            }
+            ApiError::ServiceUnavailable(e) => {
+                tracing::error!("{}", e);
+                "Service unavailable".to_string()
             }
             ApiError::BadRequest(message)
             | ApiError::Conflict(message)

@@ -65,6 +65,7 @@ impl Application {
 fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
+    let health_check = web::Data::new(postgres_client.clone());
     let subscription_datastore = SubscriptionDatastore::new(postgres_client);
     let email_sender = email_sender(&configuration.email, &configuration.application.base_url)
         .map_err(std::io::Error::other)?;
@@ -97,7 +98,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
             // .app_data(rate_limiter.clone())
             // .wrap(RefreshTokenMiddleware::new())
             .service(api::ApiV1::scope(subscription_service.clone()))
-            .service(monitoring_api::MonitoringApi::routes())
+            .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
         //     .url("/api-docs/openapi.json", openapi.clone())
         // )
