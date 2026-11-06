@@ -20,6 +20,7 @@ pub struct TestDb {
 }
 
 impl TestDb {
+    /// Returns a clone to the database pool this test database is connected to.
     pub fn pool(&self) -> PgPool {
         self.db_pool.clone()
     }

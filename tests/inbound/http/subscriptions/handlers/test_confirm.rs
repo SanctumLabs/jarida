@@ -5,7 +5,7 @@ use crate::conf::test_app::spawn_app;
 use sqlx::PgPool;
 use std::time::Duration;
 
-const EMAIL: &str = "ursula_le_guin@gmail.com";
+const EMAIL: &str = "ursula_le_guin@example.com";
 
 /// Subscribes Ursula and returns the Confirmation Token stored for her.
 async fn subscribe_and_fetch_token(address: &str, pool: &PgPool) -> String {

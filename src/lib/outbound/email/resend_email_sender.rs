@@ -57,6 +57,7 @@ impl ResendEmailSender {
 }
 
 impl EmailSenderPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending the confirmation request through Resend", skip_all)]
     async fn send_confirmation_request(
         &self,
         subscriber: &Subscriber,

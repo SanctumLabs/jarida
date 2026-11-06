@@ -33,7 +33,6 @@ validator = "0.21.0"
 unicode-segmentation = "1.13.3"
 derive_more = { version = "2.1.1" , features = ["from"]}
 chrono = { version = "0.4.45", features = ["serde"] }
-reqwest = { version = "0.13.5", features = ["json"] }
 env_logger = "0.11.11"
 
 [dev-dependencies]
@@ -60,6 +59,12 @@ features = [
     "chrono",
     "migrate"
 ]
+
+[dependencies.reqwest]
+version = "0.13.5"
+default-features = false
+# We need the `json` feature flat to serialize/deserialize JSON payloads
+features = ["json", "rustls"]
 
 # Release profile
 [profile.release]

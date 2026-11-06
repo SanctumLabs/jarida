@@ -3,7 +3,7 @@
 
 use crate::conf::test_app::spawn_app;
 
-const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula_le_guin@gmail.com"}"#;
+const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula_le_guin@example.com"}"#;
 
 /// Moves every Subscription and Confirmation Request 25 hours into the past, so each
 /// 24-hour Confirmation Window has passed.
@@ -62,7 +62,7 @@ async fn subscribe_persists_a_pending_subscription() {
     assert_eq!(
         saved,
         (
-            "ursula_le_guin@gmail.com".to_string(),
+            "ursula_le_guin@example.com".to_string(),
             "le guin".to_string(),
             "pending".to_string()
         )
@@ -105,7 +105,7 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
     // Let the first Subscription's 24-hour Confirmation Window pass.
     expire_subscriptions(&pool).await;
 
-    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@gmail.com"}"#;
+    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
     assert_eq!(200, post_subscribe(&address, renamed).await);
 
     let subscribers: Vec<(String, String)> = sqlx::query_as("SELECT email, name FROM subscribers")
@@ -115,7 +115,7 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
     assert_eq!(
         subscribers,
         vec![(
-            "ursula_le_guin@gmail.com".to_string(),
+            "ursula_le_guin@example.com".to_string(),
             "Ursula K. Le Guin".to_string()
         )]
     );
@@ -148,7 +148,7 @@ async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
     let address = test_app.get_address();
     let pool = test_app.get_test_db().pool();
     assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
-    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@gmail.com"}"#;
+    let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
 
     assert_eq!(200, post_subscribe(&address, renamed).await);
 
