@@ -1,6 +1,7 @@
 //! Generic HTTP client: JSON bodies, auth, per-request headers, a request timeout
 //! and connection pool settings.
 use super::auth::Auth;
+use super::breaker::{CircuitBreaker, CircuitBreakerPolicy};
 use super::budget::RetryBudget;
 use super::error::{HttpError, truncated_body};
 use super::pool::PoolPolicy;
@@ -61,7 +62,7 @@ impl From<HttpError> for FailedAttempt {
 
 /// An HTTP client for one remote service, identified by its base URL.
 ///
-/// Cloning is cheap and clones share the same connection pool and retry budget.
+/// Cloning is cheap and clones share the same connection pool, retry budget and circuit breaker.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
@@ -69,6 +70,7 @@ pub struct HttpClient {
     auth: Auth,
     retry: RetryPolicy,
     budget: Arc<RetryBudget>,
+    breaker: CircuitBreaker,
 }
 
 impl fmt::Debug for HttpClient {
@@ -80,13 +82,15 @@ impl fmt::Debug for HttpClient {
     }
 }
 
-/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, default [`PoolPolicy`] and [`RetryPolicy`].
+/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, default [`PoolPolicy`],
+/// [`RetryPolicy`] and [`CircuitBreakerPolicy`].
 pub struct HttpClientBuilder {
     base_url: String,
     auth: Auth,
     timeout: Duration,
     pool: PoolPolicy,
     retry: RetryPolicy,
+    circuit_breaker: CircuitBreakerPolicy,
 }
 
 impl HttpClientBuilder {
@@ -110,6 +114,11 @@ impl HttpClientBuilder {
         self
     }
 
+    pub fn circuit_breaker(mut self, circuit_breaker: CircuitBreakerPolicy) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
     pub fn build(self) -> Result<HttpClient, anyhow::Error> {
         let inner = self
             .pool
@@ -128,6 +137,7 @@ impl HttpClientBuilder {
             auth: self.auth,
             retry: self.retry,
             budget,
+            breaker: CircuitBreaker::new(self.circuit_breaker),
         })
     }
 }
@@ -140,6 +150,7 @@ impl HttpClient {
             timeout: DEFAULT_TIMEOUT,
             pool: PoolPolicy::default(),
             retry: RetryPolicy::default(),
+            circuit_breaker: CircuitBreakerPolicy::default(),
         }
     }
 
@@ -190,7 +201,8 @@ impl HttpClient {
     }
 
     /// Sends the request, retrying failures the [`RetryPolicy`] allows, and reads the whole
-    /// response. Non-2xx answers become [`HttpError::Status`].
+    /// response. Non-2xx answers become [`HttpError::Status`]. Every attempt first asks the
+    /// circuit breaker, and an open circuit ends the call with [`HttpError::CircuitOpen`].
     async fn send(
         &self,
         method: Method,
@@ -211,10 +223,18 @@ impl HttpClient {
         self.budget.deposit();
         let mut attempt = 1;
         loop {
+            let Some(permit) = self.breaker.try_acquire() else {
+                return Err(HttpError::CircuitOpen);
+            };
+            // The permit lives across the await, so cancelling this call drops it.
             let failed = match self.attempt(method, &url, &headers, body.as_deref()).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    permit.success();
+                    return Ok(response);
+                }
                 Err(failed) => failed,
             };
+            permit.resolve_error(&failed.error);
             let failure = Failure::of(&failed.error).filter(|failure| {
                 attempt < max_attempts && should_retry(idempotent, has_key, failure)
             });
@@ -817,7 +837,16 @@ mod tests {
     async fn put_and_delete_retry_a_500_and_patch_does_not_without_a_key() {
         let server = MockServer::start().await;
         always(&server, 500).await;
-        let http = retrying_client(&server);
+        // Six consecutive 500s through one client would trip the default breaker.
+        let http = HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .retry(fast_retry())
+            .circuit_breaker(CircuitBreakerPolicy {
+                failure_threshold: u32::MAX,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
         let body = json!({});
 
         let put = http.put("/things", &body, RequestOptions::new()).await;
@@ -1140,6 +1169,172 @@ mod tests {
             requests[0].headers.get_all("Authorization").iter().count(),
             1
         );
+    }
+
+    const OPEN: Duration = Duration::from_millis(30);
+
+    /// Threshold 2, a 30 ms open duration and fast retries up to `max_attempts`.
+    fn breaker_client(server: &MockServer, max_attempts: u32) -> HttpClient {
+        HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .retry(RetryPolicy {
+                max_attempts,
+                ..fast_retry()
+            })
+            .circuit_breaker(CircuitBreakerPolicy {
+                failure_threshold: 2,
+                open_duration: OPEN,
+            })
+            .build()
+            .unwrap()
+    }
+
+    async fn get(http: &HttpClient, path: &str) -> Result<HttpResponse, HttpError> {
+        http.get(path, RequestOptions::new()).await
+    }
+
+    fn is_circuit_open(result: &Result<HttpResponse, HttpError>) -> bool {
+        matches!(result, Err(HttpError::CircuitOpen))
+    }
+
+    async fn wait_out_open_duration() {
+        tokio::time::sleep(OPEN + Duration::from_millis(10)).await;
+    }
+
+    #[tokio::test]
+    async fn opens_after_repeated_server_failures_and_then_fails_fast() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = breaker_client(&server, 1);
+
+        for _ in 0..2 {
+            let result = get(&http, "/things").await;
+            assert!(matches!(result, Err(HttpError::Status { status: 500, .. })));
+        }
+        let result = get(&http, "/things").await;
+
+        assert!(is_circuit_open(&result), "got {result:?}");
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_429_or_404_does_not_open_it() {
+        let server = MockServer::start().await;
+        for (route, status) in [("/limited", 429), ("/missing", 404), ("/things", 200)] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+        }
+        let http = breaker_client(&server, 1);
+
+        for _ in 0..5 {
+            let _ = get(&http, "/limited").await;
+            let _ = get(&http, "/missing").await;
+        }
+        let result = get(&http, "/things").await;
+
+        assert_eq!(result.unwrap().status(), 200);
+        assert_eq!(request_count(&server).await, 11);
+    }
+
+    #[tokio::test]
+    async fn a_half_open_probe_that_succeeds_closes_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let http = breaker_client(&server, 1);
+        let _ = get(&http, "/things").await;
+        let _ = get(&http, "/things").await;
+        assert!(is_circuit_open(&get(&http, "/things").await));
+
+        wait_out_open_duration().await;
+        let probe = get(&http, "/things").await;
+
+        assert_eq!(probe.unwrap().status(), 200);
+        // Closed, not half-open: requests after the probe flow again.
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(request_count(&server).await, 5);
+    }
+
+    #[tokio::test]
+    async fn a_half_open_probe_that_fails_reopens_it() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = breaker_client(&server, 1);
+        let _ = get(&http, "/things").await;
+        let _ = get(&http, "/things").await;
+
+        wait_out_open_duration().await;
+        let probe = get(&http, "/things").await;
+        let after = get(&http, "/things").await;
+
+        assert!(matches!(probe, Err(HttpError::Status { status: 500, .. })));
+        assert!(is_circuit_open(&after), "got {after:?}");
+        assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_retry_loop_stops_as_soon_as_the_breaker_opens() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = breaker_client(&server, 5);
+
+        let result = get(&http, "/things").await;
+
+        assert!(is_circuit_open(&result), "got {result:?}");
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_breaker() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let original = breaker_client(&server, 1);
+        let clone = original.clone();
+
+        let _ = get(&original, "/things").await;
+        let _ = get(&clone, "/things").await;
+
+        assert!(is_circuit_open(&get(&original, "/things").await));
+        assert!(is_circuit_open(&get(&clone, "/things").await));
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_probe_reopens_it_and_a_later_probe_gets_through() {
+        let server = MockServer::start().await;
+        for (route, response) in [
+            ("/fail", ResponseTemplate::new(500)),
+            ("/slow", slow()),
+            ("/things", ResponseTemplate::new(200)),
+        ] {
+            Mock::given(path(route))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let http = breaker_client(&server, 1);
+        let _ = get(&http, "/fail").await;
+        let _ = get(&http, "/fail").await;
+        wait_out_open_duration().await;
+
+        // Dropping the request future while the probe is in flight drops its permit.
+        let cancelled = tokio::time::timeout(Duration::from_millis(100), get(&http, "/slow")).await;
+        assert!(cancelled.is_err(), "the probe should still be in flight");
+        assert!(is_circuit_open(&get(&http, "/things").await), "reopened");
+
+        wait_out_open_duration().await;
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(request_count(&server).await, 4);
     }
 
     #[test]
