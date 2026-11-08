@@ -85,8 +85,16 @@ impl EmailSenderPort for ResendEmailSender {
                     HttpError::Timeout => {
                         "Resend did not answer in time; delivery outcome unknown".to_string()
                     }
+                    // A 5xx may come after Resend accepted the request, so it proves nothing.
+                    HttpError::Status { status, .. } if *status >= 500 => format!(
+                        "Resend answered with an error ({status}); delivery outcome unknown"
+                    ),
                     HttpError::Status { status, .. } => {
                         format!("Resend rejected the confirmation request ({status})")
+                    }
+                    HttpError::InvalidRequest { .. } => {
+                        "the confirmation request could not be built (a local error); not sent"
+                            .to_string()
                     }
                     HttpError::ResponseTooLarge => {
                         "Resend accepted the confirmation request but its answer was too large"
@@ -317,6 +325,50 @@ mod tests {
         let chain = chain(&error);
         assert!(error.to_string().contains("rejected"), "{chain}");
         assert!(error.to_string().contains("422"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn a_5xx_names_the_status_and_says_the_delivery_outcome_is_unknown() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(SECRET_BODY))
+            .mount(&server)
+            .await;
+        let sender = sender_from(HttpClient::builder(server.uri()).retry(RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        }));
+
+        let error = send_error(&sender).await;
+
+        let chain = chain(&error);
+        let message = error.to_string();
+        assert!(message.contains("503"), "{chain}");
+        assert!(message.contains("outcome unknown"), "{chain}");
+        assert!(!message.contains("rejected"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_says_so_and_not_that_resend_is_unreachable() {
+        let server = MockServer::start().await;
+        // A newline cannot appear in a header value, so the bearer header cannot be built.
+        let http_client = HttpClient::builder(server.uri())
+            .auth(Auth::Bearer("re_s3cret\nkey".to_string().into()))
+            .build()
+            .unwrap();
+        let sender = ResendEmailSender::new(
+            http_client,
+            "Jarida <newsletter@example.com>".to_string(),
+            "http://127.0.0.1:8900".to_string(),
+        );
+
+        let error = send_error(&sender).await;
+
+        let chain = chain(&error);
+        assert!(error.to_string().contains("could not be built"), "{chain}");
+        assert!(!chain.contains("failed to reach"), "{chain}");
+        assert!(!chain.contains("re_s3cret"), "{chain}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
