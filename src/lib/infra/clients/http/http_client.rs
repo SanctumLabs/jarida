@@ -1449,7 +1449,7 @@ mod tests {
         let http = client_with(
             &server,
             RetryPolicy {
-                max_delay: Duration::from_millis(50),
+                max_delay: Duration::from_secs(2),
                 ..single_retry_budget()
             },
         );
@@ -1459,7 +1459,8 @@ mod tests {
 
         assert!(matches!(result, Err(HttpError::Status { status: 429, .. })));
         assert_eq!(request_count(&server).await, 1);
-        assert!(started.elapsed() < Duration::from_millis(50), "no sleep");
+        // Neither the hour asked for nor the 2 s maximum delay was waited.
+        assert!(started.elapsed() < Duration::from_secs(1), "no sleep");
         // The one stored retry is still there for the next call.
         let _ = http.get("/things", RequestOptions::new()).await;
         assert_eq!(request_count(&server).await, 3);
