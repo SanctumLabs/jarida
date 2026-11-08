@@ -776,6 +776,8 @@ mod tests {
         }
     }
 
+    // Pins only the error kind and promptness; the retry decision for `Connection` itself is
+    // pinned by the `should_retry` unit test.
     #[tokio::test]
     async fn post_retries_connection_errors_even_without_a_key() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -912,6 +914,9 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(request_count(&server).await, 2);
         assert!(started.elapsed() < Duration::from_secs(1));
+        // The cap is 50 ms and the attempt-1 backoff is at most 1 ms, so waiting at least 50 ms
+        // proves the (capped) Retry-After header drove the delay.
+        assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
     #[tokio::test]
