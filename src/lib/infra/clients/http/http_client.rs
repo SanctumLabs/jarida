@@ -1,6 +1,7 @@
 //! Generic HTTP client: JSON bodies, auth, per-request headers, a request timeout
 //! and connection pool settings.
 use super::auth::Auth;
+use super::budget::RetryBudget;
 use super::error::{HttpError, truncated_body};
 use super::pool::PoolPolicy;
 use super::request::RequestOptions;
@@ -60,13 +61,14 @@ impl From<HttpError> for FailedAttempt {
 
 /// An HTTP client for one remote service, identified by its base URL.
 ///
-/// Cloning is cheap and clones share the same connection pool.
+/// Cloning is cheap and clones share the same connection pool and retry budget.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
     base_url: Arc<str>,
     auth: Auth,
     retry: RetryPolicy,
+    budget: Arc<RetryBudget>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -116,11 +118,16 @@ impl HttpClientBuilder {
             // Never follow redirects, so auth headers and idempotency keys cannot reach another origin.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let budget = Arc::new(RetryBudget::new(
+            self.retry.budget_ratio,
+            self.retry.budget_capacity,
+        ));
         Ok(HttpClient {
             inner,
             base_url: self.base_url.into(),
             auth: self.auth,
             retry: self.retry,
+            budget,
         })
     }
 }
@@ -201,6 +208,7 @@ impl HttpClient {
         let has_key = options.has_idempotency_key();
         let max_attempts = self.retry.max_attempts.max(1);
 
+        self.budget.deposit();
         let mut attempt = 1;
         loop {
             let failed = match self.attempt(method, &url, &headers, body.as_deref()).await {
@@ -213,6 +221,10 @@ impl HttpClient {
             let Some(failure) = failure else {
                 return Err(failed.error);
             };
+            if !self.budget.try_withdraw() {
+                tracing::warn!(attempt, "retry budget exhausted");
+                return Err(failed.error);
+            }
 
             let delay = failed
                 .retry_after
@@ -890,6 +902,103 @@ mod tests {
 
         assert!(matches!(result, Err(HttpError::Status { status: 500, .. })));
         assert_eq!(request_count(&server).await, 1);
+    }
+
+    /// One retry's worth of budget that is never refilled by deposits.
+    fn single_retry_budget() -> RetryPolicy {
+        RetryPolicy {
+            budget_capacity: 1,
+            budget_ratio: 0.0,
+            ..fast_retry()
+        }
+    }
+
+    fn client_with(server: &MockServer, retry: RetryPolicy) -> HttpClient {
+        HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .retry(retry)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retries_stop_when_the_budget_is_spent() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = client_with(&server, single_retry_budget());
+
+        let first = http.get("/things", RequestOptions::new()).await;
+        assert!(matches!(first, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 2);
+
+        let second = http.get("/things", RequestOptions::new()).await;
+        assert!(matches!(second, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_budget() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let original = client_with(&server, single_retry_budget());
+        let clone = original.clone();
+
+        let first = original.get("/things", RequestOptions::new()).await;
+        assert!(matches!(first, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 2);
+
+        let second = clone.get("/things", RequestOptions::new()).await;
+        assert!(matches!(second, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn each_call_deposits_once_however_many_attempts_it_makes() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = client_with(
+            &server,
+            RetryPolicy {
+                budget_capacity: 1,
+                budget_ratio: 0.5,
+                ..fast_retry()
+            },
+        );
+
+        // Call 1 spends the one stored retry and is refused a second.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 2);
+        // Call 2 deposits 0.5, which is not enough for a retry.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 3);
+        // Call 3 deposits another 0.5, which makes one retry.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 5);
+    }
+
+    #[tokio::test]
+    async fn first_attempts_never_draw_on_the_budget() {
+        let server = MockServer::start().await;
+        always(&server, 200).await;
+        let http = client_with(
+            &server,
+            RetryPolicy {
+                budget_capacity: 0,
+                budget_ratio: 0.0,
+                ..fast_retry()
+            },
+        );
+
+        for _ in 0..3 {
+            assert_eq!(
+                http.get("/things", RequestOptions::new())
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(request_count(&server).await, 3);
     }
 
     #[tokio::test]
