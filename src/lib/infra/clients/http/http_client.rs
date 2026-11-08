@@ -269,14 +269,17 @@ impl HttpClient {
         headers: &HeaderMap,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, FailedAttempt> {
+        let mut headers = headers.clone();
+        if body.is_some() {
+            // `insert` replaces any caller-supplied value: a JSON body has exactly one content type.
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
         let mut request = self
             .inner
             .request(method.as_reqwest(), url)
-            .headers(headers.clone());
+            .headers(headers);
         if let Some(body) = body {
-            request = request
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.to_vec());
+            request = request.body(body.to_vec());
         }
         // Bearer and basic auth are applied last, so they win over a request header of the same name.
         request = match &self.auth {
@@ -397,6 +400,31 @@ mod tests {
         let response = http.get("/things", RequestOptions::new()).await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_caller_supplied_content_type_does_not_duplicate_the_json_one() {
+        let server = MockServer::start().await;
+        always(&server, 200).await;
+
+        let response = client(&server)
+            .post(
+                "/things",
+                &json!({"a": 1}),
+                RequestOptions::new().with_header("Content-Type", "text/plain"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        let requests = server.received_requests().await.unwrap();
+        let content_types: Vec<_> = requests[0]
+            .headers
+            .get_all("content-type")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(content_types, ["application/json"]);
     }
 
     #[tokio::test]
