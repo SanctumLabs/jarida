@@ -50,7 +50,7 @@ HttpClient::builder(base_url)
     .build()?   // Result<HttpClient, anyhow::Error>
 ```
 
-`HttpClient` is `Clone` (cheap) and `Debug` with credentials redacted. Clones share the connection pool, the circuit breaker state and the retry budget. The timeout applies per attempt. A path is joined to the base URL with exactly one `/` between them, as `ResendEmailSender` does today.
+`HttpClient` is `Clone` (cheap) and `Debug` with credentials redacted. Clones share the connection pool, the circuit breaker state and the retry budget. The timeout applies per attempt. A path is joined to the base URL with exactly one `/` between them, as `ResendEmailSender` does today. `build()` rejects a base URL that does not parse, is not `http` or `https`, or has a query string or fragment, so a bad setting fails at startup.
 
 ### Auth
 

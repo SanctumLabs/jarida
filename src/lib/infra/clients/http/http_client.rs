@@ -8,6 +8,7 @@ use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
 use super::retry::{Failure, RetryPolicy, backoff, retry_after, should_retry};
+use anyhow::Context;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
@@ -120,6 +121,14 @@ impl HttpClientBuilder {
     }
 
     pub fn build(self) -> Result<HttpClient, anyhow::Error> {
+        let base_url = reqwest::Url::parse(&self.base_url)
+            .with_context(|| format!("Invalid base url: {:?}", self.base_url))?;
+        anyhow::ensure!(
+            matches!(base_url.scheme(), "http" | "https")
+                && base_url.query().is_none()
+                && base_url.fragment().is_none(),
+            "base URL must be http(s) with no query or fragment: {base_url}"
+        );
         let inner = self
             .pool
             .apply(reqwest::Client::builder())
@@ -134,7 +143,7 @@ impl HttpClientBuilder {
         ));
         Ok(HttpClient {
             inner,
-            base_url: self.base_url.into(),
+            base_url: base_url.as_str().into(),
             auth: self.auth,
             retry: self.retry,
             budget,
@@ -582,6 +591,55 @@ mod tests {
             let http = HttpClient::builder(base).build().unwrap();
             for request_path in ["things", "/things"] {
                 http.get(request_path, RequestOptions::new()).await.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn build_rejects_a_base_url_without_a_scheme_or_with_a_query_or_fragment() {
+        for base in [
+            "api.resend.com",
+            "ftp://api.resend.com",
+            "https://api.resend.com/?x=1",
+            "https://api.resend.com/#top",
+        ] {
+            assert!(HttpClient::builder(base).build().is_err(), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_base_url_with_a_host_and_port_or_a_path_prefix_joins_correctly() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/emails"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let address = server.address();
+
+        let bare = HttpClient::builder(format!("http://{address}"))
+            .build()
+            .unwrap();
+        for request_path in ["emails", "/emails"] {
+            bare.get(request_path, RequestOptions::new()).await.unwrap();
+        }
+        for base in [
+            format!("http://{address}/v1"),
+            format!("http://{address}/v1/"),
+        ] {
+            let prefixed = HttpClient::builder(base).build().unwrap();
+            for request_path in ["emails", "/emails"] {
+                prefixed
+                    .get(request_path, RequestOptions::new())
+                    .await
+                    .unwrap();
             }
         }
     }
