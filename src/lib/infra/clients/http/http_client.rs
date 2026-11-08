@@ -1022,6 +1022,48 @@ mod tests {
         address
     }
 
+    /// Accepts one connection, writes `reply` and keeps the socket open for `hold`.
+    fn held_open_server(reply: Vec<u8>, hold: Duration) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(&reply);
+            std::thread::sleep(hold);
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn an_error_body_is_read_only_up_to_512_bytes() {
+        // Announces 100 000 bytes, sends 600 and keeps the connection open: reading the whole
+        // body would wait until the 2 s timeout and end in `Timeout`.
+        let mut reply =
+            b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 100000\r\n\r\n".to_vec();
+        reply.extend_from_slice(&[b'x'; 600]);
+        let address = held_open_server(reply, Duration::from_secs(5));
+        let http = HttpClient::builder(format!("http://{address}"))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = http.get("/things", RequestOptions::new()).await;
+
+        match result {
+            Err(HttpError::Status { status, body }) => {
+                assert_eq!(status, 422);
+                assert!(!body.is_empty());
+                assert!(body.len() <= MAX_ERROR_BODY_BYTES, "{}", body.len());
+            }
+            other => panic!("expected a status error, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     fn fast_retry() -> RetryPolicy {
         RetryPolicy {
             max_attempts: 3,
