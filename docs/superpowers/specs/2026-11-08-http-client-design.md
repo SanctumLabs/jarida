@@ -158,7 +158,9 @@ Through the interface, using wiremock (already a dev-dependency), in a `#[cfg(te
 - Each of the five methods sends the right method, path and JSON body.
 - Timeout produces `HttpError::Timeout`; non-2xx produces `Status`; a bad response body produces `Decode`.
 - Every row of the retry table, for one method of each group: `GET` retries on 500. `POST` with no key does not retry on 500, 503 or timeout, but does retry on 429 and connection errors. `POST` with a key retries on 500, 503 and timeout. `PATCH` follows `POST`, and `PUT` and `DELETE` follow `GET`. `409` is never retried.
-- `Retry-After` is honoured, attempts stop at the maximum, and non-retryable 4xx is not retried.
+- `Retry-After` within the maximum delay is waited exactly, and a longer one stops the retries; attempts stop at the maximum, and non-retryable 4xx is not retried.
+- The total timeout cuts an attempt to the time left and stops a retry whose wait would pass it; without one, only each attempt is bounded.
+- The response size cap: a 2xx over `max_response_bytes` is `ResponseTooLarge`, and only the first 512 bytes of an error body are read.
 - The retry budget: with a small budget, retries stop once it is spent, and the budget is shared across clones and concurrent requests.
 - The circuit breaker: it opens after the threshold of failed calls (a call that fails all its attempts counts once), a retrying call stops when another call opens it, `CircuitOpen` is returned without a request reaching the server, a half-open probe closes it on success and reopens it on failure, and 429 and other 4xx do not count. Clones share the state.
 - The pool policy builds a client with non-default values.
