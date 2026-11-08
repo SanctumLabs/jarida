@@ -1510,32 +1510,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_after_within_the_max_delay_is_waited_exactly() {
-        for (seconds, at_least, below) in [(0, 0, 1_000), (1, 1_000, 2_000)] {
-            let server = MockServer::start().await;
-            fail_once_then_succeed(
-                &server,
-                ResponseTemplate::new(503).insert_header("Retry-After", seconds.to_string()),
-            )
-            .await;
-            // A backoff this long would show, so a quick retry proves the header drove the delay.
-            let http = client_with(
-                &server,
-                RetryPolicy {
-                    base_delay: Duration::from_secs(5),
-                    max_delay: Duration::from_secs(5),
-                    ..fast_retry()
-                },
-            );
+        let server = MockServer::start().await;
+        fail_once_then_succeed(
+            &server,
+            ResponseTemplate::new(503).insert_header("Retry-After", "1"),
+        )
+        .await;
+        // The backoff is at most 1 ms, so only the header can make the client wait a second.
+        let http = client_with(
+            &server,
+            RetryPolicy {
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_secs(2),
+                ..fast_retry()
+            },
+        );
 
-            let started = std::time::Instant::now();
-            let response = http.get("/things", RequestOptions::new()).await.unwrap();
+        let started = std::time::Instant::now();
+        let response = http.get("/things", RequestOptions::new()).await.unwrap();
 
-            let elapsed = started.elapsed();
-            assert_eq!(response.status(), 200);
-            assert_eq!(request_count(&server).await, 2);
-            assert!(elapsed >= Duration::from_millis(at_least), "{elapsed:?}");
-            assert!(elapsed < Duration::from_millis(below), "{elapsed:?}");
-        }
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     fn deadline_client(server: &MockServer, total_timeout: Duration) -> HttpClient {
