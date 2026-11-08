@@ -1603,8 +1603,15 @@ mod tests {
     #[tokio::test]
     async fn without_a_total_timeout_only_each_attempt_is_bounded() {
         let server = MockServer::start().await;
-        let late_failure = ResponseTemplate::new(500).set_delay(Duration::from_millis(200));
-        fail_once_then_succeed(&server, late_failure).await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(200)))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
         let http = HttpClient::builder(server.uri())
             .timeout(Duration::from_millis(300))
             .retry(fast_retry())
@@ -1614,9 +1621,10 @@ mod tests {
         let started = std::time::Instant::now();
         let response = http.get("/things", RequestOptions::new()).await.unwrap();
 
+        // The call takes longer than `timeout`, so `timeout` bounds each attempt, not the call.
         assert_eq!(response.status(), 200);
-        assert_eq!(request_count(&server).await, 2);
-        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(request_count(&server).await, 3);
+        assert!(started.elapsed() >= Duration::from_millis(400));
     }
 
     #[tokio::test]
