@@ -9,6 +9,7 @@ dependencies = [
  "actix-cors",
  "actix-web",
  "anyhow",
+ "bytes",
  "chrono",
  "claims",
  "config",

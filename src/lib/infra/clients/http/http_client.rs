@@ -9,6 +9,7 @@ use super::request::RequestOptions;
 use super::response::HttpResponse;
 use super::retry::{Failure, RetryAfter, RetryPolicy, backoff, retry_after, should_retry};
 use anyhow::Context;
+use bytes::Bytes;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
@@ -217,7 +218,7 @@ impl HttpClient {
         &self,
         method: Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         options: RequestOptions,
     ) -> Result<HttpResponse, HttpError> {
         let url = format!(
@@ -225,7 +226,8 @@ impl HttpClient {
             self.base_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let headers = self.headers(&options)?;
+        // Built once: every attempt sends a cheap clone (the body is reference-counted).
+        let request = self.request(method, &url, body, &options)?;
         let idempotent = method.is_idempotent();
         let has_key = options.has_idempotency_key();
         let max_attempts = self.retry.max_attempts.max(1);
@@ -237,7 +239,7 @@ impl HttpClient {
                 return Err(HttpError::CircuitOpen);
             };
             // The permit lives across the await, so cancelling this call drops it.
-            let failed = match self.attempt(method, &url, &headers, body.as_deref()).await {
+            let failed = match self.attempt(&request).await {
                 Ok(response) => {
                     permit.success();
                     return Ok(response);
@@ -278,15 +280,16 @@ impl HttpClient {
         }
     }
 
-    /// One attempt: sends the request and reads the whole response.
-    async fn attempt(
+    /// The request every attempt sends: the final headers (request headers, `Content-Type`, then
+    /// auth), the body and the URL, built once per call.
+    fn request(
         &self,
         method: Method,
         url: &str,
-        headers: &HeaderMap,
-        body: Option<&[u8]>,
-    ) -> Result<HttpResponse, FailedAttempt> {
-        let mut headers = headers.clone();
+        body: Option<Bytes>,
+        options: &RequestOptions,
+    ) -> Result<reqwest::Request, HttpError> {
+        let mut headers = self.headers(options)?;
         if body.is_some() {
             // `insert` replaces any caller-supplied value: a JSON body has exactly one content type.
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -296,7 +299,7 @@ impl HttpClient {
             .request(method.as_reqwest(), url)
             .headers(headers);
         if let Some(body) = body {
-            request = request.body(body.to_vec());
+            request = request.body(body);
         }
         // Bearer and basic auth are applied last, so they win over a request header of the same name.
         request = match &self.auth {
@@ -306,8 +309,22 @@ impl HttpClient {
             }
             Auth::None | Auth::Header { .. } => request,
         };
+        request
+            .build()
+            .map_err(|_| invalid_request("request could not be built"))
+    }
 
-        let response = request.send().await.map_err(map_transport_error)?;
+    /// One attempt: sends a copy of the request and reads the whole response.
+    async fn attempt(&self, request: &reqwest::Request) -> Result<HttpResponse, FailedAttempt> {
+        // Only a streaming body cannot be cloned, and every body here is in memory.
+        let request = request
+            .try_clone()
+            .ok_or_else(|| invalid_request("request could not be cloned"))?;
+        let response = self
+            .inner
+            .execute(request)
+            .await
+            .map_err(map_transport_error)?;
         let status = response.status();
         // Read before the body is consumed. Only 429 and 503 say how long to wait.
         let retry_after = matches!(status.as_u16(), 429 | 503)
@@ -341,7 +358,7 @@ impl HttpClient {
         }
         match &self.auth {
             Auth::None => {}
-            // The scheme is applied by `send`; drop any caller-supplied value here.
+            // The scheme is applied by `request`; drop any caller-supplied value here.
             Auth::Bearer(_) | Auth::Basic { .. } => {
                 headers.remove(AUTHORIZATION);
             }
@@ -358,8 +375,9 @@ impl HttpClient {
     }
 }
 
-fn serialize<B: Serialize + ?Sized>(body: &B) -> Result<Vec<u8>, HttpError> {
+fn serialize<B: Serialize + ?Sized>(body: &B) -> Result<Bytes, HttpError> {
     serde_json::to_vec(body)
+        .map(Bytes::from)
         .map_err(|_| invalid_request("request body is not serializable as JSON"))
 }
 
