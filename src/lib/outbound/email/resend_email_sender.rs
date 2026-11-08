@@ -1,10 +1,10 @@
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
 use crate::outbound::email::confirmation_link;
-use anyhow::Context;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -78,7 +78,23 @@ impl EmailSenderPort for ResendEmailSender {
         self.http_client
             .post("/emails", &body, options)
             .await
-            .context("Resend refused the confirmation request")?;
+            .map_err(|error| {
+                // Say which kind of failure it was: a log reader needs to know whether the email
+                // may still have gone out. The status body is never part of the message.
+                let what = match &error {
+                    HttpError::Timeout => {
+                        "Resend did not answer in time; delivery outcome unknown".to_string()
+                    }
+                    HttpError::Status { status, .. } => {
+                        format!("Resend rejected the confirmation request ({status})")
+                    }
+                    HttpError::CircuitOpen => {
+                        "Resend circuit breaker is open; confirmation request not sent".to_string()
+                    }
+                    _ => "failed to reach Resend".to_string(),
+                };
+                anyhow::Error::new(error).context(what)
+            })?;
 
         Ok(())
     }
@@ -93,16 +109,21 @@ mod tests {
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::infra::clients::http::auth::Auth;
-    use crate::infra::clients::http::http_client::HttpClient;
+    use crate::infra::clients::http::breaker::CircuitBreakerPolicy;
+    use crate::infra::clients::http::http_client::{HttpClient, HttpClientBuilder};
+    use crate::infra::clients::http::retry::RetryPolicy;
     use claims::{assert_err, assert_ok};
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn sender(server: &MockServer, timeout: Duration) -> ResendEmailSender {
-        let http_client = HttpClient::builder(server.uri())
+        sender_from(HttpClient::builder(server.uri()).timeout(timeout))
+    }
+
+    fn sender_from(builder: HttpClientBuilder) -> ResendEmailSender {
+        let http_client = builder
             .auth(Auth::Bearer("re_test_key".to_string().into()))
-            .timeout(timeout)
             .build()
             .unwrap();
         ResendEmailSender::new(
@@ -242,5 +263,100 @@ mod tests {
         assert_eq!(keys.len(), 2, "{keys:?}");
         assert!(!keys[0].is_empty());
         assert_eq!(keys[0], keys[1]);
+    }
+
+    const SECRET_BODY: &str = "ursula@example.com is on a suppression list";
+
+    async fn send_error(sender: &ResendEmailSender) -> anyhow::Error {
+        sender
+            .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+            .await
+            .unwrap_err()
+    }
+
+    /// The whole chain, which is what the logs show, and never the response body.
+    fn chain(error: &anyhow::Error) -> String {
+        let chain = format!("{error:#}");
+        assert!(!chain.contains(SECRET_BODY), "{chain}");
+        assert!(!format!("{error:?}").contains(SECRET_BODY), "{error:?}");
+        chain
+    }
+
+    #[tokio::test]
+    async fn a_timeout_says_the_delivery_outcome_is_unknown() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(SECRET_BODY)
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let error = send_error(&sender(&server, Duration::from_millis(100))).await;
+
+        let chain = chain(&error);
+        assert!(error.to_string().contains("outcome unknown"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn a_rejection_names_the_status_but_not_the_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(422).set_body_string(SECRET_BODY))
+            .mount(&server)
+            .await;
+
+        let error = send_error(&sender(&server, Duration::from_secs(5))).await;
+
+        let chain = chain(&error);
+        assert!(error.to_string().contains("rejected"), "{chain}");
+        assert!(error.to_string().contains("422"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn an_open_circuit_says_the_request_was_not_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(SECRET_BODY))
+            .mount(&server)
+            .await;
+        let sender = sender_from(
+            HttpClient::builder(server.uri())
+                .retry(RetryPolicy {
+                    max_attempts: 1,
+                    ..RetryPolicy::default()
+                })
+                .circuit_breaker(CircuitBreakerPolicy {
+                    failure_threshold: 1,
+                    ..CircuitBreakerPolicy::default()
+                }),
+        );
+        let _ = send_error(&sender).await;
+
+        let error = send_error(&sender).await;
+
+        let chain = chain(&error);
+        assert!(error.to_string().contains("not sent"), "{chain}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_says_resend_could_not_be_reached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let sender = sender_from(
+            HttpClient::builder(format!("http://{address}")).timeout(Duration::from_secs(5)),
+        );
+
+        let error = send_error(&sender).await;
+
+        let chain = chain(&error);
+        assert!(
+            error.to_string().contains("failed to reach Resend"),
+            "{chain}"
+        );
     }
 }
