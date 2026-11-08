@@ -89,7 +89,7 @@ client.patch(path, &body, options).await            -> Result<HttpResponse, Http
 - `Decode`
 - `ResponseTooLarge`: a 2xx body exceeded `max_response_bytes`. It carries no body, is never retried, and does not count as a failure for the circuit breaker, since the server answered.
 - `InvalidRequest`: the body failed to serialize, or a header name or value is invalid.
-- `CircuitOpen`: the breaker is open and the request was not sent.
+- `CircuitOpen`: the breaker was open and nothing was sent. A call whose retry the breaker stopped returns its last attempt's failure instead.
 
 API clients map `HttpError` into their own errors. The Resend sender keeps returning `anyhow::Error` through the `EmailSenderPort`, with context added as it does now.
 
@@ -113,7 +113,7 @@ Methods split by HTTP semantics. `GET`, `PUT` and `DELETE` are idempotent, so re
 - On 429 and 503 the `Retry-After` header (in seconds) is honoured when a retry is allowed: a wait within the maximum delay is waited exactly, and when it is longer than the maximum delay the client stops retrying and returns the server's answer, without drawing on the retry budget.
 - The `Idempotency-Key` check is on the header name, case-insensitive. The client does not assume a server understands idempotency from any other signal.
 - Retries log at `warn` with the attempt number, status or error kind, and the delay. They never log headers or bodies.
-- When attempts run out or the budget stops a retry, the last failure is returned. When the breaker stops a retry, `HttpError::CircuitOpen` is returned (see "Circuit breaker").
+- When attempts run out, or the budget or breaker stops a retry, the last failure is returned. `HttpError::CircuitOpen` is returned only when no attempt was sent, so it never hides an attempt whose outcome is unknown (see "Circuit breaker").
 
 ### Retry budget
 
@@ -126,7 +126,7 @@ One breaker per `HttpClient`, shared by every request through it and its clones.
 - **Closed:** requests flow. Consecutive failures are counted per attempt. The counted failures are connection errors, timeouts, and 500, 502, 503 and 504. Other 4xx and 429 are not counted, since they do not mean the server is down. Any success resets the count.
 - **Open:** after the failure threshold is reached, every request fails immediately with `HttpError::CircuitOpen` without touching the network, for the open duration.
 - **Half-open:** after the open duration, one probe request is let through. If it succeeds the breaker closes. If it fails the breaker opens again for another full open duration. Other requests arriving during the probe get `CircuitOpen`. A probe that ends without a verdict (its call was cancelled, or the request was invalid and never sent) hands the probe slot back, so the next request probes immediately; it neither closes the breaker nor reopens it for another open duration.
-- The breaker is checked before every attempt, so a retry loop stops as soon as the breaker opens and returns `CircuitOpen`.
+- The breaker is checked before every attempt, so a retry loop stops as soon as the breaker opens. It then returns the last attempt's failure, not `CircuitOpen`: an attempt was sent, and its outcome (for example a timeout, outcome unknown) must not be hidden.
 - State changes log at `warn` (opened) and `info` (closed), with no request details.
 - `CircuitBreakerPolicy` holds the failure threshold and the open duration.
 

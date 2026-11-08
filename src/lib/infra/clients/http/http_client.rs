@@ -226,7 +226,8 @@ impl HttpClient {
 
     /// Sends the request, retrying failures the [`RetryPolicy`] allows, and reads the whole
     /// response. Non-2xx answers become [`HttpError::Status`]. Every attempt first asks the
-    /// circuit breaker, and an open circuit ends the call with [`HttpError::CircuitOpen`].
+    /// circuit breaker. An open circuit ends the call with [`HttpError::CircuitOpen`] only when
+    /// nothing was sent; when it stops a retry, the last attempt's failure is returned.
     async fn send(
         &self,
         method: Method,
@@ -247,9 +248,12 @@ impl HttpClient {
 
         self.budget.deposit();
         let mut attempt = 1;
+        // The failure of the last attempt that was sent, kept for when the breaker stops a retry.
+        let mut last_error: Option<HttpError> = None;
         loop {
             let Some(permit) = self.breaker.try_acquire() else {
-                return Err(HttpError::CircuitOpen);
+                // `CircuitOpen` means nothing was sent; once an attempt was, its failure stands.
+                return Err(last_error.unwrap_or(HttpError::CircuitOpen));
             };
             // The permit lives across the await, so cancelling this call drops it.
             let failed = match self.attempt(&request).await {
@@ -288,6 +292,7 @@ impl HttpClient {
                 delay_ms = delay.as_millis() as u64,
                 "retrying http request"
             );
+            last_error = Some(failed.error);
             tokio::time::sleep(delay).await;
             attempt += 1;
         }
@@ -1644,14 +1649,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retry_loop_stops_as_soon_as_the_breaker_opens() {
+    async fn a_retry_loop_stopped_by_the_breaker_returns_the_last_real_error() {
         let server = MockServer::start().await;
         always(&server, 500).await;
         let http = breaker_client(&server, 5);
 
         let result = get(&http, "/things").await;
 
-        assert!(is_circuit_open(&result), "got {result:?}");
+        // An attempt was sent, so `CircuitOpen` ("nothing was sent") would be a lie.
+        assert!(
+            matches!(result, Err(HttpError::Status { status: 500, .. })),
+            "got {result:?}"
+        );
         assert_eq!(request_count(&server).await, 2);
     }
 
