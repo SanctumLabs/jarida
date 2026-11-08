@@ -47,6 +47,7 @@ HttpClient::builder(base_url)
     .retry(RetryPolicy::default())
     .circuit_breaker(CircuitBreakerPolicy::default())
     .connection_pool(PoolPolicy::default())
+    .max_response_bytes(1 << 20)
     .build()?   // Result<HttpClient, anyhow::Error>
 ```
 
@@ -75,6 +76,7 @@ client.patch(path, &body, options).await            -> Result<HttpResponse, Http
 
 - `body` is any `Serialize`, sent as JSON.
 - `RequestOptions` carries extra headers, and `with_idempotency_key(key)` sets the `Idempotency-Key` header. This is the only way the client treats a `POST` or `PATCH` as retry-safe.
+- Response bodies are read incrementally, never more than needed. A 2xx body may be at most `max_response_bytes` (default 1 MiB): a `Content-Length` over the limit is rejected before the body is read, and a body that grows past it while being read is rejected as soon as it does. Either way the result is `HttpError::ResponseTooLarge`. For a non-2xx answer only the first 512 bytes are read and the rest is dropped unread, so a large error body still gives `Status`, with its body cut.
 - `HttpResponse` is returned only for 2xx. It exposes `status()` and `json::<T>()`, where `T: DeserializeOwned`. A body that does not decode is `HttpError::Decode`. A caller that ignores the body (as the Resend sender does) just drops it.
 
 ### Errors
@@ -85,6 +87,7 @@ client.patch(path, &body, options).await            -> Result<HttpResponse, Http
 - `Connection`: the request could not reach the server.
 - `Status { status, body }`: any non-2xx response, after retries are exhausted. `body` is a field callers can read, truncated to 512 bytes. It is never part of the error's `Display` or `Debug` output, so it cannot reach the logs through the error chain. API clients must not log it either. Resend's 4xx bodies can echo the recipient address.
 - `Decode`
+- `ResponseTooLarge`: a 2xx body exceeded `max_response_bytes`. It carries no body, is never retried, and does not count as a failure for the circuit breaker, since the server answered.
 - `InvalidRequest`: the body failed to serialize, or a header name or value is invalid.
 - `CircuitOpen`: the breaker is open and the request was not sent.
 

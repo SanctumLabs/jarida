@@ -3,7 +3,7 @@
 use super::auth::Auth;
 use super::breaker::{CircuitBreaker, CircuitBreakerPolicy};
 use super::budget::RetryBudget;
-use super::error::{HttpError, truncated_body};
+use super::error::{HttpError, MAX_ERROR_BODY_BYTES, truncated_body};
 use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy)]
 enum Method {
@@ -73,6 +74,7 @@ pub struct HttpClient {
     retry: RetryPolicy,
     budget: Arc<RetryBudget>,
     breaker: CircuitBreaker,
+    max_response_bytes: usize,
 }
 
 impl fmt::Debug for HttpClient {
@@ -84,8 +86,8 @@ impl fmt::Debug for HttpClient {
     }
 }
 
-/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, default [`PoolPolicy`],
-/// [`RetryPolicy`] and [`CircuitBreakerPolicy`].
+/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, a 1 MiB response limit,
+/// default [`PoolPolicy`], [`RetryPolicy`] and [`CircuitBreakerPolicy`].
 pub struct HttpClientBuilder {
     base_url: String,
     auth: Auth,
@@ -93,6 +95,7 @@ pub struct HttpClientBuilder {
     pool: PoolPolicy,
     retry: RetryPolicy,
     circuit_breaker: CircuitBreakerPolicy,
+    max_response_bytes: usize,
 }
 
 impl HttpClientBuilder {
@@ -118,6 +121,14 @@ impl HttpClientBuilder {
 
     pub fn circuit_breaker(mut self, circuit_breaker: CircuitBreakerPolicy) -> Self {
         self.circuit_breaker = circuit_breaker;
+        self
+    }
+
+    /// The largest 2xx response body the client reads (default 1 MiB). A larger one, announced
+    /// by `Content-Length` or found while reading, is [`HttpError::ResponseTooLarge`]. Error
+    /// bodies are never rejected: only their first 512 bytes are read and kept.
+    pub fn max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
         self
     }
 
@@ -149,6 +160,7 @@ impl HttpClientBuilder {
             retry: self.retry,
             budget,
             breaker: CircuitBreaker::new(self.circuit_breaker),
+            max_response_bytes: self.max_response_bytes,
         })
     }
 }
@@ -162,6 +174,7 @@ impl HttpClient {
             pool: PoolPolicy::default(),
             retry: RetryPolicy::default(),
             circuit_breaker: CircuitBreakerPolicy::default(),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -332,14 +345,15 @@ impl HttpClient {
             .flatten()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| retry_after(value, &self.retry));
-        let bytes = response.bytes().await.map_err(map_transport_error)?;
         if status.is_success() {
-            Ok(HttpResponse::new(status.as_u16(), bytes.to_vec()))
+            let body = read_capped(response, self.max_response_bytes).await?;
+            Ok(HttpResponse::new(status.as_u16(), body))
         } else {
+            let body = read_prefix(response, MAX_ERROR_BODY_BYTES).await?;
             Err(FailedAttempt {
                 error: HttpError::Status {
                     status: status.as_u16(),
-                    body: truncated_body(&bytes),
+                    body: truncated_body(&body),
                 },
                 retry_after,
             })
@@ -373,6 +387,34 @@ impl HttpClient {
         }
         Ok(headers)
     }
+}
+
+/// Reads the whole body, or fails with `ResponseTooLarge` as soon as it is known to exceed `limit`.
+async fn read_capped(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, HttpError> {
+    let too_large = |len: u64| usize::try_from(len).map_or(true, |len| len > limit);
+    if response.content_length().is_some_and(too_large) {
+        return Err(HttpError::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
+        if body.len() + chunk.len() > limit {
+            return Err(HttpError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Reads at most the first `limit` bytes of the body and drops the rest unread.
+async fn read_prefix(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    while body.len() < limit
+        && let Some(chunk) = response.chunk().await.map_err(map_transport_error)?
+    {
+        let take = chunk.len().min(limit - body.len());
+        body.extend_from_slice(&chunk[..take]);
+    }
+    Ok(body)
 }
 
 fn serialize<B: Serialize + ?Sized>(body: &B) -> Result<Bytes, HttpError> {
@@ -688,6 +730,105 @@ mod tests {
                 assert_eq!(status, 422);
                 assert!(body.len() <= 512);
                 assert!(!body.is_empty());
+            }
+            other => panic!("expected a status error, got {other:?}"),
+        }
+    }
+
+    fn capped_client(server_uri: String, max_response_bytes: usize) -> HttpClient {
+        HttpClient::builder(server_uri)
+            .timeout(Duration::from_secs(5))
+            .retry(fast_retry())
+            .max_response_bytes(max_response_bytes)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_2xx_body_larger_than_the_limit_is_too_large_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(11)))
+            .mount(&server)
+            .await;
+
+        let result = capped_client(server.uri(), 10)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        assert!(
+            matches!(result, Err(HttpError::ResponseTooLarge)),
+            "got {result:?}"
+        );
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_2xx_body_exactly_at_the_limit_is_read() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""12345678""#))
+            .mount(&server)
+            .await;
+
+        let response = capped_client(server.uri(), 10)
+            .get("/things", RequestOptions::new())
+            .await
+            .unwrap();
+
+        assert_eq!(response.json::<String>().unwrap(), "12345678");
+    }
+
+    #[tokio::test]
+    async fn a_content_length_over_the_limit_is_rejected_before_the_body_arrives() {
+        // Announces 1000 bytes but sends only 3, so reading the body would fail as `Timeout`.
+        let address = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc");
+
+        let result = capped_client(format!("http://{address}"), 10)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        assert!(
+            matches!(result, Err(HttpError::ResponseTooLarge)),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunked_2xx_body_that_grows_past_the_limit_is_too_large() {
+        let address = one_shot_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              8\r\n12345678\r\n8\r\n12345678\r\n0\r\n\r\n",
+        );
+
+        let result = capped_client(format!("http://{address}"), 10)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        assert!(
+            matches!(result, Err(HttpError::ResponseTooLarge)),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_error_body_is_still_a_status_error_with_a_truncated_body() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(422).set_body_string("x".repeat(100_000)))
+            .mount(&server)
+            .await;
+
+        // A limit far below the body: error bodies are cut, not rejected.
+        let result = capped_client(server.uri(), 10)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        match result {
+            Err(HttpError::Status { status, body }) => {
+                assert_eq!(status, 422);
+                assert!(!body.is_empty());
+                assert!(body.len() <= MAX_ERROR_BODY_BYTES, "{}", body.len());
             }
             other => panic!("expected a status error, got {other:?}"),
         }

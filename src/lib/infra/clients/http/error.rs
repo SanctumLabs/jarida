@@ -20,6 +20,10 @@ pub enum HttpError {
     Status { status: u16, body: String },
     #[error("response body could not be decoded")]
     Decode,
+    /// A 2xx response body was larger than the client's `max_response_bytes`. Never retried,
+    /// and the server answered, so the circuit breaker does not count it as a failure.
+    #[error("the response body exceeded the size limit")]
+    ResponseTooLarge,
     #[error("invalid request: {reason}")]
     InvalidRequest { reason: String },
     #[error("circuit breaker is open")]
@@ -36,6 +40,7 @@ impl fmt::Debug for HttpError {
                 .field("status", status)
                 .finish_non_exhaustive(),
             Self::Decode => f.write_str("Decode"),
+            Self::ResponseTooLarge => f.write_str("ResponseTooLarge"),
             Self::InvalidRequest { reason } => f
                 .debug_struct("InvalidRequest")
                 .field("reason", reason)
@@ -71,6 +76,16 @@ mod tests {
         };
         assert!(!format!("{error:?}").contains("ursula"));
         assert!(!format!("{error}").contains("ursula"));
+    }
+
+    #[test]
+    fn response_too_large_says_so_without_any_body() {
+        let error = HttpError::ResponseTooLarge;
+        assert_eq!(
+            error.to_string(),
+            "the response body exceeded the size limit"
+        );
+        assert_eq!(format!("{error:?}"), "ResponseTooLarge");
     }
 
     #[test]

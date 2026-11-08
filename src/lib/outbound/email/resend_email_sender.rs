@@ -88,6 +88,10 @@ impl EmailSenderPort for ResendEmailSender {
                     HttpError::Status { status, .. } => {
                         format!("Resend rejected the confirmation request ({status})")
                     }
+                    HttpError::ResponseTooLarge => {
+                        "Resend accepted the confirmation request but its answer was too large"
+                            .to_string()
+                    }
                     HttpError::CircuitOpen => {
                         "Resend circuit breaker is open; confirmation request not sent".to_string()
                     }
@@ -340,6 +344,21 @@ mod tests {
         let chain = chain(&error);
         assert!(error.to_string().contains("not sent"), "{chain}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_says_resend_accepted_the_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SECRET_BODY))
+            .mount(&server)
+            .await;
+        let sender = sender_from(HttpClient::builder(server.uri()).max_response_bytes(1));
+
+        let error = send_error(&sender).await;
+
+        let chain = chain(&error);
+        assert!(error.to_string().contains("accepted"), "{chain}");
     }
 
     #[tokio::test]

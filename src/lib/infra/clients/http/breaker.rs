@@ -454,6 +454,7 @@ mod tests {
             status(429),
             status(501),
             HttpError::Decode,
+            HttpError::ResponseTooLarge,
         ] {
             assert!(!counts_as_failure(&error), "{error:?}");
         }

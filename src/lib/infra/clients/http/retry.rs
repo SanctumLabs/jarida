@@ -48,7 +48,10 @@ impl Failure {
             HttpError::Connection => Some(Self::Connection),
             HttpError::Timeout => Some(Self::Timeout),
             HttpError::Status { status, .. } => Some(Self::Status(*status)),
-            HttpError::Decode | HttpError::InvalidRequest { .. } | HttpError::CircuitOpen => None,
+            HttpError::Decode
+            | HttpError::ResponseTooLarge
+            | HttpError::InvalidRequest { .. }
+            | HttpError::CircuitOpen => None,
         }
     }
 }
@@ -165,6 +168,20 @@ mod tests {
         }
         for status in [409, 404] {
             assert!(!retries(false, true, Failure::Status(status)), "{status}");
+        }
+    }
+
+    #[test]
+    fn errors_no_retry_can_fix_have_no_failure_kind() {
+        for error in [
+            HttpError::Decode,
+            HttpError::ResponseTooLarge,
+            HttpError::CircuitOpen,
+            HttpError::InvalidRequest {
+                reason: "bad".into(),
+            },
+        ] {
+            assert_eq!(Failure::of(&error), None, "{error:?}");
         }
     }
 
