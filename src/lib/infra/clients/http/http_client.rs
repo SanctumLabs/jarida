@@ -1387,7 +1387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_probe_reopens_it_and_a_later_probe_gets_through() {
+    async fn a_cancelled_probe_lets_the_next_request_probe_immediately() {
         let server = MockServer::start().await;
         for (route, response) in [
             ("/fail", ResponseTemplate::new(500)),
@@ -1407,11 +1407,11 @@ mod tests {
         // Dropping the request future while the probe is in flight drops its permit.
         let cancelled = tokio::time::timeout(Duration::from_millis(100), get(&http, "/slow")).await;
         assert!(cancelled.is_err(), "the probe should still be in flight");
-        assert!(is_circuit_open(&get(&http, "/things").await), "reopened");
 
-        wait_out_open_duration().await;
+        // No new open duration: the very next request is the probe, and it closes the breaker.
         assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
-        assert_eq!(request_count(&server).await, 4);
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(request_count(&server).await, 5);
     }
 
     #[test]

@@ -136,12 +136,23 @@ impl CircuitBreaker {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The probe ended without a verdict: let the next request probe immediately.
+    fn release_probe(&self) {
+        let mut state = self.lock();
+        if matches!(*state, State::HalfOpen) {
+            *state = State::Open {
+                until: Instant::now(),
+            };
+        }
+    }
 }
 
 /// Permission for one attempt. Resolve it with [`Permit::success`] or [`Permit::failure`].
 ///
-/// Dropping an unresolved permit does nothing, unless it is the half-open probe: then the
-/// breaker opens again, so it never stays half-open with no probe out.
+/// Dropping an unresolved permit does nothing, unless it is the half-open probe: then the probe
+/// slot is handed back, so the breaker never stays half-open with no probe out, and the next
+/// request probes immediately. An unresolved probe is neither a success nor a failure.
 pub(super) struct Permit {
     /// `None` once the permit is resolved, so `Drop` acts only on unresolved permits.
     breaker: Option<CircuitBreaker>,
@@ -166,7 +177,7 @@ impl Permit {
     /// Resolves the permit from a failed attempt's error.
     ///
     /// An invalid request never reached the server, so it says nothing about its health: the
-    /// permit is left unresolved and dropped, which reopens the breaker if it was the probe.
+    /// permit is left unresolved and dropped, which hands the probe slot back if it was the probe.
     pub(super) fn resolve_error(self, error: &HttpError) {
         if matches!(error, HttpError::InvalidRequest { .. }) {
             drop(self);
@@ -183,7 +194,7 @@ impl Drop for Permit {
         if let Some(breaker) = self.breaker.take()
             && self.probe
         {
-            breaker.record_failure(true);
+            breaker.release_probe();
         }
     }
 }
@@ -306,14 +317,14 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_probe_permit_reopens_it_and_does_not_stick() {
+    fn a_dropped_probe_permit_lets_the_next_request_probe_immediately() {
         let breaker = half_open_due();
 
         drop(breaker.try_acquire().unwrap());
 
-        assert!(breaker.try_acquire().is_none(), "reopened, not closed");
-        sleep(OPEN + Duration::from_millis(5));
-        assert!(breaker.try_acquire().is_some(), "a new probe is granted");
+        let next = breaker.try_acquire();
+        assert!(next.is_some(), "the probe slot is back, with no new wait");
+        assert!(breaker.try_acquire().is_none(), "a probe, not closed");
     }
 
     #[test]
@@ -357,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_that_never_reaches_the_server_reopens_it_instead_of_closing() {
+    fn a_probe_that_never_reaches_the_server_hands_the_slot_back_without_closing() {
         let breaker = half_open_due();
 
         breaker
@@ -365,9 +376,9 @@ mod tests {
             .unwrap()
             .resolve_error(&invalid_request());
 
-        assert!(breaker.try_acquire().is_none(), "reopened, not closed");
-        sleep(OPEN + Duration::from_millis(5));
-        assert!(breaker.try_acquire().is_some(), "a new probe is granted");
+        let next = breaker.try_acquire();
+        assert!(next.is_some(), "the probe slot is back, with no new wait");
+        assert!(breaker.try_acquire().is_none(), "a probe, not closed");
     }
 
     #[test]

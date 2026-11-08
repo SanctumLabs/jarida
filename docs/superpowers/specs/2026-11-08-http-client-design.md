@@ -121,7 +121,7 @@ One breaker per `HttpClient`, shared by every request through it and its clones.
 
 - **Closed:** requests flow. Consecutive failures are counted per attempt. The counted failures are connection errors, timeouts, and 500, 502, 503 and 504. Other 4xx and 429 are not counted, since they do not mean the server is down. Any success resets the count.
 - **Open:** after the failure threshold is reached, every request fails immediately with `HttpError::CircuitOpen` without touching the network, for the open duration.
-- **Half-open:** after the open duration, one probe request is let through. If it succeeds the breaker closes. If it fails the breaker opens again for another full open duration. Other requests arriving during the probe get `CircuitOpen`.
+- **Half-open:** after the open duration, one probe request is let through. If it succeeds the breaker closes. If it fails the breaker opens again for another full open duration. Other requests arriving during the probe get `CircuitOpen`. A probe that ends without a verdict (its call was cancelled, or the request was invalid and never sent) hands the probe slot back, so the next request probes immediately; it neither closes the breaker nor reopens it for another open duration.
 - The breaker is checked before every attempt, so a retry loop stops as soon as the breaker opens and returns `CircuitOpen`.
 - State changes log at `warn` (opened) and `info` (closed), with no request details.
 - `CircuitBreakerPolicy` holds the failure threshold and the open duration.
