@@ -113,7 +113,7 @@ Methods split by HTTP semantics. `GET`, `PUT` and `DELETE` are idempotent, so re
 
 ### Retry budget
 
-One budget per `HttpClient`, shared by every request through it and its clones. Retries are allowed only while the number of retries stays within a fixed fraction of recent requests, plus a small floor so a quiet client can still retry. First attempts never draw on the budget. When the budget is empty a failed request is not retried and returns its last failure. Each denied retry logs at `warn`.
+One budget per `HttpClient`, shared by every request through it and its clones. Retries are allowed only while the number of retries stays within a fixed fraction of recent requests, plus a small floor so a quiet client can still retry. The floor is a refill of `budget_min_retries_per_second` retries per second (default 1.0, in `RetryPolicy`), added to the balance over time up to the capacity, so a client that makes few calls recovers after an outage. First attempts never draw on the budget. When the budget is empty a failed request is not retried and returns its last failure. Each denied retry logs at `warn`.
 
 ## Circuit breaker
 
@@ -170,7 +170,7 @@ The existing Resend sender tests are adapted to the new constructor and must oth
 - `HttpError::Status` keeps the response body out of `Display`/`Debug` (personal data stays out of logs), with a 512-byte truncation for the field.
 - Per-attempt timeout (the total time across retries is not bounded separately).
 - Circuit breaker: consecutive-failure counting, counted per attempt, with 429 and other 4xx not counted, a single half-open probe, and `CircuitOpen` as a new error. Default threshold and open duration (for example 5 failures and 30 s) are the builder's call.
-- Retry budget: a fraction of recent requests plus a small floor, shared per client. Exact ratio, floor and window are the builder's call.
+- Retry budget: a fraction of recent requests plus a small floor, shared per client. The floor is a time-based refill of `budget_min_retries_per_second` retries per second (default 1.0), so a quiet client is not starved after a burst of failures. Exact ratio and capacity are the builder's call.
 - Breaker and budget are on by default with default policies, for every `HttpClient`.
 - The pool exposes connect timeout, idle timeout, maximum idle per host and TCP keepalive.
 - `RetryPolicy::default()`, `CircuitBreakerPolicy::default()` and `PoolPolicy::default()` are used by `application.rs` for now; no new YAML settings until the generic email server arrives. Sensible defaults are the builder's call (for example 3 attempts, 100 ms base, 2 s cap for retries), kept small because the email send is on the request path.

@@ -5,7 +5,8 @@ use std::time::Duration;
 /// How a client retries failed requests.
 ///
 /// `budget_ratio` and `budget_capacity` size the retry budget, which limits how many retries
-/// the client may make relative to its first attempts.
+/// the client may make relative to its first attempts. `budget_min_retries_per_second` is the
+/// floor: the budget also refills at that rate, so a quiet client can still retry.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     /// Total attempts, including the first. Zero is treated as one.
@@ -14,6 +15,7 @@ pub struct RetryPolicy {
     pub max_delay: Duration,
     pub budget_ratio: f64,
     pub budget_capacity: u32,
+    pub budget_min_retries_per_second: f64,
 }
 
 impl Default for RetryPolicy {
@@ -24,6 +26,7 @@ impl Default for RetryPolicy {
             max_delay: Duration::from_secs(2),
             budget_ratio: 0.2,
             budget_capacity: 10,
+            budget_min_retries_per_second: 1.0,
         }
     }
 }

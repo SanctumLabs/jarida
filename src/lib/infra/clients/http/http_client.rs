@@ -130,6 +130,7 @@ impl HttpClientBuilder {
         let budget = Arc::new(RetryBudget::new(
             self.retry.budget_ratio,
             self.retry.budget_capacity,
+            self.retry.budget_min_retries_per_second,
         ));
         Ok(HttpClient {
             inner,
@@ -938,6 +939,7 @@ mod tests {
         RetryPolicy {
             budget_capacity: 1,
             budget_ratio: 0.0,
+            budget_min_retries_per_second: 0.0,
             ..fast_retry()
         }
     }
@@ -990,6 +992,7 @@ mod tests {
             RetryPolicy {
                 budget_capacity: 1,
                 budget_ratio: 0.5,
+                budget_min_retries_per_second: 0.0,
                 ..fast_retry()
             },
         );
@@ -1014,6 +1017,7 @@ mod tests {
             RetryPolicy {
                 budget_capacity: 0,
                 budget_ratio: 0.0,
+                budget_min_retries_per_second: 0.0,
                 ..fast_retry()
             },
         );
@@ -1028,6 +1032,31 @@ mod tests {
             );
         }
         assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_refills_over_time_so_a_quiet_client_can_retry_again() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = client_with(
+            &server,
+            RetryPolicy {
+                budget_capacity: 1,
+                budget_ratio: 0.0,
+                budget_min_retries_per_second: 10.0,
+                ..fast_retry()
+            },
+        );
+
+        // Call 1 spends the one stored retry, and a retry takes 100 ms to come back.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 2);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Call 2 gets a retry again, although no deposit was worth a whole retry.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 4);
     }
 
     #[tokio::test]
