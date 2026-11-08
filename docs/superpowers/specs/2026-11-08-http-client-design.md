@@ -109,7 +109,7 @@ Methods split by HTTP semantics. `GET`, `PUT` and `DELETE` are idempotent, so re
 - On 429 and 503 the `Retry-After` header is honoured, capped at the maximum delay.
 - The `Idempotency-Key` check is on the header name, case-insensitive. The client does not assume a server understands idempotency from any other signal.
 - Retries log at `warn` with the attempt number, status or error kind, and the delay. They never log headers or bodies.
-- When attempts run out, or the budget or breaker stops a retry, the last failure is returned.
+- When attempts run out or the budget stops a retry, the last failure is returned. When the breaker stops a retry, `HttpError::CircuitOpen` is returned (see "Circuit breaker").
 
 ### Retry budget
 
