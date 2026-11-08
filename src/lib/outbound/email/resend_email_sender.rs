@@ -203,13 +203,12 @@ mod tests {
             .mount(&server)
             .await;
         let sender = sender(&server, Duration::from_secs(5));
+        // The same subscriber and token twice, so a key derived from either would repeat.
+        let subscriber = ursula();
+        let token = ConfirmationToken::generate();
 
         for _ in 0..2 {
-            assert_ok!(
-                sender
-                    .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
-                    .await
-            );
+            assert_ok!(sender.send_confirmation_request(&subscriber, &token).await);
         }
 
         let keys = idempotency_keys(&server.received_requests().await.unwrap());
