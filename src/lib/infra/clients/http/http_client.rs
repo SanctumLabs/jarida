@@ -5,7 +5,10 @@ use super::error::{HttpError, truncated_body};
 use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use super::retry::{Failure, RetryPolicy, backoff, retry_after, should_retry};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::fmt;
@@ -33,6 +36,26 @@ impl Method {
             Self::Delete => reqwest::Method::DELETE,
         }
     }
+
+    /// Repeating the same request has the same effect as sending it once.
+    fn is_idempotent(self) -> bool {
+        matches!(self, Self::Get | Self::Put | Self::Delete)
+    }
+}
+
+/// A failed attempt: the error to return if it is not retried, and the delay the server asked for.
+struct FailedAttempt {
+    error: HttpError,
+    retry_after: Option<Duration>,
+}
+
+impl From<HttpError> for FailedAttempt {
+    fn from(error: HttpError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
 }
 
 /// An HTTP client for one remote service, identified by its base URL.
@@ -43,6 +66,7 @@ pub struct HttpClient {
     inner: reqwest::Client,
     base_url: Arc<str>,
     auth: Auth,
+    retry: RetryPolicy,
 }
 
 impl fmt::Debug for HttpClient {
@@ -54,12 +78,13 @@ impl fmt::Debug for HttpClient {
     }
 }
 
-/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, default [`PoolPolicy`].
+/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, default [`PoolPolicy`] and [`RetryPolicy`].
 pub struct HttpClientBuilder {
     base_url: String,
     auth: Auth,
     timeout: Duration,
     pool: PoolPolicy,
+    retry: RetryPolicy,
 }
 
 impl HttpClientBuilder {
@@ -78,6 +103,11 @@ impl HttpClientBuilder {
         self
     }
 
+    pub fn retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
     pub fn build(self) -> Result<HttpClient, anyhow::Error> {
         let inner = self
             .pool
@@ -90,6 +120,7 @@ impl HttpClientBuilder {
             inner,
             base_url: self.base_url.into(),
             auth: self.auth,
+            retry: self.retry,
         })
     }
 }
@@ -101,6 +132,7 @@ impl HttpClient {
             auth: Auth::None,
             timeout: DEFAULT_TIMEOUT,
             pool: PoolPolicy::default(),
+            retry: RetryPolicy::default(),
         }
     }
 
@@ -150,8 +182,8 @@ impl HttpClient {
             .await
     }
 
-    /// Sends one request and reads the whole response. Non-2xx answers become
-    /// [`HttpError::Status`].
+    /// Sends the request, retrying failures the [`RetryPolicy`] allows, and reads the whole
+    /// response. Non-2xx answers become [`HttpError::Status`].
     async fn send(
         &self,
         method: Method,
@@ -164,12 +196,54 @@ impl HttpClient {
             self.base_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
+        let headers = self.headers(&options)?;
+        let idempotent = method.is_idempotent();
+        let has_key = options.has_idempotency_key();
+        let max_attempts = self.retry.max_attempts.max(1);
+
+        let mut attempt = 1;
+        loop {
+            let failed = match self.attempt(method, &url, &headers, body.as_deref()).await {
+                Ok(response) => return Ok(response),
+                Err(failed) => failed,
+            };
+            let failure = Failure::of(&failed.error).filter(|failure| {
+                attempt < max_attempts && should_retry(idempotent, has_key, failure)
+            });
+            let Some(failure) = failure else {
+                return Err(failed.error);
+            };
+
+            let delay = failed
+                .retry_after
+                .unwrap_or_else(|| backoff(&self.retry, attempt));
+            tracing::warn!(
+                attempt,
+                failure = ?failure,
+                delay_ms = delay.as_millis() as u64,
+                "retrying http request"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    /// One attempt: sends the request and reads the whole response.
+    async fn attempt(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &HeaderMap,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, FailedAttempt> {
         let mut request = self
             .inner
             .request(method.as_reqwest(), url)
-            .headers(self.headers(&options)?);
+            .headers(headers.clone());
         if let Some(body) = body {
-            request = request.header(CONTENT_TYPE, "application/json").body(body);
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_vec());
         }
         // Bearer and basic auth are applied last, so they win over a request header of the same name.
         request = match &self.auth {
@@ -182,13 +256,22 @@ impl HttpClient {
 
         let response = request.send().await.map_err(map_transport_error)?;
         let status = response.status();
+        // Read before the body is consumed. Only 429 and 503 say how long to wait.
+        let retry_after = matches!(status.as_u16(), 429 | 503)
+            .then(|| response.headers().get(RETRY_AFTER))
+            .flatten()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| retry_after(value, &self.retry));
         let bytes = response.bytes().await.map_err(map_transport_error)?;
         if status.is_success() {
             Ok(HttpResponse::new(status.as_u16(), bytes.to_vec()))
         } else {
-            Err(HttpError::Status {
-                status: status.as_u16(),
-                body: truncated_body(&bytes),
+            Err(FailedAttempt {
+                error: HttpError::Status {
+                    status: status.as_u16(),
+                    body: truncated_body(&bytes),
+                },
+                retry_after,
             })
         }
     }
@@ -548,6 +631,289 @@ mod tests {
         address
     }
 
+    fn fast_retry() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(20),
+            ..RetryPolicy::default()
+        }
+    }
+
+    fn retrying_client(server: &MockServer) -> HttpClient {
+        HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .retry(fast_retry())
+            .build()
+            .unwrap()
+    }
+
+    /// Answers `first` once, then 200 for every later request.
+    async fn fail_once_then_succeed(server: &MockServer, first: ResponseTemplate) {
+        Mock::given(path("/things"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    async fn always(server: &MockServer, status: u16) {
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(server)
+            .await;
+    }
+
+    async fn request_count(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    fn slow() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_delay(Duration::from_secs(2))
+    }
+
+    fn short_timeout_client(server: &MockServer) -> HttpClient {
+        HttpClient::builder(server.uri())
+            .timeout(Duration::from_millis(100))
+            .retry(fast_retry())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_retries_a_500_then_succeeds() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(500)).await;
+
+        let response = retrying_client(&server)
+            .get("/things", RequestOptions::new())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn post_without_a_key_does_not_retry_a_500() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(500)).await;
+
+        let result = retrying_client(&server)
+            .post("/things", &json!({}), RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_without_a_key_does_not_retry_a_timeout() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, slow()).await;
+
+        let result = short_timeout_client(&server)
+            .post("/things", &json!({}), RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Timeout)), "got {result:?}");
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_with_a_key_retries_a_500() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(500)).await;
+
+        let response = retrying_client(&server)
+            .post(
+                "/things",
+                &json!({}),
+                RequestOptions::new().with_idempotency_key("k"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn post_with_a_key_retries_a_timeout() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, slow()).await;
+
+        let response = short_timeout_client(&server)
+            .post(
+                "/things",
+                &json!({}),
+                RequestOptions::new().with_idempotency_key("k"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn post_retries_503_and_429_even_without_a_key() {
+        for status in [503, 429] {
+            let server = MockServer::start().await;
+            fail_once_then_succeed(&server, ResponseTemplate::new(status)).await;
+
+            let response = retrying_client(&server)
+                .post("/things", &json!({}), RequestOptions::new())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), 200, "{status}");
+            assert_eq!(request_count(&server).await, 2, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_retries_connection_errors_even_without_a_key() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let http = HttpClient::builder(format!("http://{address}"))
+            .timeout(Duration::from_secs(5))
+            .retry(fast_retry())
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = http
+            .post("/things", &json!({}), RequestOptions::new())
+            .await;
+
+        assert!(
+            matches!(result, Err(HttpError::Connection)),
+            "got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn put_and_delete_retry_a_500_and_patch_does_not_without_a_key() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = retrying_client(&server);
+        let body = json!({});
+
+        let put = http.put("/things", &body, RequestOptions::new()).await;
+        assert!(matches!(put, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 3);
+
+        let delete = http.delete("/things", RequestOptions::new()).await;
+        assert!(matches!(delete, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 6);
+
+        let patch = http.patch("/things", &body, RequestOptions::new()).await;
+        assert!(matches!(patch, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 7);
+    }
+
+    #[tokio::test]
+    async fn a_409_is_never_retried() {
+        let server = MockServer::start().await;
+        always(&server, 409).await;
+        let http = retrying_client(&server);
+
+        let without_key = http.get("/things", RequestOptions::new()).await;
+        assert!(matches!(
+            without_key,
+            Err(HttpError::Status { status: 409, .. })
+        ));
+        assert_eq!(request_count(&server).await, 1);
+
+        let with_key = http
+            .post(
+                "/things",
+                &json!({}),
+                RequestOptions::new().with_idempotency_key("k"),
+            )
+            .await;
+        assert!(matches!(
+            with_key,
+            Err(HttpError::Status { status: 409, .. })
+        ));
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn other_4xx_is_not_retried() {
+        let server = MockServer::start().await;
+        always(&server, 404).await;
+
+        let result = retrying_client(&server)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 404, .. })));
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn attempts_stop_at_max_attempts_and_the_last_failure_is_returned() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+
+        let result = retrying_client(&server)
+            .get("/things", RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn max_attempts_of_zero_still_makes_one_attempt() {
+        let server = MockServer::start().await;
+        always(&server, 500).await;
+        let http = HttpClient::builder(server.uri())
+            .retry(RetryPolicy {
+                max_attempts: 0,
+                ..fast_retry()
+            })
+            .build()
+            .unwrap();
+
+        let result = http.get("/things", RequestOptions::new()).await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honoured_but_capped() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(
+            &server,
+            ResponseTemplate::new(503).insert_header("Retry-After", "3600"),
+        )
+        .await;
+        let http = HttpClient::builder(server.uri())
+            .retry(RetryPolicy {
+                max_delay: Duration::from_millis(50),
+                ..fast_retry()
+            })
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let response = http.get("/things", RequestOptions::new()).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn a_connection_dropped_after_the_request_was_sent_is_not_a_connection_error() {
         let address = one_shot_server(b"");
@@ -568,6 +934,11 @@ mod tests {
         let address = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
         let http = HttpClient::builder(format!("http://{address}"))
             .timeout(Duration::from_secs(5))
+            // The one-shot server accepts a single connection, so a retry would only see a refusal.
+            .retry(RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            })
             .build()
             .unwrap();
 
