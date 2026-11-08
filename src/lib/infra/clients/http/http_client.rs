@@ -18,6 +18,7 @@ use serde::Serialize;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 1 << 20;
@@ -78,10 +79,18 @@ pub struct HttpClient {
     inner: reqwest::Client,
     base_url: Arc<str>,
     auth: Auth,
-    retry: RetryPolicy,
+    limits: Arc<Limits>,
     budget: Arc<RetryBudget>,
     breaker: CircuitBreaker,
+}
+
+/// The fixed settings every call reads, shared by clones.
+struct Limits {
+    retry: RetryPolicy,
     max_response_bytes: usize,
+    /// The per-attempt timeout, also set on `inner`; kept to cut it to a deadline.
+    timeout: Duration,
+    total_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -93,8 +102,9 @@ impl fmt::Debug for HttpClient {
     }
 }
 
-/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout, a 1 MiB response limit,
-/// default [`PoolPolicy`], [`RetryPolicy`] and [`CircuitBreakerPolicy`].
+/// Builds an [`HttpClient`]. Defaults: no auth, a 10 second timeout per attempt, no total
+/// timeout, a 1 MiB response limit, default [`PoolPolicy`], [`RetryPolicy`] and
+/// [`CircuitBreakerPolicy`].
 pub struct HttpClientBuilder {
     base_url: String,
     auth: Auth,
@@ -103,6 +113,7 @@ pub struct HttpClientBuilder {
     retry: RetryPolicy,
     circuit_breaker: CircuitBreakerPolicy,
     max_response_bytes: usize,
+    total_timeout: Option<Duration>,
 }
 
 impl HttpClientBuilder {
@@ -111,8 +122,21 @@ impl HttpClientBuilder {
         self
     }
 
+    /// The timeout of each attempt, from connecting until the response body is read.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// A deadline for the whole call, retries and the waits between them included (default:
+    /// none, so only each attempt is bounded). An attempt never runs past it: its timeout is cut
+    /// to the time left. A retry whose wait would pass it is not made, and the last failure is
+    /// returned.
+    ///
+    /// With the same value as [`timeout`](Self::timeout), an attempt that times out leaves no
+    /// time for a retry, so retries happen only after failures that come back quickly.
+    pub fn total_timeout(mut self, total_timeout: Duration) -> Self {
+        self.total_timeout = Some(total_timeout);
         self
     }
 
@@ -164,10 +188,14 @@ impl HttpClientBuilder {
             inner,
             base_url: base_url.as_str().into(),
             auth: self.auth,
-            retry: self.retry,
+            limits: Arc::new(Limits {
+                retry: self.retry,
+                max_response_bytes: self.max_response_bytes,
+                timeout: self.timeout,
+                total_timeout: self.total_timeout,
+            }),
             budget,
             breaker: CircuitBreaker::new(self.circuit_breaker),
-            max_response_bytes: self.max_response_bytes,
         })
     }
 }
@@ -182,6 +210,7 @@ impl HttpClient {
             retry: RetryPolicy::default(),
             circuit_breaker: CircuitBreakerPolicy::default(),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            total_timeout: None,
         }
     }
 
@@ -245,6 +274,10 @@ impl HttpClient {
         body: Option<Bytes>,
         options: RequestOptions,
     ) -> Result<HttpResponse, HttpError> {
+        let deadline = self
+            .limits
+            .total_timeout
+            .map(|total| Instant::now() + total);
         let url = format!(
             "{}/{}",
             self.base_url.trim_end_matches('/'),
@@ -263,7 +296,7 @@ impl HttpClient {
             return Err(HttpError::CircuitOpen);
         };
         // The permit lives across the awaits, so cancelling this call drops it.
-        let result = self.attempts(&request, retry_safe, &permit).await;
+        let result = self.attempts(&request, retry_safe, deadline, &permit).await;
         match &result {
             Ok(_) => permit.success(),
             Err(error) => permit.resolve_error(error),
@@ -277,12 +310,19 @@ impl HttpClient {
         &self,
         request: &reqwest::Request,
         retry_safe: RetrySafety,
+        deadline: Option<Instant>,
         permit: &Permit,
     ) -> Result<HttpResponse, HttpError> {
-        let max_attempts = self.retry.max_attempts.max(1);
+        let max_attempts = self.limits.retry.max_attempts.max(1);
         let mut attempt = 1;
         loop {
-            let failed = match self.attempt(request).await {
+            // The time left before the deadline, if any, bounds this attempt.
+            let timeout = deadline.map(|deadline| {
+                self.limits
+                    .timeout
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            });
+            let failed = match self.attempt(request, timeout).await {
                 Ok(response) => return Ok(response),
                 Err(failed) => failed,
             };
@@ -302,8 +342,12 @@ impl HttpClient {
                     );
                     return Err(failed.error);
                 }
-                None => backoff(&self.retry, attempt),
+                None => backoff(&self.limits.retry, attempt),
             };
+            if deadline.is_some_and(|deadline| Instant::now() + delay >= deadline) {
+                tracing::warn!(attempt, "total timeout leaves no time for a retry");
+                return Err(failed.error);
+            }
             if !self.budget.try_withdraw() {
                 tracing::warn!(attempt, "retry budget exhausted");
                 return Err(failed.error);
@@ -361,11 +405,19 @@ impl HttpClient {
     }
 
     /// One attempt: sends a copy of the request and reads the whole response.
-    async fn attempt(&self, request: &reqwest::Request) -> Result<HttpResponse, FailedAttempt> {
+    /// `timeout`, when given, replaces the client's per-attempt timeout.
+    async fn attempt(
+        &self,
+        request: &reqwest::Request,
+        timeout: Option<Duration>,
+    ) -> Result<HttpResponse, FailedAttempt> {
         // Only a streaming body cannot be cloned, and every body here is in memory.
-        let request = request
+        let mut request = request
             .try_clone()
             .ok_or_else(|| invalid_request("request could not be cloned"))?;
+        if let Some(timeout) = timeout {
+            *request.timeout_mut() = Some(timeout);
+        }
         let response = self
             .inner
             .execute(request)
@@ -377,9 +429,9 @@ impl HttpClient {
             .then(|| response.headers().get(RETRY_AFTER))
             .flatten()
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| retry_after(value, &self.retry));
+            .and_then(|value| retry_after(value, &self.limits.retry));
         if status.is_success() {
-            let body = read_capped(response, self.max_response_bytes).await?;
+            let body = read_capped(response, self.limits.max_response_bytes).await?;
             Ok(HttpResponse::new(status.as_u16(), body))
         } else {
             let body = read_prefix(response, MAX_ERROR_BODY_BYTES).await?;
@@ -1441,6 +1493,87 @@ mod tests {
             assert!(elapsed >= Duration::from_millis(at_least), "{elapsed:?}");
             assert!(elapsed < Duration::from_millis(below), "{elapsed:?}");
         }
+    }
+
+    fn deadline_client(server: &MockServer, total_timeout: Duration) -> HttpClient {
+        HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .total_timeout(total_timeout)
+            .retry(RetryPolicy {
+                max_attempts: 10,
+                max_delay: Duration::from_secs(2),
+                ..fast_retry()
+            })
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_total_timeout_stops_a_retry_whose_delay_would_pass_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "1")
+                    .set_delay(Duration::from_millis(20)),
+            )
+            .mount(&server)
+            .await;
+
+        let started = std::time::Instant::now();
+        let result = deadline_client(&server, Duration::from_millis(150))
+            .get("/things", RequestOptions::new())
+            .await;
+
+        // Waiting the requested second would pass the 150 ms deadline, so it stops at once.
+        assert!(matches!(result, Err(HttpError::Status { status: 503, .. })));
+        assert_eq!(request_count(&server).await, 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn an_attempt_never_runs_past_the_total_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(slow())
+            .mount(&server)
+            .await;
+
+        let started = std::time::Instant::now();
+        let result = deadline_client(&server, Duration::from_millis(300))
+            .get("/things", RequestOptions::new())
+            .await;
+
+        // The second attempt would wait 2 s under its own 5 s timeout; the deadline cuts it.
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(HttpError::Timeout)), "got {result:?}");
+        assert_eq!(request_count(&server).await, 2);
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_total_timeout_only_each_attempt_is_bounded() {
+        let server = MockServer::start().await;
+        let late_failure = ResponseTemplate::new(500).set_delay(Duration::from_millis(200));
+        fail_once_then_succeed(&server, late_failure).await;
+        let http = HttpClient::builder(server.uri())
+            .timeout(Duration::from_millis(300))
+            .retry(fast_retry())
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let response = http.get("/things", RequestOptions::new()).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 
     #[tokio::test]

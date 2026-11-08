@@ -44,6 +44,7 @@ A builder, since there are now several optional settings:
 HttpClient::builder(base_url)
     .auth(Auth::Bearer(api_key))
     .timeout(Duration::from_secs(10))
+    .total_timeout(Duration::from_secs(10))   // optional; default none
     .retry(RetryPolicy::default())
     .circuit_breaker(CircuitBreakerPolicy::default())
     .connection_pool(PoolPolicy::default())
@@ -51,7 +52,7 @@ HttpClient::builder(base_url)
     .build()?   // Result<HttpClient, anyhow::Error>
 ```
 
-`HttpClient` is `Clone` (cheap) and `Debug` with credentials redacted. Clones share the connection pool, the circuit breaker state and the retry budget. The timeout applies per attempt. A path is joined to the base URL with exactly one `/` between them, as `ResendEmailSender` does today. `build()` rejects a base URL that does not parse, is not `http` or `https`, or has a query string or fragment, so a bad setting fails at startup.
+`HttpClient` is `Clone` (cheap) and `Debug` with credentials redacted. Clones share the connection pool, the circuit breaker state and the retry budget. `timeout` applies per attempt. `total_timeout` (default none) is a deadline for the whole call, retries and the waits between them included: each attempt's timeout is cut to the time left, so an attempt never runs past it, and a retry whose wait would pass it is not made (the last failure is returned). With equal `timeout` and `total_timeout`, an attempt that times out leaves no time for a retry, so retries only happen after failures that come back quickly. A path is joined to the base URL with exactly one `/` between them, as `ResendEmailSender` does today. `build()` rejects a base URL that does not parse, is not `http` or `https`, or has a query string or fragment, so a bad setting fails at startup.
 
 ### Auth
 
@@ -137,7 +138,7 @@ One breaker per `HttpClient`, shared by every request through it and its clones.
 ## Migrating `ResendEmailSender`
 
 - Its constructor takes an `HttpClient`, the `From` address and the app base URL. It no longer holds the API key, API base URL or timeout, and no longer builds a `reqwest::Client`.
-- `application.rs` builds the `HttpClient` from `email.resend` settings (`base_url`, `api_key` as `Bearer`, `timeout_milliseconds`) and passes it in, using the default retry, breaker and pool policies. The `email.resend` YAML shape is unchanged.
+- `application.rs` builds the `HttpClient` from `email.resend` settings (`base_url`, `api_key` as `Bearer`, `timeout_milliseconds` as both `timeout` and `total_timeout`, so the setting keeps its old meaning: it bounds the whole send) and passes it in, using the default retry, breaker and pool policies. The `email.resend` YAML shape is unchanged.
 - It sends one `Idempotency-Key` per `send_confirmation_request` call, a fresh UUID, so a retried request cannot send the email twice.
 - The key must be unique per send, not derived from the subscriber or token. Resend remembers keys for 24 hours, and a derived key would make a legitimate re-send within that window silently do nothing.
 
@@ -172,7 +173,7 @@ The existing Resend sender tests are adapted to the new constructor and must oth
 - `HttpResponse` with `json::<T>()` rather than a typed `post<T>` return.
 - `PUT` and `DELETE` retry like `GET`, and `PATCH` like `POST`, following HTTP semantics.
 - `HttpError::Status` keeps the response body out of `Display`/`Debug` (personal data stays out of logs), with a 512-byte truncation for the field.
-- Per-attempt timeout (the total time across retries is not bounded separately).
+- A per-attempt timeout, plus an optional total deadline across retries. The Resend client sets both to `timeout_milliseconds`, so adding retries did not change what that setting bounds.
 - Circuit breaker: consecutive-failure counting, counted per call after its retries (counting per attempt would let about two failed calls open a threshold of 5 with 3 attempts each, and tie the threshold to `max_attempts`), with 429 and other 4xx not counted, a single half-open probe, and `CircuitOpen` as a new error. Default threshold and open duration (for example 5 failures and 30 s) are the builder's call.
 - Retry budget: a fraction of recent requests plus a small floor, shared per client. The floor is a time-based refill of `budget_min_retries_per_second` retries per second (default 1.0), so a quiet client is not starved after a burst of failures. Exact ratio and capacity are the builder's call.
 - Breaker and budget are on by default with default policies, for every `HttpClient`.

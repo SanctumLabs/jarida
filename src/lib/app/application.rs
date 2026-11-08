@@ -128,9 +128,12 @@ fn email_sender(
             let resend = settings.resend.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("email.provider is resend but email.resend is not set")
             })?;
+            // `timeout_milliseconds` bounds the whole send, retries included, as it always has.
+            let timeout = Duration::from_millis(resend.timeout_milliseconds);
             let http_client = HttpClient::builder(resend.base_url.clone())
                 .auth(Auth::Bearer(resend.api_key.clone()))
-                .timeout(Duration::from_millis(resend.timeout_milliseconds))
+                .timeout(timeout)
+                .total_timeout(timeout)
                 .build()?;
             Ok(EmailSender::Resend(ResendEmailSender::new(
                 http_client,
