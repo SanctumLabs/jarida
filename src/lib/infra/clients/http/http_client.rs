@@ -1429,4 +1429,40 @@ mod tests {
         assert!(!debug.contains("s3cret"));
         assert!(debug.contains("https://api.example.com"));
     }
+
+    #[test]
+    fn debug_hides_the_secrets_of_every_auth_scheme() {
+        let schemes = [
+            (
+                Auth::Bearer(SecretString::from("s3cret-bearer")),
+                "s3cret-bearer",
+            ),
+            (
+                Auth::Basic {
+                    username: "mailer".into(),
+                    password: SecretString::from("s3cret-basic"),
+                },
+                "s3cret-basic",
+            ),
+            (
+                Auth::Header {
+                    name: "X-Api-Key".into(),
+                    value: SecretString::from("s3cret-header"),
+                },
+                "s3cret-header",
+            ),
+        ];
+
+        for (auth, secret) in schemes {
+            let http = HttpClient::builder("https://api.example.com")
+                .auth(auth)
+                .build()
+                .unwrap();
+
+            let debug = format!("{http:?}");
+
+            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+            assert!(debug.contains("https://api.example.com"), "{debug}");
+        }
+    }
 }
