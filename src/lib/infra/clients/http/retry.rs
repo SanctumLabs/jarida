@@ -83,11 +83,26 @@ pub(super) fn backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
     Duration::from_nanos(rand::random_range(0..=nanos))
 }
 
-/// A `Retry-After` header given as a plain number of seconds, capped at `max_delay`.
-/// Anything else, such as an HTTP date, gives `None`.
-pub(super) fn retry_after(value: &str, policy: &RetryPolicy) -> Option<Duration> {
+/// What a server's `Retry-After` asks of the next attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryAfter {
+    /// Wait exactly this long, which fits within the policy's `max_delay`.
+    Wait(Duration),
+    /// The server asked for longer than `max_delay`: stop retrying and return its answer, since
+    /// retrying early would most likely be refused again.
+    TooLong,
+}
+
+/// A `Retry-After` header given as a plain number of seconds. Anything else, such as an HTTP
+/// date, gives `None`, and the usual backoff applies.
+pub(super) fn retry_after(value: &str, policy: &RetryPolicy) -> Option<RetryAfter> {
     let seconds = value.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds).min(policy.max_delay))
+    let wanted = Duration::from_secs(seconds);
+    Some(if wanted <= policy.max_delay {
+        RetryAfter::Wait(wanted)
+    } else {
+        RetryAfter::TooLong
+    })
 }
 
 #[cfg(test)]
@@ -164,14 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_parses_seconds_and_caps_them() {
+    fn retry_after_waits_up_to_the_max_delay_and_is_too_long_beyond_it() {
         let policy = RetryPolicy {
             max_delay: Duration::from_secs(2),
             ..RetryPolicy::default()
         };
-        assert_eq!(retry_after("1", &policy), Some(Duration::from_secs(1)));
-        assert_eq!(retry_after("3600", &policy), Some(Duration::from_secs(2)));
-        assert_eq!(retry_after("0", &policy), Some(Duration::ZERO));
+        let wait = |seconds| Some(RetryAfter::Wait(Duration::from_secs(seconds)));
+        assert_eq!(retry_after("1", &policy), wait(1));
+        assert_eq!(retry_after("2", &policy), wait(2));
+        assert_eq!(retry_after("0", &policy), wait(0));
+        assert_eq!(retry_after("3", &policy), Some(RetryAfter::TooLong));
+        assert_eq!(retry_after("3600", &policy), Some(RetryAfter::TooLong));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::error::{HttpError, truncated_body};
 use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
-use super::retry::{Failure, RetryPolicy, backoff, retry_after, should_retry};
+use super::retry::{Failure, RetryAfter, RetryPolicy, backoff, retry_after, should_retry};
 use anyhow::Context;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -49,7 +49,7 @@ impl Method {
 /// A failed attempt: the error to return if it is not retried, and the delay the server asked for.
 struct FailedAttempt {
     error: HttpError,
-    retry_after: Option<Duration>,
+    retry_after: Option<RetryAfter>,
 }
 
 impl From<HttpError> for FailedAttempt {
@@ -251,14 +251,22 @@ impl HttpClient {
             let Some(failure) = failure else {
                 return Err(failed.error);
             };
+            let delay = match failed.retry_after {
+                Some(RetryAfter::Wait(delay)) => delay,
+                Some(RetryAfter::TooLong) => {
+                    tracing::warn!(
+                        attempt,
+                        "server asked to wait longer than the maximum delay"
+                    );
+                    return Err(failed.error);
+                }
+                None => backoff(&self.retry, attempt),
+            };
             if !self.budget.try_withdraw() {
                 tracing::warn!(attempt, "retry budget exhausted");
                 return Err(failed.error);
             }
 
-            let delay = failed
-                .retry_after
-                .unwrap_or_else(|| backoff(&self.retry, attempt));
             tracing::warn!(
                 attempt,
                 failure = ?failure,
@@ -1195,30 +1203,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_after_is_honoured_but_capped() {
+    async fn a_retry_after_longer_than_the_max_delay_stops_retrying_without_spending_budget() {
         let server = MockServer::start().await;
-        fail_once_then_succeed(
+        Mock::given(path("/limited"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .mount(&server)
+            .await;
+        always(&server, 500).await;
+        let http = client_with(
             &server,
-            ResponseTemplate::new(503).insert_header("Retry-After", "3600"),
-        )
-        .await;
-        let http = HttpClient::builder(server.uri())
-            .retry(RetryPolicy {
+            RetryPolicy {
                 max_delay: Duration::from_millis(50),
-                ..fast_retry()
-            })
-            .build()
-            .unwrap();
+                ..single_retry_budget()
+            },
+        );
 
         let started = std::time::Instant::now();
-        let response = http.get("/things", RequestOptions::new()).await.unwrap();
+        let result = http.get("/limited", RequestOptions::new()).await;
 
-        assert_eq!(response.status(), 200);
-        assert_eq!(request_count(&server).await, 2);
-        assert!(started.elapsed() < Duration::from_secs(1));
-        // The cap is 50 ms and the attempt-1 backoff is at most 1 ms, so waiting at least 50 ms
-        // proves the (capped) Retry-After header drove the delay.
-        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(matches!(result, Err(HttpError::Status { status: 429, .. })));
+        assert_eq!(request_count(&server).await, 1);
+        assert!(started.elapsed() < Duration::from_millis(50), "no sleep");
+        // The one stored retry is still there for the next call.
+        let _ = http.get("/things", RequestOptions::new()).await;
+        assert_eq!(request_count(&server).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_within_the_max_delay_is_waited_exactly() {
+        for (seconds, at_least, below) in [(0, 0, 1_000), (1, 1_000, 2_000)] {
+            let server = MockServer::start().await;
+            fail_once_then_succeed(
+                &server,
+                ResponseTemplate::new(503).insert_header("Retry-After", seconds.to_string()),
+            )
+            .await;
+            // A backoff this long would show, so a quick retry proves the header drove the delay.
+            let http = client_with(
+                &server,
+                RetryPolicy {
+                    base_delay: Duration::from_secs(5),
+                    max_delay: Duration::from_secs(5),
+                    ..fast_retry()
+                },
+            );
+
+            let started = std::time::Instant::now();
+            let response = http.get("/things", RequestOptions::new()).await.unwrap();
+
+            let elapsed = started.elapsed();
+            assert_eq!(response.status(), 200);
+            assert_eq!(request_count(&server).await, 2);
+            assert!(elapsed >= Duration::from_millis(at_least), "{elapsed:?}");
+            assert!(elapsed < Duration::from_millis(below), "{elapsed:?}");
+        }
     }
 
     #[tokio::test]

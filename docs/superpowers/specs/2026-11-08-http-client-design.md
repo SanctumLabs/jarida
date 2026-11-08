@@ -107,7 +107,7 @@ Methods split by HTTP semantics. `GET`, `PUT` and `DELETE` are idempotent, so re
 
 - Connection error means a failure while connecting. A connection that drops after the request was sent counts as a timeout or a status failure, not a connection error.
 - Only a connection error and a 429 prove the request was not processed. A 503 does not: a proxy can answer 503 after the upstream received, and possibly applied, the request. So 503 is treated like the other 5xx.
-- On 429 and 503 the `Retry-After` header is honoured when a retry is allowed, capped at the maximum delay.
+- On 429 and 503 the `Retry-After` header (in seconds) is honoured when a retry is allowed: a wait within the maximum delay is waited exactly, and when it is longer than the maximum delay the client stops retrying and returns the server's answer, without drawing on the retry budget.
 - The `Idempotency-Key` check is on the header name, case-insensitive. The client does not assume a server understands idempotency from any other signal.
 - Retries log at `warn` with the attempt number, status or error kind, and the delay. They never log headers or bodies.
 - When attempts run out or the budget stops a retry, the last failure is returned. When the breaker stops a retry, `HttpError::CircuitOpen` is returned (see "Circuit breaker").
@@ -175,7 +175,7 @@ The existing Resend sender tests are adapted to the new constructor and must oth
 - Breaker and budget are on by default with default policies, for every `HttpClient`.
 - The pool exposes connect timeout, idle timeout, maximum idle per host and TCP keepalive.
 - `RetryPolicy::default()`, `CircuitBreakerPolicy::default()` and `PoolPolicy::default()` are used by `application.rs` for now; no new YAML settings until the generic email server arrives. Sensible defaults are the builder's call (for example 3 attempts, 100 ms base, 2 s cap for retries), kept small because the email send is on the request path.
-- `Retry-After` is capped at the policy's maximum delay.
+- A `Retry-After` longer than the policy's maximum delay stops the retries, rather than retrying early.
 - A fresh UUID per send as the Resend idempotency key.
 - `409` is not retried, deliberately and for now (see "Known concern, for later work"). The earlier recommendation to retry it when a key is present was not taken, because the outbox work removes the need.
 - `rand` moves from a dev-dependency to a regular dependency for backoff jitter, unless the builder finds a lighter way.
