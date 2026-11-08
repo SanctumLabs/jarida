@@ -83,6 +83,8 @@ impl HttpClientBuilder {
             .pool
             .apply(reqwest::Client::builder())
             .timeout(self.timeout)
+            // Never follow redirects, so auth headers and idempotency keys cannot reach another origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(HttpClient {
             inner,
@@ -231,16 +233,17 @@ fn invalid_request(reason: &str) -> HttpError {
     }
 }
 
-/// Checks `is_connect` first: a connect timeout is both, and is a connection failure.
+/// `Connection` is reserved for failures to connect, where the request certainly never got
+/// through. Any other transport error (a reset, an EOF, a body that ends early) happens after
+/// the request may have been sent, so its outcome is unknown and it is reported as `Timeout`.
+/// `is_connect` is checked first: a connect timeout is both, and is a connection failure.
 fn map_transport_error(error: reqwest::Error) -> HttpError {
     if error.is_connect() {
         HttpError::Connection
-    } else if error.is_timeout() {
-        HttpError::Timeout
     } else if error.is_builder() {
         invalid_request("request could not be built")
     } else {
-        HttpError::Connection
+        HttpError::Timeout
     }
 }
 
@@ -529,6 +532,129 @@ mod tests {
             .unwrap();
 
         assert!(matches!(response.json::<Value>(), Err(HttpError::Decode)));
+    }
+
+    /// Accepts one connection, reads some bytes, writes `reply` and closes without answering properly.
+    fn one_shot_server(reply: &'static [u8]) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(reply);
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_after_the_request_was_sent_is_not_a_connection_error() {
+        let address = one_shot_server(b"");
+        let http = HttpClient::builder(format!("http://{address}"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let result = http
+            .post("/things", &json!({"a": 1}), RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Timeout)), "got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_body_read_failure_is_not_a_connection_error() {
+        let address = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
+        let http = HttpClient::builder(format!("http://{address}"))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let result = http.get("/things", RequestOptions::new()).await;
+
+        assert!(matches!(result, Err(HttpError::Timeout)), "got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_is_a_status_error() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/elsewhere"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = client(&server).get("/things", RequestOptions::new()).await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 302, .. })));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.url.path() != "/elsewhere"));
+    }
+
+    #[tokio::test]
+    async fn auth_header_wins_over_a_request_header_with_the_same_name() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .and(header("X-Api-Key", "k"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = HttpClient::builder(server.uri())
+            .auth(Auth::Header {
+                name: "X-Api-Key".into(),
+                value: SecretString::from("k"),
+            })
+            .build()
+            .unwrap();
+
+        http.get(
+            "/things",
+            RequestOptions::new().with_header("X-Api-Key", "evil"),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let values: Vec<_> = requests[0].headers.get_all("X-Api-Key").iter().collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].to_str().unwrap(), "k");
+    }
+
+    #[tokio::test]
+    async fn basic_auth_wins_over_a_request_header_with_the_same_name() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .and(basic_auth("u", "p"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = HttpClient::builder(server.uri())
+            .auth(Auth::Basic {
+                username: "u".into(),
+                password: SecretString::from("p"),
+            })
+            .build()
+            .unwrap();
+
+        http.get(
+            "/things",
+            RequestOptions::new().with_header("Authorization", "evil"),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].headers.get_all("Authorization").iter().count(),
+            1
+        );
     }
 
     #[test]

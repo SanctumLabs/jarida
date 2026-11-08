@@ -10,6 +10,8 @@ pub const MAX_ERROR_BODY_BYTES: usize = 512;
 /// `Debug` or `Display`, because response bodies can carry personal data.
 #[derive(Error)]
 pub enum HttpError {
+    /// The request timed out, or failed after it may have been sent (a reset, an EOF, a
+    /// truncated body), so whether the remote host acted on it is unknown.
     #[error("request timed out")]
     Timeout,
     #[error("could not connect to the remote host")]
