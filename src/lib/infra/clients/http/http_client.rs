@@ -380,6 +380,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_with_a_non_default_pool_policy_builds_and_sends() {
+        let server = MockServer::start().await;
+        always(&server, 200).await;
+
+        let http = HttpClient::builder(server.uri())
+            .connection_pool(PoolPolicy {
+                connect_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(1),
+                max_idle_per_host: 0,
+                tcp_keepalive: Duration::from_secs(1),
+            })
+            .build();
+
+        let http = http.expect("a non-default pool policy builds");
+        let response = http.get("/things", RequestOptions::new()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
     async fn each_method_sends_the_right_method_path_and_json_body() {
         let server = MockServer::start().await;
         let http = client(&server);
