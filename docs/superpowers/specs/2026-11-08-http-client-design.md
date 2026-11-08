@@ -99,14 +99,15 @@ Methods split by HTTP semantics. `GET`, `PUT` and `DELETE` are idempotent, so re
 | Failure | `GET`, `PUT`, `DELETE` | `POST`, `PATCH` without key | `POST`, `PATCH` with key |
 |---|---|---|---|
 | Connection error (request never got through) | retry | retry | retry |
-| 429, 503 | retry | retry | retry |
+| 429 | retry | retry | retry |
 | Timeout | retry | **no** | retry |
-| 500, 502, 504 | retry | **no** | retry |
+| 500, 502, 503, 504 | retry | **no** | retry |
 | 409 | no | no | no |
 | Other 4xx | no | no | no |
 
 - Connection error means a failure while connecting. A connection that drops after the request was sent counts as a timeout or a status failure, not a connection error.
-- On 429 and 503 the `Retry-After` header is honoured, capped at the maximum delay.
+- Only a connection error and a 429 prove the request was not processed. A 503 does not: a proxy can answer 503 after the upstream received, and possibly applied, the request. So 503 is treated like the other 5xx.
+- On 429 and 503 the `Retry-After` header is honoured when a retry is allowed, capped at the maximum delay.
 - The `Idempotency-Key` check is on the header name, case-insensitive. The client does not assume a server understands idempotency from any other signal.
 - Retries log at `warn` with the attempt number, status or error kind, and the delay. They never log headers or bodies.
 - When attempts run out or the budget stops a retry, the last failure is returned. When the breaker stops a retry, `HttpError::CircuitOpen` is returned (see "Circuit breaker").
@@ -152,7 +153,7 @@ Through the interface, using wiremock (already a dev-dependency), in a `#[cfg(te
 - Each auth scheme puts the right header on the wire, and a per-request header does not override auth.
 - Each of the five methods sends the right method, path and JSON body.
 - Timeout produces `HttpError::Timeout`; non-2xx produces `Status`; a bad response body produces `Decode`.
-- Every row of the retry table, for one method of each group: `GET` retries on 500. `POST` with no key does not retry on 500 or timeout, but does retry on 503, 429 and connection errors. `POST` with a key retries on 500 and timeout. `PATCH` follows `POST`, and `PUT` and `DELETE` follow `GET`. `409` is never retried.
+- Every row of the retry table, for one method of each group: `GET` retries on 500. `POST` with no key does not retry on 500, 503 or timeout, but does retry on 429 and connection errors. `POST` with a key retries on 500, 503 and timeout. `PATCH` follows `POST`, and `PUT` and `DELETE` follow `GET`. `409` is never retried.
 - `Retry-After` is honoured, attempts stop at the maximum, and non-retryable 4xx is not retried.
 - The retry budget: with a small budget, retries stop once it is spent, and the budget is shared across clones and concurrent requests.
 - The circuit breaker: it opens after the threshold of counted failures, `CircuitOpen` is returned without a request reaching the server, a half-open probe closes it on success and reopens it on failure, and 429 and other 4xx do not count. Clones share the state.

@@ -55,9 +55,10 @@ impl Failure {
 
 /// Whether a failed attempt may be retried.
 ///
-/// A request that certainly was not processed (connection failure, 429, 503) is always safe to
-/// repeat. Any other retryable failure may have been processed, so it is only repeated when
-/// repeating cannot do harm: an idempotent method, or a request carrying an idempotency key.
+/// A request that certainly was not processed (a connection failure, or a 429) is always safe to
+/// repeat. Any other retryable failure, a 503 included, may have been processed (a proxy can
+/// answer 503 after the upstream received the request), so it is only repeated when repeating
+/// cannot do harm: an idempotent method, or a request carrying an idempotency key.
 pub(super) fn should_retry(
     idempotent_method: bool,
     has_idempotency_key: bool,
@@ -65,8 +66,8 @@ pub(super) fn should_retry(
 ) -> bool {
     let safe_to_repeat = idempotent_method || has_idempotency_key;
     match failure {
-        Failure::Connection | Failure::Status(429 | 503) => true,
-        Failure::Timeout | Failure::Status(500 | 502 | 504) => safe_to_repeat,
+        Failure::Connection | Failure::Status(429) => true,
+        Failure::Timeout | Failure::Status(500 | 502 | 503 | 504) => safe_to_repeat,
         Failure::Status(_) => false,
     }
 }
@@ -117,17 +118,15 @@ mod tests {
 
     #[test]
     fn non_idempotent_without_a_key_retries_only_when_the_request_was_not_processed() {
-        for failure in [
-            Failure::Connection,
-            Failure::Status(429),
-            Failure::Status(503),
-        ] {
+        for failure in [Failure::Connection, Failure::Status(429)] {
             assert!(retries(false, false, failure), "{failure:?}");
         }
         for failure in [
             Failure::Timeout,
             Failure::Status(500),
             Failure::Status(502),
+            // A proxy can answer 503 after the upstream received the request.
+            Failure::Status(503),
             Failure::Status(504),
             Failure::Status(409),
             Failure::Status(404),
@@ -137,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn non_idempotent_with_a_key_also_retries_timeout_and_500_502_504_but_not_409() {
+    fn non_idempotent_with_a_key_also_retries_timeout_and_5xx_but_not_409() {
         for failure in [
             Failure::Connection,
             Failure::Timeout,

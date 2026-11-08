@@ -900,19 +900,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_retries_503_and_429_even_without_a_key() {
-        for status in [503, 429] {
-            let server = MockServer::start().await;
-            fail_once_then_succeed(&server, ResponseTemplate::new(status)).await;
+    async fn post_retries_a_429_even_without_a_key() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(429)).await;
 
-            let response = retrying_client(&server)
-                .post("/things", &json!({}), RequestOptions::new())
-                .await
-                .unwrap();
+        let response = retrying_client(&server)
+            .post("/things", &json!({}), RequestOptions::new())
+            .await
+            .unwrap();
 
-            assert_eq!(response.status(), 200, "{status}");
-            assert_eq!(request_count(&server).await, 2, "{status}");
-        }
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn post_without_a_key_does_not_retry_a_503() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(503)).await;
+
+        let result = retrying_client(&server)
+            .post("/things", &json!({}), RequestOptions::new())
+            .await;
+
+        assert!(matches!(result, Err(HttpError::Status { status: 503, .. })));
+        assert_eq!(request_count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_with_a_key_retries_a_503() {
+        let server = MockServer::start().await;
+        fail_once_then_succeed(&server, ResponseTemplate::new(503)).await;
+
+        let response = retrying_client(&server)
+            .post(
+                "/things",
+                &json!({}),
+                RequestOptions::new().with_idempotency_key("k"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(request_count(&server).await, 2);
     }
 
     // Pins only the error kind and promptness; the retry decision for `Connection` itself is
