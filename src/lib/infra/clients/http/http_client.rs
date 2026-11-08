@@ -1,7 +1,7 @@
 //! Generic HTTP client: JSON bodies, auth, per-request headers, a request timeout
 //! and connection pool settings.
 use super::auth::Auth;
-use super::breaker::{CircuitBreaker, CircuitBreakerPolicy};
+use super::breaker::{CircuitBreaker, CircuitBreakerPolicy, Permit};
 use super::budget::RetryBudget;
 use super::error::{HttpError, MAX_ERROR_BODY_BYTES, truncated_body};
 use super::pool::PoolPolicy;
@@ -46,6 +46,13 @@ impl Method {
     fn is_idempotent(self) -> bool {
         matches!(self, Self::Get | Self::Put | Self::Delete)
     }
+}
+
+/// Whether repeating a request cannot do harm, as far as [`should_retry`] is concerned.
+#[derive(Clone, Copy)]
+struct RetrySafety {
+    idempotent: bool,
+    has_key: bool,
 }
 
 /// A failed attempt: the error to return if it is not retried, and the delay the server asked for.
@@ -225,9 +232,12 @@ impl HttpClient {
     }
 
     /// Sends the request, retrying failures the [`RetryPolicy`] allows, and reads the whole
-    /// response. Non-2xx answers become [`HttpError::Status`]. Every attempt first asks the
-    /// circuit breaker. An open circuit ends the call with [`HttpError::CircuitOpen`] only when
-    /// nothing was sent; when it stops a retry, the last attempt's failure is returned.
+    /// response. Non-2xx answers become [`HttpError::Status`].
+    ///
+    /// The circuit breaker admits the call once and is told the call's final outcome once, so a
+    /// call that fails every attempt is one failure. An open circuit ends the call with
+    /// [`HttpError::CircuitOpen`] before anything is sent. If another call opens the breaker
+    /// while this one is retrying, the retries stop and the last attempt's failure is returned.
     async fn send(
         &self,
         method: Method,
@@ -242,30 +252,43 @@ impl HttpClient {
         );
         // Built once: every attempt sends a cheap clone (the body is reference-counted).
         let request = self.request(method, &url, body, &options)?;
-        let idempotent = method.is_idempotent();
-        let has_key = options.has_idempotency_key();
-        let max_attempts = self.retry.max_attempts.max(1);
+        let retry_safe = RetrySafety {
+            idempotent: method.is_idempotent(),
+            has_key: options.has_idempotency_key(),
+        };
 
         self.budget.deposit();
+        // One permit per call: the breaker counts calls, not attempts.
+        let Some(permit) = self.breaker.try_acquire() else {
+            return Err(HttpError::CircuitOpen);
+        };
+        // The permit lives across the awaits, so cancelling this call drops it.
+        let result = self.attempts(&request, retry_safe, &permit).await;
+        match &result {
+            Ok(_) => permit.success(),
+            Err(error) => permit.resolve_error(error),
+        }
+        result
+    }
+
+    /// The attempts of one call, retrying failures the [`RetryPolicy`] allows, while the
+    /// breaker still admits the call. Returns the last attempt's outcome.
+    async fn attempts(
+        &self,
+        request: &reqwest::Request,
+        retry_safe: RetrySafety,
+        permit: &Permit,
+    ) -> Result<HttpResponse, HttpError> {
+        let max_attempts = self.retry.max_attempts.max(1);
         let mut attempt = 1;
-        // The failure of the last attempt that was sent, kept for when the breaker stops a retry.
-        let mut last_error: Option<HttpError> = None;
         loop {
-            let Some(permit) = self.breaker.try_acquire() else {
-                // `CircuitOpen` means nothing was sent; once an attempt was, its failure stands.
-                return Err(last_error.unwrap_or(HttpError::CircuitOpen));
-            };
-            // The permit lives across the await, so cancelling this call drops it.
-            let failed = match self.attempt(&request).await {
-                Ok(response) => {
-                    permit.success();
-                    return Ok(response);
-                }
+            let failed = match self.attempt(request).await {
+                Ok(response) => return Ok(response),
                 Err(failed) => failed,
             };
-            permit.resolve_error(&failed.error);
             let failure = Failure::of(&failed.error).filter(|failure| {
-                attempt < max_attempts && should_retry(idempotent, has_key, failure)
+                attempt < max_attempts
+                    && should_retry(retry_safe.idempotent, retry_safe.has_key, failure)
             });
             let Some(failure) = failure else {
                 return Err(failed.error);
@@ -292,8 +315,13 @@ impl HttpClient {
                 delay_ms = delay.as_millis() as u64,
                 "retrying http request"
             );
-            last_error = Some(failed.error);
             tokio::time::sleep(delay).await;
+            // Another call may have opened the breaker meanwhile. An attempt was sent, so its
+            // failure is returned rather than `CircuitOpen`.
+            if !permit.still_admitted() {
+                tracing::warn!(attempt, "circuit breaker opened; not retrying");
+                return Err(failed.error);
+            }
             attempt += 1;
         }
     }
@@ -1145,16 +1173,8 @@ mod tests {
     async fn put_and_delete_retry_a_500_and_patch_does_not_without_a_key() {
         let server = MockServer::start().await;
         always(&server, 500).await;
-        // Six consecutive 500s through one client would trip the default breaker.
-        let http = HttpClient::builder(server.uri())
-            .timeout(Duration::from_secs(5))
-            .retry(fast_retry())
-            .circuit_breaker(CircuitBreakerPolicy {
-                failure_threshold: u32::MAX,
-                ..Default::default()
-            })
-            .build()
-            .unwrap();
+        // Three failed calls stay below the default breaker threshold of five.
+        let http = retrying_client(&server);
         let body = json!({});
 
         let put = http.put("/things", &body, RequestOptions::new()).await;
@@ -1649,19 +1669,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retry_loop_stopped_by_the_breaker_returns_the_last_real_error() {
+    async fn a_call_that_fails_every_attempt_counts_as_one_failure() {
         let server = MockServer::start().await;
         always(&server, 500).await;
-        let http = breaker_client(&server, 5);
+        let http = breaker_client(&server, 3);
 
-        let result = get(&http, "/things").await;
+        // Threshold 2: the first call's three failed attempts are one failed call.
+        let first = get(&http, "/things").await;
+        assert!(matches!(first, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 3);
+        let second = get(&http, "/things").await;
+        assert!(matches!(second, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 6);
 
-        // An attempt was sent, so `CircuitOpen` ("nothing was sent") would be a lie.
+        let third = get(&http, "/things").await;
+        assert!(is_circuit_open(&third), "got {third:?}");
+        assert_eq!(request_count(&server).await, 6);
+    }
+
+    #[tokio::test]
+    async fn a_retrying_call_stops_when_another_call_opens_the_breaker() {
+        let server = MockServer::start().await;
+        // The slow call's first attempt fails long after the fast call has failed.
+        Mock::given(path("/slow-fail"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+        Mock::given(path("/fail"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let http = HttpClient::builder(server.uri())
+            .timeout(Duration::from_secs(5))
+            .retry(fast_retry())
+            .circuit_breaker(CircuitBreakerPolicy {
+                failure_threshold: 1,
+                open_duration: Duration::from_secs(30),
+            })
+            .build()
+            .unwrap();
+        let (retrying, opening) = (http.clone(), http.clone());
+
+        // Both calls are admitted on their first poll, before either attempt returns.
+        let (slow, fast) = tokio::join!(get(&retrying, "/slow-fail"), get(&opening, "/fail"));
+
+        assert!(matches!(fast, Err(HttpError::Status { status: 500, .. })));
+        // The retry is not sent, and the attempt that was sent is reported, not `CircuitOpen`.
         assert!(
-            matches!(result, Err(HttpError::Status { status: 500, .. })),
-            "got {result:?}"
+            matches!(slow, Err(HttpError::Status { status: 500, .. })),
+            "got {slow:?}"
         );
-        assert_eq!(request_count(&server).await, 2);
+        let requests = server.received_requests().await.unwrap();
+        let slow_requests = requests
+            .iter()
+            .filter(|r| r.url.path() == "/slow-fail")
+            .count();
+        assert_eq!(slow_requests, 1);
+        assert!(is_circuit_open(&get(&http, "/fail").await));
+    }
+
+    #[tokio::test]
+    async fn the_half_open_probe_is_one_whole_call_and_may_retry() {
+        let server = MockServer::start().await;
+        Mock::given(path("/fail"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/things"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let http = breaker_client(&server, 3);
+        let _ = get(&http, "/fail").await;
+        let _ = get(&http, "/fail").await;
+        assert!(is_circuit_open(&get(&http, "/things").await));
+        wait_out_open_duration().await;
+
+        // The probe's first two attempts fail and its third succeeds, which closes the breaker.
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
+        assert_eq!(request_count(&server).await, 6 + 3 + 1);
     }
 
     #[tokio::test]

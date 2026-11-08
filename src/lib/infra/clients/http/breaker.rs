@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 /// When the breaker opens and how long it stays open.
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitBreakerPolicy {
-    /// Consecutive failed attempts that open the breaker. Zero is treated as one.
+    /// Consecutive failed calls that open the breaker. A call counts once, after its retries,
+    /// however many attempts it made, so this does not depend on `RetryPolicy::max_attempts`.
+    /// Zero is treated as one.
     pub failure_threshold: u32,
     /// How long the breaker stays open before it lets one probe request through.
     pub open_duration: Duration,
@@ -21,7 +23,7 @@ impl Default for CircuitBreakerPolicy {
     }
 }
 
-/// Whether an attempt's error says the server is down or unreachable.
+/// Whether a call's final error says the server is down or unreachable.
 ///
 /// Any other outcome, such as a 429 or another 4xx, means the server answered.
 fn counts_as_failure(error: &HttpError) -> bool {
@@ -63,7 +65,7 @@ impl CircuitBreaker {
         }
     }
 
-    /// Permission to make one attempt, or `None` while the circuit is open.
+    /// Permission to make one call (all its attempts), or `None` while the circuit is open.
     pub(super) fn try_acquire(&self) -> Option<Permit> {
         let mut state = self.lock();
         let probe = match *state {
@@ -137,6 +139,17 @@ impl CircuitBreaker {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a call holding a permit may keep sending attempts. A normal permit is admitted
+    /// while the breaker is closed; the probe while the breaker is half-open, which only the
+    /// probe itself can end. Changes nothing.
+    fn admits(&self, probe: bool) -> bool {
+        match *self.lock() {
+            State::Closed { .. } => !probe,
+            State::HalfOpen => probe,
+            State::Open { .. } => false,
+        }
+    }
+
     /// The probe ended without a verdict: let the next request probe immediately.
     fn release_probe(&self) {
         let mut state = self.lock();
@@ -148,7 +161,8 @@ impl CircuitBreaker {
     }
 }
 
-/// Permission for one attempt. Resolve it with [`Permit::success`] or [`Permit::failure`].
+/// Permission for one call. Resolve it once, from the call's final outcome, with
+/// [`Permit::success`], [`Permit::failure`] or [`Permit::resolve_error`].
 ///
 /// Dropping an unresolved permit does nothing, unless it is the half-open probe: then the probe
 /// slot is handed back, so the breaker never stays half-open with no probe out, and the next
@@ -160,6 +174,14 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    /// Whether the call holding this permit may send another attempt: false once another call
+    /// opened the breaker. The probe stays admitted until it is resolved. Consumes nothing.
+    pub(super) fn still_admitted(&self) -> bool {
+        self.breaker
+            .as_ref()
+            .is_some_and(|breaker| breaker.admits(self.probe))
+    }
+
     /// The server answered.
     pub(super) fn success(mut self) {
         if let Some(breaker) = self.breaker.take() {
@@ -174,7 +196,7 @@ impl Permit {
         }
     }
 
-    /// Resolves the permit from a failed attempt's error.
+    /// Resolves the permit from a failed call's final error.
     ///
     /// An invalid request never reached the server, so it says nothing about its health: the
     /// permit is left unresolved and dropped, which hands the probe slot back if it was the probe.
@@ -344,6 +366,42 @@ mod tests {
 
         probe.success();
         assert!(breaker.try_acquire().is_some(), "the probe alone decides");
+    }
+
+    #[test]
+    fn a_normal_permit_stays_admitted_until_another_call_opens_the_breaker() {
+        let breaker = breaker(1);
+        let retrying = breaker.try_acquire().unwrap();
+        assert!(retrying.still_admitted());
+
+        fail(&breaker, 1);
+
+        assert!(!retrying.still_admitted(), "the breaker opened under it");
+        // Checking consumes nothing: the permit can still be resolved, and it is stale.
+        retrying.failure();
+        sleep(OPEN + Duration::from_millis(5));
+        assert!(breaker.try_acquire().is_some(), "a probe is due as usual");
+    }
+
+    #[test]
+    fn the_probe_stays_admitted_while_it_is_out() {
+        let breaker = half_open_due();
+        let probe = breaker.try_acquire().unwrap();
+
+        assert!(probe.still_admitted());
+        assert!(probe.still_admitted(), "asking twice changes nothing");
+        assert!(breaker.try_acquire().is_none(), "still the only probe");
+    }
+
+    #[test]
+    fn a_normal_permit_is_not_admitted_while_another_call_probes() {
+        let breaker = breaker(2);
+        let stale = breaker.try_acquire().unwrap();
+        fail(&breaker, 2);
+        sleep(OPEN + Duration::from_millis(5));
+        let _probe = breaker.try_acquire().unwrap();
+
+        assert!(!stale.still_admitted());
     }
 
     fn invalid_request() -> HttpError {

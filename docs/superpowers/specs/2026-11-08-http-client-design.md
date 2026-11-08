@@ -123,12 +123,12 @@ One budget per `HttpClient`, shared by every request through it and its clones. 
 
 One breaker per `HttpClient`, shared by every request through it and its clones.
 
-- **Closed:** requests flow. Consecutive failures are counted per attempt. The counted failures are connection errors, timeouts, and 500, 502, 503 and 504. Other 4xx and 429 are not counted, since they do not mean the server is down. Any success resets the count.
+- **Closed:** requests flow. Consecutive failures are counted per call, after its retries: a call that fails every attempt is one failure, so the threshold does not shift with `max_attempts`. A call's final outcome decides: connection errors, timeouts, and 500, 502, 503 and 504 count as failures. Other 4xx, 429 and `ResponseTooLarge` are not counted, since the server answered, and any such answer or a success resets the count. An invalid request was never sent and changes nothing.
 - **Open:** after the failure threshold is reached, every request fails immediately with `HttpError::CircuitOpen` without touching the network, for the open duration.
-- **Half-open:** after the open duration, one probe request is let through. If it succeeds the breaker closes. If it fails the breaker opens again for another full open duration. Other requests arriving during the probe get `CircuitOpen`. A probe that ends without a verdict (its call was cancelled, or the request was invalid and never sent) hands the probe slot back, so the next request probes immediately; it neither closes the breaker nor reopens it for another open duration.
-- The breaker is checked before every attempt, so a retry loop stops as soon as the breaker opens. It then returns the last attempt's failure, not `CircuitOpen`: an attempt was sent, and its outcome (for example a timeout, outcome unknown) must not be hidden.
+- **Half-open:** after the open duration, one probe call is let through. The probe is one whole call, so it may retry like any other. If it succeeds the breaker closes. If it fails the breaker opens again for another full open duration. Other requests arriving during the probe get `CircuitOpen`. A probe that ends without a verdict (its call was cancelled, or the request was invalid and never sent) hands the probe slot back, so the next request probes immediately; it neither closes the breaker nor reopens it for another open duration.
+- The breaker admits a call once, before its first attempt; `CircuitOpen` is returned only then, when nothing was sent. Before each retry the call checks, without consuming anything, that the breaker still admits it. If another call opened the breaker meanwhile, the retries stop and the last attempt's failure is returned, not `CircuitOpen`: an attempt was sent, and its outcome (for example a timeout, outcome unknown) must not be hidden.
 - State changes log at `warn` (opened) and `info` (closed), with no request details.
-- `CircuitBreakerPolicy` holds the failure threshold and the open duration.
+- `CircuitBreakerPolicy` holds the failure threshold (consecutive failed calls) and the open duration.
 
 ## Connection pool
 
@@ -159,7 +159,7 @@ Through the interface, using wiremock (already a dev-dependency), in a `#[cfg(te
 - Every row of the retry table, for one method of each group: `GET` retries on 500. `POST` with no key does not retry on 500, 503 or timeout, but does retry on 429 and connection errors. `POST` with a key retries on 500, 503 and timeout. `PATCH` follows `POST`, and `PUT` and `DELETE` follow `GET`. `409` is never retried.
 - `Retry-After` is honoured, attempts stop at the maximum, and non-retryable 4xx is not retried.
 - The retry budget: with a small budget, retries stop once it is spent, and the budget is shared across clones and concurrent requests.
-- The circuit breaker: it opens after the threshold of counted failures, `CircuitOpen` is returned without a request reaching the server, a half-open probe closes it on success and reopens it on failure, and 429 and other 4xx do not count. Clones share the state.
+- The circuit breaker: it opens after the threshold of failed calls (a call that fails all its attempts counts once), a retrying call stops when another call opens it, `CircuitOpen` is returned without a request reaching the server, a half-open probe closes it on success and reopens it on failure, and 429 and other 4xx do not count. Clones share the state.
 - The pool policy builds a client with non-default values.
 - `Debug` of a client with each auth scheme does not contain the secret.
 
@@ -173,7 +173,7 @@ The existing Resend sender tests are adapted to the new constructor and must oth
 - `PUT` and `DELETE` retry like `GET`, and `PATCH` like `POST`, following HTTP semantics.
 - `HttpError::Status` keeps the response body out of `Display`/`Debug` (personal data stays out of logs), with a 512-byte truncation for the field.
 - Per-attempt timeout (the total time across retries is not bounded separately).
-- Circuit breaker: consecutive-failure counting, counted per attempt, with 429 and other 4xx not counted, a single half-open probe, and `CircuitOpen` as a new error. Default threshold and open duration (for example 5 failures and 30 s) are the builder's call.
+- Circuit breaker: consecutive-failure counting, counted per call after its retries (counting per attempt would let about two failed calls open a threshold of 5 with 3 attempts each, and tie the threshold to `max_attempts`), with 429 and other 4xx not counted, a single half-open probe, and `CircuitOpen` as a new error. Default threshold and open duration (for example 5 failures and 30 s) are the builder's call.
 - Retry budget: a fraction of recent requests plus a small floor, shared per client. The floor is a time-based refill of `budget_min_retries_per_second` retries per second (default 1.0), so a quiet client is not starved after a burst of failures. Exact ratio and capacity are the builder's call.
 - Breaker and budget are on by default with default policies, for every `HttpClient`.
 - The pool exposes connect timeout, idle timeout, maximum idle per host and TCP keepalive.
