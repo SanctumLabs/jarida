@@ -1,20 +1,20 @@
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::infra::clients::http::http_client::HttpClient;
+use crate::infra::clients::http::request::RequestOptions;
 use crate::outbound::email::confirmation_link;
 use anyhow::Context;
-use reqwest::Client;
-use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
-use std::time::Duration;
+use uuid::Uuid;
 
 /// An [`EmailSenderPort`] that delivers email through the [Resend](https://resend.com) HTTP API.
+///
+/// The `HttpClient` knows the Resend base URL and API key, and owns the timeout, retries and
+/// circuit breaker.
 #[derive(Debug, Clone)]
 pub struct ResendEmailSender {
-    http_client: Client,
-    /// The Resend API, `https://api.resend.com` outside tests.
-    api_base_url: String,
-    api_key: SecretString,
+    http_client: HttpClient,
     /// The `From` of every message.
     sender: String,
     /// Where the application is reachable, used to build the confirmation link.
@@ -32,27 +32,12 @@ struct SendEmailRequest<'a> {
 }
 
 impl ResendEmailSender {
-    /// # Errors
-    /// Returns an error if the HTTP client cannot be built.
-    pub fn new(
-        api_base_url: String,
-        api_key: SecretString,
-        sender: String,
-        app_base_url: String,
-        timeout: Duration,
-    ) -> Result<Self, anyhow::Error> {
-        let http_client = Client::builder()
-            .timeout(timeout)
-            .build()
-            .context("failed to build the Resend HTTP client")?;
-
-        Ok(Self {
+    pub fn new(http_client: HttpClient, sender: String, app_base_url: String) -> Self {
+        Self {
             http_client,
-            api_base_url,
-            api_key,
             sender,
             app_base_url,
-        })
+        }
     }
 }
 
@@ -86,17 +71,13 @@ impl EmailSenderPort for ResendEmailSender {
             text: &text,
         };
 
+        // One fresh key per send, shared by this call's retries so Resend deduplicates them. It is
+        // not derived from the subscriber or token: Resend remembers keys for 24 hours, and a
+        // derived key would turn a legitimate re-send into a silent no-op.
+        let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
         self.http_client
-            .post(format!(
-                "{}/emails",
-                self.api_base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(self.api_key.expose_secret())
-            .json(&body)
-            .send()
+            .post("/emails", &body, options)
             .await
-            .context("failed to reach Resend")?
-            .error_for_status()
             .context("Resend refused the confirmation request")?;
 
         Ok(())
@@ -111,20 +92,39 @@ mod tests {
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+    use crate::infra::clients::http::auth::Auth;
+    use crate::infra::clients::http::http_client::HttpClient;
     use claims::{assert_err, assert_ok};
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn sender(server: &MockServer, timeout: Duration) -> ResendEmailSender {
+        let http_client = HttpClient::builder(server.uri())
+            .auth(Auth::Bearer("re_test_key".to_string().into()))
+            .timeout(timeout)
+            .build()
+            .unwrap();
         ResendEmailSender::new(
-            server.uri(),
-            "re_test_key".to_string().into(),
+            http_client,
             "Jarida <newsletter@example.com>".to_string(),
             "http://127.0.0.1:8900".to_string(),
-            timeout,
         )
-        .unwrap()
+    }
+
+    fn idempotency_keys(requests: &[wiremock::Request]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get("Idempotency-Key")
+                    .expect("every send carries an Idempotency-Key")
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
     }
 
     fn ursula() -> Subscriber {
@@ -192,5 +192,56 @@ mod tests {
                 .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn sends_a_fresh_idempotency_key_on_each_send() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
+            .mount(&server)
+            .await;
+        let sender = sender(&server, Duration::from_secs(5));
+
+        for _ in 0..2 {
+            assert_ok!(
+                sender
+                    .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+                    .await
+            );
+        }
+
+        let keys = idempotency_keys(&server.received_requests().await.unwrap());
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| !key.is_empty()), "{keys:?}");
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    #[tokio::test]
+    async fn retries_a_timed_out_send_with_the_same_idempotency_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
+            .mount(&server)
+            .await;
+
+        assert_ok!(
+            sender(&server, Duration::from_millis(100))
+                .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+                .await
+        );
+
+        let keys = idempotency_keys(&server.received_requests().await.unwrap());
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(!keys[0].is_empty());
+        assert_eq!(keys[0], keys[1]);
     }
 }
