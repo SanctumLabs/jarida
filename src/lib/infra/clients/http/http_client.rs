@@ -8,7 +8,6 @@ use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
 use super::retry::{Failure, RetryAfter, RetryPolicy, backoff, retry_after, should_retry};
-use anyhow::Context;
 use bytes::Bytes;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -164,13 +163,19 @@ impl HttpClientBuilder {
     }
 
     pub fn build(self) -> Result<HttpClient, anyhow::Error> {
+        // The URL may carry credentials, so no message here prints it: only its scheme and host.
         let base_url = reqwest::Url::parse(&self.base_url)
-            .with_context(|| format!("Invalid base url: {:?}", self.base_url))?;
+            .map_err(|error| anyhow::anyhow!("the base URL is not a valid URL: {error}"))?;
         anyhow::ensure!(
             matches!(base_url.scheme(), "http" | "https")
+                && base_url.username().is_empty()
+                && base_url.password().is_none()
                 && base_url.query().is_none()
                 && base_url.fragment().is_none(),
-            "base URL must be http(s) with no query or fragment: {base_url}"
+            "the base URL must be http(s) with no credentials, query or fragment \
+             (scheme {:?}, host {:?})",
+            base_url.scheme(),
+            base_url.host_str().unwrap_or_default()
         );
         let inner = self
             .pool
@@ -757,6 +762,23 @@ mod tests {
             "https://api.resend.com/#top",
         ] {
             assert!(HttpClient::builder(base).build().is_err(), "{base}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_a_base_url_with_credentials_without_printing_them() {
+        for base in [
+            "https://mailer:s3cret@api.resend.com",
+            "https://s3cret@api.resend.com",
+            // Does not parse at all, so the parse error must not echo it either.
+            "https://mailer:s3cret@",
+            // Parses with a scheme `mailer` and no host.
+            "mailer:s3cret@api.resend.com",
+        ] {
+            let error = HttpClient::builder(base).build().unwrap_err();
+
+            let message = format!("{error:#} {error:?}");
+            assert!(!message.contains("s3cret"), "{base}: {message}");
         }
     }
 
