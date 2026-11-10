@@ -75,9 +75,21 @@ impl EmailSenderPort for ResendEmailSender {
         // not derived from the subscriber or token: Resend remembers keys for 24 hours, and a
         // derived key would turn a legitimate re-send into a silent no-op.
         let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
-        self.http_client
-            .post("/emails", &body, options)
-            .await
+        let result = self.http_client.post("/emails", &body, options).await;
+        result
+            .map(|_| ())
+            .or_else(|error| match error {
+                // The 2xx status is the answer. The body is never read, so one over the size limit
+                // tells nothing the sender needs, and failing the send would make the user
+                // subscribe again and get a second email under a fresh idempotency key.
+                HttpError::ResponseTooLarge => {
+                    tracing::warn!(
+                        "Resend answered 2xx with an oversized body; treating the send as accepted"
+                    );
+                    Ok(())
+                }
+                error => Err(error),
+            })
             .map_err(|error| {
                 // Say which kind of failure it was: a log reader needs to know whether the email
                 // may still have gone out. The status body is never part of the message.
@@ -94,10 +106,6 @@ impl EmailSenderPort for ResendEmailSender {
                     }
                     HttpError::InvalidRequest { .. } => {
                         "the confirmation request could not be built (a local error); not sent"
-                            .to_string()
-                    }
-                    HttpError::ResponseTooLarge => {
-                        "Resend accepted the confirmation request but its answer was too large"
                             .to_string()
                     }
                     HttpError::CircuitOpen => {
@@ -399,7 +407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_oversized_answer_says_resend_accepted_the_request() {
+    async fn a_2xx_with_an_oversized_body_is_still_a_sent_email() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string(SECRET_BODY))
@@ -407,10 +415,13 @@ mod tests {
             .await;
         let sender = sender_from(HttpClient::builder(server.uri()).max_response_bytes(1));
 
-        let error = send_error(&sender).await;
-
-        let chain = chain(&error);
-        assert!(error.to_string().contains("accepted"), "{chain}");
+        // The sender ignores the body, and failing here would make the user subscribe again
+        // and receive a second email under a fresh idempotency key.
+        sender
+            .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
