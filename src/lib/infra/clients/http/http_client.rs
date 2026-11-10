@@ -1,7 +1,7 @@
 //! Generic HTTP client: JSON bodies, auth, per-request headers, a request timeout
 //! and connection pool settings.
 use super::auth::Auth;
-use super::breaker::{CircuitBreaker, CircuitBreakerPolicy, Permit};
+use super::breaker::{CircuitBreaker, CircuitBreakerPolicy, Permit, counts_as_failure};
 use super::budget::RetryBudget;
 use super::error::{HttpError, MAX_ERROR_BODY_BYTES, truncated_body};
 use super::pool::PoolPolicy;
@@ -21,6 +21,9 @@ use tokio::time::Instant;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 1 << 20;
+/// A retry needs at least this much of the total deadline left after its wait (or the
+/// per-attempt timeout, if that is shorter). Less would only time out on our side.
+const MIN_ATTEMPT_TIME: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy)]
 enum Method {
@@ -301,24 +304,38 @@ impl HttpClient {
             return Err(HttpError::CircuitOpen);
         };
         // The permit lives across the awaits, so cancelling this call drops it.
-        let result = self.attempts(&request, retry_safe, deadline, &permit).await;
+        let (result, saw_server_failure) =
+            self.attempts(&request, retry_safe, deadline, &permit).await;
         match &result {
+            // The call got an answer in the end, so the server is up.
             Ok(_) => permit.success(),
+            // An earlier attempt may have seen the server fail even if the last error does not
+            // count (a retry after a timeout can meet a 409): the call is a failure.
+            Err(_) if saw_server_failure => permit.failure(),
             Err(error) => permit.resolve_error(error),
         }
         result
     }
 
     /// The attempts of one call, retrying failures the [`RetryPolicy`] allows, while the
-    /// breaker still admits the call. Returns the last attempt's outcome.
+    /// breaker still admits the call. Returns the last attempt's outcome, and whether any
+    /// attempt failed in a way that counts against the server's health.
+    ///
+    /// The half-open probe makes a single attempt, so the breaker learns whether the server is
+    /// back from one request instead of waiting out a whole retried call.
     async fn attempts(
         &self,
         request: &reqwest::Request,
         retry_safe: RetrySafety,
         deadline: Option<Instant>,
         permit: &Permit,
-    ) -> Result<HttpResponse, HttpError> {
-        let max_attempts = self.limits.retry.max_attempts.max(1);
+    ) -> (Result<HttpResponse, HttpError>, bool) {
+        let max_attempts = if permit.is_probe() {
+            1
+        } else {
+            self.limits.retry.max_attempts.max(1)
+        };
+        let mut saw_server_failure = false;
         let mut attempt = 1;
         loop {
             // The time left before the deadline, if any, bounds this attempt.
@@ -328,15 +345,16 @@ impl HttpClient {
                     .min(deadline.saturating_duration_since(Instant::now()))
             });
             let failed = match self.attempt(request, timeout).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => return (Ok(response), saw_server_failure),
                 Err(failed) => failed,
             };
+            saw_server_failure |= counts_as_failure(&failed.error);
             let failure = Failure::of(&failed.error).filter(|failure| {
                 attempt < max_attempts
                     && should_retry(retry_safe.idempotent, retry_safe.has_key, failure)
             });
             let Some(failure) = failure else {
-                return Err(failed.error);
+                return (Err(failed.error), saw_server_failure);
             };
             let delay = match failed.retry_after {
                 Some(RetryAfter::Wait(delay)) => delay,
@@ -345,17 +363,23 @@ impl HttpClient {
                         attempt,
                         "server asked to wait longer than the maximum delay"
                     );
-                    return Err(failed.error);
+                    return (Err(failed.error), saw_server_failure);
                 }
                 None => backoff(&self.limits.retry, attempt),
             };
-            if deadline.is_some_and(|deadline| Instant::now() + delay >= deadline) {
-                tracing::warn!(attempt, "total timeout leaves no time for a retry");
-                return Err(failed.error);
+            // The retry must have a usable share of the deadline left once the wait is over: an
+            // attempt cut to a few milliseconds only times out on our side, and that would
+            // replace the server's real answer with an unknown outcome.
+            let min_attempt = MIN_ATTEMPT_TIME.min(self.limits.timeout);
+            if deadline.is_some_and(|deadline| {
+                deadline.saturating_duration_since(Instant::now() + delay) < min_attempt
+            }) {
+                tracing::warn!(attempt, "total timeout leaves too little time for a retry");
+                return (Err(failed.error), saw_server_failure);
             }
             if !self.budget.try_withdraw() {
                 tracing::warn!(attempt, "retry budget exhausted");
-                return Err(failed.error);
+                return (Err(failed.error), saw_server_failure);
             }
 
             tracing::warn!(
@@ -369,7 +393,7 @@ impl HttpClient {
             // failure is returned rather than `CircuitOpen`.
             if !permit.still_admitted() {
                 tracing::warn!(attempt, "circuit breaker opened; not retrying");
-                return Err(failed.error);
+                return (Err(failed.error), saw_server_failure);
             }
             attempt += 1;
         }
@@ -439,7 +463,12 @@ impl HttpClient {
             let body = read_capped(response, self.limits.max_response_bytes).await?;
             Ok(HttpResponse::new(status.as_u16(), body))
         } else {
-            let body = read_prefix(response, MAX_ERROR_BODY_BYTES).await?;
+            // The status line is the answer; the body is only diagnostic. A failure reading it
+            // must not turn a definite status into an unknown outcome, which would change the
+            // retry and breaker decisions.
+            let body = read_prefix(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             Err(FailedAttempt {
                 error: HttpError::Status {
                     status: status.as_u16(),
@@ -767,18 +796,20 @@ mod tests {
 
     #[test]
     fn build_rejects_a_base_url_with_credentials_without_printing_them() {
+        // Assembled from parts, so no literal `user:password@host` sits in the source.
+        let (user, secret) = ("mailer", "not-a-real-credential");
         for base in [
-            "https://mailer:s3cret@api.resend.com",
-            "https://s3cret@api.resend.com",
+            format!("https://{user}:{secret}@api.resend.com"),
+            format!("https://{secret}@api.resend.com"),
             // Does not parse at all, so the parse error must not echo it either.
-            "https://mailer:s3cret@",
+            format!("https://{user}:{secret}@"),
             // Parses with a scheme `mailer` and no host.
-            "mailer:s3cret@api.resend.com",
+            format!("{user}:{secret}@api.resend.com"),
         ] {
-            let error = HttpClient::builder(base).build().unwrap_err();
+            let error = HttpClient::builder(&base).build().unwrap_err();
 
             let message = format!("{error:#} {error:?}");
-            assert!(!message.contains("s3cret"), "{base}: {message}");
+            assert!(!message.contains(secret), "{base}: {message}");
         }
     }
 
@@ -1084,6 +1115,28 @@ mod tests {
             other => panic!("expected a status error, got {other:?}"),
         }
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn an_error_body_that_cannot_be_read_still_gives_the_status() {
+        // Announces 100 bytes, sends 3 and closes: reading the body fails after the status line.
+        let address =
+            one_shot_server(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 100\r\n\r\nabc");
+        let http = HttpClient::builder(format!("http://{address}"))
+            .timeout(Duration::from_secs(2))
+            .retry(RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+
+        let result = http.get("/things", RequestOptions::new()).await;
+
+        assert!(
+            matches!(result, Err(HttpError::Status { status: 429, .. })),
+            "got {result:?}"
+        );
     }
 
     fn fast_retry() -> RetryPolicy {
@@ -1608,7 +1661,7 @@ mod tests {
             .await;
 
         let started = std::time::Instant::now();
-        let result = deadline_client(&server, Duration::from_millis(300))
+        let result = deadline_client(&server, Duration::from_millis(600))
             .get("/things", RequestOptions::new())
             .await;
 
@@ -1616,8 +1669,33 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(matches!(result, Err(HttpError::Timeout)), "got {result:?}");
         assert_eq!(request_count(&server).await, 2);
-        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(550), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_with_too_little_time_left_is_not_sent_and_the_real_answer_is_returned() {
+        let server = MockServer::start().await;
+        // The 429 arrives with about 20 ms of the 300 ms deadline left.
+        Mock::given(path("/things"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_delay(Duration::from_millis(280)),
+            )
+            .mount(&server)
+            .await;
+
+        let result = deadline_client(&server, Duration::from_millis(300))
+            .get("/things", RequestOptions::new())
+            .await;
+
+        // A retry would be cut to its 20 ms remainder and time out: the 429 is the answer.
+        assert!(
+            matches!(result, Err(HttpError::Status { status: 429, .. })),
+            "got {result:?}"
+        );
+        assert_eq!(request_count(&server).await, 1);
     }
 
     #[tokio::test]
@@ -1933,31 +2011,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_half_open_probe_is_one_whole_call_and_may_retry() {
+    async fn the_half_open_probe_makes_a_single_attempt() {
         let server = MockServer::start().await;
-        Mock::given(path("/fail"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-        Mock::given(path("/things"))
-            .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(2)
-            .mount(&server)
-            .await;
-        Mock::given(path("/things"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
+        always(&server, 500).await;
         let http = breaker_client(&server, 3);
-        let _ = get(&http, "/fail").await;
-        let _ = get(&http, "/fail").await;
-        assert!(is_circuit_open(&get(&http, "/things").await));
+        let _ = get(&http, "/things").await;
+        let _ = get(&http, "/things").await;
+        assert_eq!(request_count(&server).await, 6);
         wait_out_open_duration().await;
 
-        // The probe's first two attempts fail and its third succeeds, which closes the breaker.
-        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
-        assert_eq!(get(&http, "/things").await.unwrap().status(), 200);
-        assert_eq!(request_count(&server).await, 6 + 3 + 1);
+        // The probe is not retried: the breaker learns the answer from one request.
+        let probe = get(&http, "/things").await;
+
+        assert!(matches!(probe, Err(HttpError::Status { status: 500, .. })));
+        assert_eq!(request_count(&server).await, 7);
+        assert!(is_circuit_open(&get(&http, "/things").await));
+    }
+
+    /// Odd requests are slow, even ones answer 409: a keyed retry after a timeout finds the
+    /// original request still in flight.
+    struct SlowThenConflict(std::sync::atomic::AtomicUsize);
+
+    impl wiremock::Respond for SlowThenConflict {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            if (self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).is_multiple_of(2) {
+                slow()
+            } else {
+                ResponseTemplate::new(409)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_timed_out_before_a_409_still_counts_as_a_failure() {
+        let server = MockServer::start().await;
+        Mock::given(path("/things"))
+            .respond_with(SlowThenConflict(Default::default()))
+            .mount(&server)
+            .await;
+        let http = HttpClient::builder(server.uri())
+            .timeout(Duration::from_millis(100))
+            .retry(fast_retry())
+            .circuit_breaker(CircuitBreakerPolicy {
+                failure_threshold: 2,
+                open_duration: Duration::from_secs(30),
+            })
+            .build()
+            .unwrap();
+        let keyed = || RequestOptions::new().with_idempotency_key("key-1");
+
+        // Each call ends on the 409, but its first attempt timed out.
+        for _ in 0..2 {
+            let result = http.post("/things", &json!({}), keyed()).await;
+            assert!(
+                matches!(result, Err(HttpError::Status { status: 409, .. })),
+                "got {result:?}"
+            );
+        }
+        let result = http.post("/things", &json!({}), keyed()).await;
+
+        assert!(is_circuit_open(&result), "got {result:?}");
+        assert_eq!(request_count(&server).await, 4);
     }
 
     #[tokio::test]

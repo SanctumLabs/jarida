@@ -23,10 +23,10 @@ impl Default for CircuitBreakerPolicy {
     }
 }
 
-/// Whether a call's final error says the server is down or unreachable.
+/// Whether an attempt's error says the server is down or unreachable.
 ///
 /// Any other outcome, such as a 429 or another 4xx, means the server answered.
-fn counts_as_failure(error: &HttpError) -> bool {
+pub(super) fn counts_as_failure(error: &HttpError) -> bool {
     matches!(
         error,
         HttpError::Connection
@@ -174,6 +174,11 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    /// Whether this permit is the half-open probe, whose call makes a single attempt.
+    pub(super) fn is_probe(&self) -> bool {
+        self.probe
+    }
+
     /// Whether the call holding this permit may send another attempt: false once another call
     /// opened the breaker. The probe stays admitted until it is resolved. Consumes nothing.
     pub(super) fn still_admitted(&self) -> bool {
