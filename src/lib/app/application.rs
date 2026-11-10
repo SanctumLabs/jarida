@@ -5,6 +5,8 @@ use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationR
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
+use crate::infra::clients::http::auth::Auth;
+use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
@@ -126,13 +128,18 @@ fn email_sender(
             let resend = settings.resend.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("email.provider is resend but email.resend is not set")
             })?;
+            // `timeout_milliseconds` bounds the whole send, retries included, as it always has.
+            let timeout = Duration::from_millis(resend.timeout_milliseconds);
+            let http_client = HttpClient::builder(resend.base_url.clone())
+                .auth(Auth::Bearer(resend.api_key.clone()))
+                .timeout(timeout)
+                .total_timeout(timeout)
+                .build()?;
             Ok(EmailSender::Resend(ResendEmailSender::new(
-                resend.base_url.clone(),
-                resend.api_key.clone(),
+                http_client,
                 settings.sender.clone(),
                 app_base_url.to_string(),
-                Duration::from_millis(resend.timeout_milliseconds),
-            )?))
+            )))
         }
     }
 }
