@@ -19,17 +19,13 @@ use crate::outbound::email::confirmation_link;
 pub struct LogEmailSender {
     /// Where the application is reachable, used to build the confirmation link.
     base_url: String,
-    /// The page that accepts an Invite. Held for parity with the Resend sender; never logged.
-    #[allow(dead_code)]
-    invite_url: String,
 }
 
 impl LogEmailSender {
-    pub fn new(base_url: String, invite_url: String) -> Self {
-        Self {
-            base_url,
-            invite_url,
-        }
+    /// Takes the same settings as the Resend sender. The invite URL goes unused: the link it
+    /// would build carries the Invite Token, which is never logged.
+    pub fn new(base_url: String, _invite_url: String) -> Self {
+        Self { base_url }
     }
 }
 

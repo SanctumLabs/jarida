@@ -118,6 +118,11 @@ pub async fn spawn_app() -> TestApp {
         let mut c = get_configuration().expect("Failed to read configuration.");
         c.application.port = 0;
         c.database = database.db_settings();
+        // The cheapest argon2 cost, so the suite spends its time on behaviour rather than on
+        // hashing. The adapter's own tests cover the production cost.
+        c.password_hashing.memory_cost = 8;
+        c.password_hashing.time_cost = 1;
+        c.password_hashing.parallelism = 1;
         c.email.provider = EmailProvider::Resend;
         c.email.resend = Some(ResendSettings {
             base_url: email_server.uri(),

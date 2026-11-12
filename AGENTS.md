@@ -43,7 +43,7 @@ Test each module through its interface, and pick the cheapest seam that exercise
 
 ## Configuration
 
-Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONMENT>.yaml` (local, docker or production), then `APP_`-prefixed environment variables, with `__` for nesting (`APP_DATABASE__PORT`). A new setting needs a field in a struct under `app/config/`. YAML sections without a struct (`auth`, `redis`, `rate_limiter`) are ignored for now.
+Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONMENT>.yaml` (local, docker or production), then `APP_`-prefixed environment variables, with `__` for nesting (`APP_DATABASE__PORT`). A new setting needs a field in a struct under `app/config/`. YAML sections without a struct (`redis`, `rate_limiter`) are ignored for now.
 
 ## Commits
 
