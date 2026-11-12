@@ -1,14 +1,23 @@
 /*!
-Module `service` provides the canonical implementation of the [AuthenticationServicePort] port.
-All access-domain logic is defined here.
+Module `service` provides the canonical implementation of the [AuthenticationServicePort] and
+[AdminServicePort] ports. All access-domain logic is defined here.
 */
 
+use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::SessionId;
-use crate::domain::access::ports::access_datastore::{AccessDatastorePort, RotateOutcome};
+use crate::domain::access::ports::access_datastore::{
+    AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
+    RotateOutcome,
+};
 use crate::domain::access::ports::access_tokens::AccessTokensPort;
+use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::accept_invite_request::{
     AcceptInviteError, AcceptInviteRequest,
+};
+use crate::domain::access::ports::dto::admin::{
+    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
+    ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
 use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::access::ports::dto::login_request::{
@@ -17,14 +26,15 @@ use crate::domain::access::ports::dto::login_request::{
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::values::{
-    InviteExpiry, LoginRateLimit, RefreshToken, RefreshTokenLifetime,
+    AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, RefreshToken, RefreshTokenLifetime,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::shared::ids::AccountId;
+use crate::domain::shared::values::email::EmailAddress;
 use chrono::Utc;
 
-/// Canonical implementation of the [AuthenticationServicePort] port, through which the access
-/// domain is consumed.
+/// Canonical implementation of the [AuthenticationServicePort] and [AdminServicePort] ports,
+/// through which the access domain is consumed.
 #[derive(Debug, Clone)]
 pub struct AccessService<D, H, T, I>
 where
@@ -36,16 +46,8 @@ where
     datastore: D,
     hasher: H,
     tokens: T,
-    #[expect(
-        dead_code,
-        reason = "read by the administration half of the service (Task 6)"
-    )]
     invites: I,
     login_limit: LoginRateLimit,
-    #[expect(
-        dead_code,
-        reason = "read by the administration half of the service (Task 6)"
-    )]
     invite_expiry: InviteExpiry,
     refresh_lifetime: RefreshTokenLifetime,
 }
@@ -92,6 +94,201 @@ where
         .with_detail("reason", "refresh_token_reuse");
         self.datastore.revoke_session(session_id, &event).await
     }
+
+    /// Commit the new Invite for `account`, then send it. Every path that invites goes through
+    /// here: the Invite is stored (revoking any earlier usable one) before the email is sent, so
+    /// a failed send leaves an Invite that can be resent. This is the step an outbox relay would
+    /// replace.
+    async fn issue_invite(
+        &self,
+        caller: &AuthenticatedAccount,
+        account: &Account,
+        action: AuditAction,
+    ) -> Result<(), anyhow::Error> {
+        let now = Utc::now();
+        let token = InviteToken::generate();
+        let event = AuditEvent::now(caller.actor(), action, Resource::account(&account.id()));
+        self.datastore
+            .save_invite(
+                account,
+                &token,
+                &caller.account.id(),
+                self.invite_expiry.expires_at(&now),
+                &event,
+            )
+            .await?;
+        self.invites.send_invite(account.email(), &token).await
+    }
+}
+
+impl<D, H, T, I> AdminServicePort for AccessService<D, H, T, I>
+where
+    D: AccessDatastorePort,
+    H: PasswordHasherPort,
+    T: AccessTokensPort,
+    I: InviteSenderPort,
+{
+    #[tracing::instrument(name = "Create owner", skip_all)]
+    async fn create_owner(&self, req: &CreateOwnerRequest) -> Result<Account, CreateOwnerError> {
+        let hash = self.hasher.hash(req.password()).await?;
+        let account = Account::owner(req.email().clone());
+        let event = AuditEvent::now(
+            Actor::Cli {
+                os_user: req.os_user().to_string(),
+            },
+            AuditAction::OwnerCreated,
+            Resource::account(&account.id()),
+        );
+        match self.datastore.insert_owner(&account, &hash, &event).await {
+            Ok(()) => Ok(account),
+            Err(InsertOwnerError::EmailTaken) => Err(CreateOwnerError::AccountExists),
+            Err(InsertOwnerError::Unknown(e)) => Err(CreateOwnerError::Unknown(e)),
+        }
+    }
+
+    #[tracing::instrument(name = "Reset password", skip_all)]
+    async fn reset_password(&self, req: &ResetPasswordRequest) -> Result<(), ResetPasswordError> {
+        let account = self
+            .datastore
+            .find_account_by_email(req.email())
+            .await?
+            .filter(Account::is_active)
+            .ok_or(ResetPasswordError::NoActiveAccount)?;
+        let hash = self.hasher.hash(req.password()).await?;
+        let event = AuditEvent::now(
+            Actor::Cli {
+                os_user: req.os_user().to_string(),
+            },
+            AuditAction::PasswordReset,
+            Resource::account(&account.id()),
+        );
+        self.datastore
+            .set_password(&account.id(), &hash, &event)
+            .await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Invite admin", skip_all)]
+    async fn invite_admin(
+        &self,
+        caller: &AuthenticatedAccount,
+        email: &EmailAddress,
+    ) -> Result<Account, InviteAdminError> {
+        if !may_manage_admins(caller) {
+            return Err(InviteAdminError::Forbidden);
+        }
+        let (account, action) = match self.datastore.find_account_by_email(email).await? {
+            None => (
+                Account::invited_admin(email.clone()),
+                AuditAction::AccountInvited,
+            ),
+            Some(account) => match account.status() {
+                AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
+                AccountStatus::Invited => (account, AuditAction::InviteResent),
+                AccountStatus::Removed => {
+                    let mut account = account;
+                    account
+                        .reinvite()
+                        .map_err(|_| InviteAdminError::AlreadyActive)?;
+                    (account, AuditAction::AccountInvited)
+                }
+            },
+        };
+        self.issue_invite(caller, &account, action).await?;
+        Ok(account)
+    }
+
+    #[tracing::instrument(name = "Resend invite", skip_all)]
+    async fn resend_invite(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), InviteAdminError> {
+        if !may_manage_admins(caller) {
+            return Err(InviteAdminError::Forbidden);
+        }
+        let account = self
+            .datastore
+            .find_account(id)
+            .await?
+            .ok_or(InviteAdminError::NotFound)?;
+        match account.status() {
+            AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
+            AccountStatus::Removed => return Err(InviteAdminError::NotFound),
+            AccountStatus::Invited => {}
+        }
+        self.issue_invite(caller, &account, AuditAction::InviteResent)
+            .await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Revoke invite", skip_all)]
+    async fn revoke_invite(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), RevokeInviteError> {
+        if !may_manage_admins(caller) {
+            return Err(RevokeInviteError::Forbidden);
+        }
+        self.datastore
+            .find_account(id)
+            .await?
+            .filter(|account| account.status() == AccountStatus::Invited)
+            .ok_or(RevokeInviteError::NotFound)?;
+        let event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::InviteRevoked,
+            Resource::account(id),
+        );
+        self.datastore.revoke_invites(id, &event).await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Remove account", skip_all)]
+    async fn remove_account(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), RemoveAccountError> {
+        if !may_manage_admins(caller) {
+            return Err(RemoveAccountError::Forbidden);
+        }
+        let mut account = self
+            .datastore
+            .find_account(id)
+            .await?
+            .ok_or(RemoveAccountError::NotFound)?;
+        if account.status() == AccountStatus::Removed {
+            return Ok(());
+        }
+        account.remove();
+        let event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::AccountRemoved,
+            Resource::account(id),
+        );
+        match self.datastore.remove_account(&account, &event).await {
+            Ok(()) => Ok(()),
+            Err(RemoveAccountStoreError::LastOwner) => Err(RemoveAccountError::LastOwner),
+            Err(RemoveAccountStoreError::Unknown(e)) => Err(RemoveAccountError::Unknown(e)),
+        }
+    }
+
+    #[tracing::instrument(name = "List accounts", skip_all)]
+    async fn list_accounts(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> Result<Vec<Account>, ListAccountsError> {
+        if !may_manage_admins(caller) {
+            return Err(ListAccountsError::Forbidden);
+        }
+        Ok(self.datastore.list_accounts().await?)
+    }
+}
+
+fn may_manage_admins(caller: &AuthenticatedAccount) -> bool {
+    caller.account.role().can_manage_admins()
 }
 
 impl<D, H, T, I> AuthenticationServicePort for AccessService<D, H, T, I>
@@ -226,8 +423,31 @@ where
         })
     }
 
-    async fn accept_invite(&self, _req: &AcceptInviteRequest) -> Result<(), AcceptInviteError> {
-        todo!("Task 6")
+    #[tracing::instrument(name = "Accept invite", skip_all)]
+    async fn accept_invite(&self, req: &AcceptInviteRequest) -> Result<(), AcceptInviteError> {
+        let (invite, mut account) = self
+            .datastore
+            .find_usable_invite(req.token(), Utc::now())
+            .await?
+            .ok_or(AcceptInviteError::InvalidInvite)?;
+        account
+            .activate()
+            .map_err(|_| AcceptInviteError::InvalidInvite)?;
+        let hash = self.hasher.hash(req.password()).await?;
+        let event = AuditEvent::now(
+            Actor::Account(account.id()),
+            AuditAction::AccountActivated,
+            Resource::account(&account.id()),
+        );
+        match self
+            .datastore
+            .accept_invite(invite, &account, &hash, &event)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(AcceptInviteStoreError::NoLongerUsable) => Err(AcceptInviteError::InvalidInvite),
+            Err(AcceptInviteStoreError::Unknown(e)) => Err(AcceptInviteError::Unknown(e)),
+        }
     }
 }
 
@@ -243,7 +463,15 @@ mod tests {
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
     };
+    use crate::domain::access::ports::admin_service::AdminServicePort;
     use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+    use crate::domain::access::ports::dto::accept_invite_request::{
+        AcceptInviteError, AcceptInviteRequest,
+    };
+    use crate::domain::access::ports::dto::admin::{
+        CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError,
+        RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
+    };
     use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
     use crate::domain::access::ports::dto::login_request::{
         AuthenticateError, LoginError, LoginRequest, RefreshError,
@@ -288,6 +516,13 @@ mod tests {
         revoked: bool,
     }
 
+    impl StoredInvite {
+        /// Neither used nor revoked, and not yet expired: the port's meaning of "usable".
+        fn is_usable(&self, now: DateTime<Utc>) -> bool {
+            !self.used && !self.revoked && now < self.expires_at
+        }
+    }
+
     #[derive(Debug, Clone, Copy)]
     struct Attempt {
         succeeded: bool,
@@ -329,6 +564,27 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn accounts(&self) -> Vec<Account> {
+            self.state.lock().unwrap().accounts.clone()
+        }
+
+        fn invites_of(&self, id: &AccountId) -> Vec<StoredInvite> {
+            let state = self.state.lock().unwrap();
+            state
+                .invites
+                .iter()
+                .filter(|i| &i.account_id == id)
+                .cloned()
+                .collect()
+        }
+
+        fn expire_invites(&self) {
+            let mut state = self.state.lock().unwrap();
+            for invite in state.invites.iter_mut() {
+                invite.expires_at = Utc::now() - TimeDelta::seconds(1);
+            }
         }
 
         fn failure_times(&self, email: &EmailAddress) -> Vec<DateTime<Utc>> {
@@ -385,7 +641,12 @@ mod tests {
         }
 
         fn revoke_usable_invites(state: &mut State, id: &AccountId) {
-            for invite in state.invites.iter_mut().filter(|i| &i.account_id == id) {
+            let now = Utc::now();
+            for invite in state
+                .invites
+                .iter_mut()
+                .filter(|i| &i.account_id == id && i.is_usable(now))
+            {
                 invite.revoked = true;
             }
         }
@@ -488,7 +749,7 @@ mod tests {
             let invite = state
                 .invites
                 .iter()
-                .find(|i| &i.token == token && !i.used && !i.revoked && i.expires_at > now);
+                .find(|i| &i.token == token && i.is_usable(now));
             Ok(invite.and_then(|i| {
                 let account = state.accounts.iter().find(|a| a.id() == i.account_id)?;
                 Some((i.id, account.clone()))
@@ -503,9 +764,10 @@ mod tests {
             event: &AuditEvent,
         ) -> Result<(), AcceptInviteStoreError> {
             let mut state = self.state.lock().unwrap();
+            let now = Utc::now();
             let stored = state.invites.iter_mut().find(|i| i.id == invite);
             match stored {
-                Some(i) if !i.used && !i.revoked => i.used = true,
+                Some(i) if i.is_usable(now) => i.used = true,
                 _ => return Err(AcceptInviteStoreError::NoLongerUsable),
             }
             state.hashes.retain(|(a, _)| a != &account.id());
@@ -755,7 +1017,6 @@ mod tests {
         fail: bool,
     }
 
-    #[expect(dead_code, reason = "used by the invite tests (Task 6)")]
     impl RecordingInviteSender {
         fn failing() -> Self {
             Self {
@@ -795,16 +1056,21 @@ mod tests {
         service: TestService,
         datastore: InMemoryAccessDatastore,
         hasher: PlainHasher,
+        sender: RecordingInviteSender,
     }
 
     fn fixture() -> Fixture {
+        fixture_with(RecordingInviteSender::default())
+    }
+
+    fn fixture_with(sender: RecordingInviteSender) -> Fixture {
         let datastore = InMemoryAccessDatastore::default();
         let hasher = PlainHasher::default();
         let service = AccessService::new(
             datastore.clone(),
             hasher.clone(),
             FakeTokens,
-            RecordingInviteSender::default(),
+            sender.clone(),
             LoginRateLimit::new(5, 15).unwrap(),
             InviteExpiry::from_hours(72).unwrap(),
             RefreshTokenLifetime::from_days(7).unwrap(),
@@ -813,6 +1079,7 @@ mod tests {
             service,
             datastore,
             hasher,
+            sender,
         }
     }
 
@@ -1153,5 +1420,603 @@ mod tests {
         let result = f.service.authenticate("bad").await;
 
         assert_matches!(result, Err(AuthenticateError::Unauthenticated));
+    }
+
+    // ---- administration ----
+
+    const NEW_PASSWORD: &str = "a brand new passphrase";
+
+    fn invitee() -> EmailAddress {
+        EmailAddress::new("grace@example.com").unwrap()
+    }
+
+    fn caller(account: Account) -> AuthenticatedAccount {
+        AuthenticatedAccount {
+            account,
+            session_id: SessionId::new(),
+        }
+    }
+
+    fn owner_caller(f: &Fixture) -> AuthenticatedAccount {
+        caller(active_owner(f))
+    }
+
+    fn admin_caller(f: &Fixture) -> AuthenticatedAccount {
+        let account = Account::restore(
+            AccountId::new(),
+            EmailAddress::new("bob@example.com").unwrap(),
+            Role::Admin,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&account, Some(PASSWORD));
+        caller(account)
+    }
+
+    fn accept(token: &InviteToken) -> AcceptInviteRequest {
+        AcceptInviteRequest::new(token.clone(), password(NEW_PASSWORD))
+    }
+
+    fn last_token(f: &Fixture) -> InviteToken {
+        f.sender.sent().last().unwrap().1.clone()
+    }
+
+    #[tokio::test]
+    async fn create_owner_makes_an_active_owner_with_a_cli_audit_event() {
+        let f = fixture();
+        let req = CreateOwnerRequest::new(email(), password(PASSWORD), "deploy".to_string());
+
+        let account = f.service.create_owner(&req).await.unwrap();
+
+        assert_eq!(account.role(), Role::Owner);
+        assert!(account.is_active());
+        assert_eq!(f.datastore.accounts(), vec![account.clone()]);
+        assert_eq!(
+            f.datastore.find_password_hash(&account.id()).await.unwrap(),
+            Some(PasswordHash::new(format!("hash:{PASSWORD}")))
+        );
+        let audit = f.datastore.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action(), AuditAction::OwnerCreated);
+        assert_eq!(
+            audit[0].actor(),
+            &Actor::Cli {
+                os_user: "deploy".to_string()
+            }
+        );
+        assert_eq!(audit[0].resource().id(), account.id().as_uuid().to_string());
+    }
+
+    #[tokio::test]
+    async fn create_owner_for_a_taken_email_is_account_exists() {
+        let f = fixture();
+        active_owner(&f);
+        let req = CreateOwnerRequest::new(
+            EmailAddress::new("ADA@example.com").unwrap(),
+            password(NEW_PASSWORD),
+            "deploy".to_string(),
+        );
+
+        let result = f.service.create_owner(&req).await;
+
+        assert_matches!(result, Err(CreateOwnerError::AccountExists));
+        assert_eq!(f.datastore.accounts().len(), 1);
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_password_replaces_the_password_and_ends_every_session() {
+        let f = fixture();
+        let (account, tokens) = logged_in(&f).await;
+        let req = ResetPasswordRequest::new(email(), password(NEW_PASSWORD), "deploy".to_string());
+
+        f.service.reset_password(&req).await.unwrap();
+
+        assert_matches!(
+            f.service.authenticate(tokens.access.token.as_ref()).await,
+            Err(AuthenticateError::Unauthenticated)
+        );
+        assert!(f.datastore.token(&tokens.refresh).revoked);
+        assert_ok!(f.service.login(&login_request(NEW_PASSWORD)).await);
+        assert_matches!(
+            f.service.login(&login_request(PASSWORD)).await,
+            Err(LoginError::InvalidCredentials)
+        );
+        let reset: Vec<_> = f
+            .datastore
+            .audit()
+            .into_iter()
+            .filter(|e| e.action() == AuditAction::PasswordReset)
+            .collect();
+        assert_eq!(reset.len(), 1);
+        assert_eq!(
+            reset[0].actor(),
+            &Actor::Cli {
+                os_user: "deploy".to_string()
+            }
+        );
+        assert_eq!(reset[0].resource().id(), account.id().as_uuid().to_string());
+    }
+
+    #[tokio::test]
+    async fn reset_password_for_an_invited_account_is_no_active_account() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let audit_before = f.datastore.audit().len();
+        let req =
+            ResetPasswordRequest::new(invitee(), password(NEW_PASSWORD), "deploy".to_string());
+
+        let result = f.service.reset_password(&req).await;
+
+        assert_matches!(result, Err(ResetPasswordError::NoActiveAccount));
+        assert_eq!(f.datastore.audit().len(), audit_before);
+    }
+
+    #[tokio::test]
+    async fn reset_password_for_an_unknown_email_is_no_active_account() {
+        let f = fixture();
+        let req = ResetPasswordRequest::new(email(), password(NEW_PASSWORD), "deploy".to_string());
+
+        let result = f.service.reset_password(&req).await;
+
+        assert_matches!(result, Err(ResetPasswordError::NoActiveAccount));
+    }
+
+    #[tokio::test]
+    async fn an_admin_cannot_invite_resend_revoke_remove_or_list() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let target = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let admin = admin_caller(&f);
+        let accounts = f.datastore.accounts();
+        let audit = f.datastore.audit().len();
+        let sent = f.sender.sent().len();
+        let invites = f.datastore.invites_of(&target.id());
+
+        assert_matches!(
+            f.service
+                .invite_admin(&admin, &EmailAddress::new("new@example.com").unwrap())
+                .await,
+            Err(InviteAdminError::Forbidden)
+        );
+        assert_matches!(
+            f.service.invite_admin(&admin, &invitee()).await,
+            Err(InviteAdminError::Forbidden)
+        );
+        assert_matches!(
+            f.service.resend_invite(&admin, &target.id()).await,
+            Err(InviteAdminError::Forbidden)
+        );
+        assert_matches!(
+            f.service.resend_invite(&admin, &AccountId::new()).await,
+            Err(InviteAdminError::Forbidden)
+        );
+        assert_matches!(
+            f.service.revoke_invite(&admin, &target.id()).await,
+            Err(RevokeInviteError::Forbidden)
+        );
+        assert_matches!(
+            f.service.remove_account(&admin, &target.id()).await,
+            Err(RemoveAccountError::Forbidden)
+        );
+        assert_matches!(
+            f.service.remove_account(&admin, &AccountId::new()).await,
+            Err(RemoveAccountError::Forbidden)
+        );
+        assert_matches!(
+            f.service.list_accounts(&admin).await,
+            Err(ListAccountsError::Forbidden)
+        );
+
+        assert_eq!(f.datastore.accounts(), accounts);
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.sender.sent().len(), sent);
+        assert_eq!(f.datastore.invites_of(&target.id()).len(), invites.len());
+        assert!(f.datastore.invites_of(&target.id())[0].is_usable(Utc::now()));
+    }
+
+    #[tokio::test]
+    async fn inviting_a_new_email_creates_an_invited_admin_and_sends_the_token() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let before = Utc::now();
+
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        let after = Utc::now();
+        assert_eq!(account.role(), Role::Admin);
+        assert_eq!(account.status(), AccountStatus::Invited);
+        assert!(f.datastore.accounts().contains(&account));
+        let sent = f.sender.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, invitee());
+        let invites = f.datastore.invites_of(&account.id());
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].token, sent[0].1);
+        assert!(invites[0].expires_at >= before + TimeDelta::hours(72));
+        assert!(invites[0].expires_at <= after + TimeDelta::hours(72));
+        let audit = f.datastore.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action(), AuditAction::AccountInvited);
+        assert_eq!(audit[0].actor(), &Actor::Account(owner.account.id()));
+        assert_eq!(audit[0].resource().id(), account.id().as_uuid().to_string());
+    }
+
+    #[tokio::test]
+    async fn inviting_an_invited_email_resends() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let first = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        let second = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        assert_eq!(second.id(), first.id());
+        assert_eq!(f.sender.sent().len(), 2);
+        assert_ne!(f.sender.sent()[0].1, f.sender.sent()[1].1);
+        let audit = f.datastore.audit();
+        assert_eq!(audit[1].action(), AuditAction::InviteResent);
+        assert_eq!(
+            f.datastore
+                .invites_of(&first.id())
+                .iter()
+                .filter(|i| i.is_usable(Utc::now()))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn inviting_an_active_email_is_already_active() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let audit = f.datastore.audit().len();
+
+        let result = f.service.invite_admin(&owner, &email()).await;
+
+        assert_matches!(result, Err(InviteAdminError::AlreadyActive));
+        assert!(f.sender.sent().is_empty());
+        assert_eq!(f.datastore.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn inviting_a_removed_email_reinvites_the_same_account() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let first = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        f.service.remove_account(&owner, &first.id()).await.unwrap();
+
+        let again = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        assert_eq!(again.id(), first.id());
+        assert_eq!(again.status(), AccountStatus::Invited);
+        assert_eq!(f.datastore.accounts().len(), 2);
+        assert_eq!(f.sender.sent().len(), 2);
+        assert_eq!(
+            f.datastore.audit().last().unwrap().action(),
+            AuditAction::AccountInvited
+        );
+        assert_ok!(f.service.accept_invite(&accept(&last_token(&f))).await);
+    }
+
+    #[tokio::test]
+    async fn resending_supersedes_the_first_token() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let first = last_token(&f);
+
+        f.service
+            .resend_invite(&owner, &account.id())
+            .await
+            .unwrap();
+        let second = last_token(&f);
+
+        assert_ne!(first, second);
+        assert_matches!(
+            f.service.accept_invite(&accept(&first)).await,
+            Err(AcceptInviteError::InvalidInvite)
+        );
+        assert_ok!(f.service.accept_invite(&accept(&second)).await);
+        let actions: Vec<_> = f.datastore.audit().iter().map(|e| e.action()).collect();
+        assert_eq!(
+            actions,
+            [
+                AuditAction::AccountInvited,
+                AuditAction::InviteResent,
+                AuditAction::AccountActivated
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resending_for_an_unknown_removed_or_active_account() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let target = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        f.service
+            .remove_account(&owner, &target.id())
+            .await
+            .unwrap();
+
+        assert_matches!(
+            f.service.resend_invite(&owner, &AccountId::new()).await,
+            Err(InviteAdminError::NotFound)
+        );
+        assert_matches!(
+            f.service.resend_invite(&owner, &target.id()).await,
+            Err(InviteAdminError::NotFound)
+        );
+        assert_matches!(
+            f.service.resend_invite(&owner, &owner.account.id()).await,
+            Err(InviteAdminError::AlreadyActive)
+        );
+        assert_eq!(f.sender.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn revoking_leaves_the_account_invited_with_no_usable_invite() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let token = last_token(&f);
+
+        f.service
+            .revoke_invite(&owner, &account.id())
+            .await
+            .unwrap();
+
+        let stored = f.datastore.find_account(&account.id()).await.unwrap();
+        assert_eq!(stored.unwrap().status(), AccountStatus::Invited);
+        assert!(
+            f.datastore
+                .invites_of(&account.id())
+                .iter()
+                .all(|i| !i.is_usable(Utc::now()))
+        );
+        assert_matches!(
+            f.service.accept_invite(&accept(&token)).await,
+            Err(AcceptInviteError::InvalidInvite)
+        );
+        let last = f.datastore.audit().pop().unwrap();
+        assert_eq!(last.action(), AuditAction::InviteRevoked);
+        assert_eq!(last.actor(), &Actor::Account(owner.account.id()));
+    }
+
+    #[tokio::test]
+    async fn revoking_for_an_unknown_or_active_account_is_not_found() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+
+        assert_matches!(
+            f.service.revoke_invite(&owner, &AccountId::new()).await,
+            Err(RevokeInviteError::NotFound)
+        );
+        assert_matches!(
+            f.service.revoke_invite(&owner, &owner.account.id()).await,
+            Err(RevokeInviteError::NotFound)
+        );
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepting_activates_the_account_and_sets_the_password() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let token = last_token(&f);
+
+        f.service.accept_invite(&accept(&token)).await.unwrap();
+
+        let stored = f
+            .datastore
+            .find_account(&account.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status(), AccountStatus::Active);
+        let audit = f.datastore.audit().pop().unwrap();
+        assert_eq!(audit.action(), AuditAction::AccountActivated);
+        assert_eq!(audit.actor(), &Actor::Account(account.id()));
+        assert_eq!(audit.resource().id(), account.id().as_uuid().to_string());
+        assert_matches!(
+            f.service.accept_invite(&accept(&token)).await,
+            Err(AcceptInviteError::InvalidInvite)
+        );
+        let login = LoginRequest::new(invitee(), password(NEW_PASSWORD));
+        assert_ok!(f.service.login(&login).await);
+    }
+
+    #[tokio::test]
+    async fn an_expired_invite_is_invalid() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let token = last_token(&f);
+        f.datastore.expire_invites();
+
+        let result = f.service.accept_invite(&accept(&token)).await;
+
+        assert_matches!(result, Err(AcceptInviteError::InvalidInvite));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_invite_is_invalid() {
+        let f = fixture();
+
+        let result = f
+            .service
+            .accept_invite(&accept(&InviteToken::generate()))
+            .await;
+
+        assert_matches!(result, Err(AcceptInviteError::InvalidInvite));
+    }
+
+    #[tokio::test]
+    async fn the_store_refuses_an_expired_invite_and_keeps_used_ones_unrevoked() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let invite = f.datastore.invites_of(&account.id())[0].id;
+        let mut active = account.clone();
+        active.activate().unwrap();
+        let hash = PasswordHash::new("hash:x".to_string());
+        let event = AuditEvent::now(
+            Actor::Account(account.id()),
+            AuditAction::AccountActivated,
+            crate::domain::audit::Resource::account(&account.id()),
+        );
+
+        f.datastore.expire_invites();
+        let expired = f
+            .datastore
+            .accept_invite(invite, &active, &hash, &event)
+            .await;
+        assert_matches!(expired, Err(AcceptInviteStoreError::NoLongerUsable));
+
+        // A used Invite is not rewritten as revoked by a later revoke.
+        let g = fixture();
+        let owner = owner_caller(&g);
+        let account = g.service.invite_admin(&owner, &invitee()).await.unwrap();
+        g.service
+            .accept_invite(&accept(&last_token(&g)))
+            .await
+            .unwrap();
+        g.service
+            .remove_account(&owner, &account.id())
+            .await
+            .unwrap();
+        let invites = g.datastore.invites_of(&account.id());
+        assert!(invites[0].used && !invites[0].revoked);
+    }
+
+    #[tokio::test]
+    async fn removing_an_admin_revokes_their_sessions_and_invites() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        f.service
+            .accept_invite(&accept(&last_token(&f)))
+            .await
+            .unwrap();
+        let login = LoginRequest::new(invitee(), password(NEW_PASSWORD));
+        let tokens = f.service.login(&login).await.unwrap();
+        assert_ok!(f.service.authenticate(tokens.access.token.as_ref()).await);
+
+        f.service
+            .remove_account(&owner, &account.id())
+            .await
+            .unwrap();
+
+        assert_matches!(
+            f.service.authenticate(tokens.access.token.as_ref()).await,
+            Err(AuthenticateError::Unauthenticated)
+        );
+        let stored = f
+            .datastore
+            .find_account(&account.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status(), AccountStatus::Removed);
+        let last = f.datastore.audit().pop().unwrap();
+        assert_eq!(last.action(), AuditAction::AccountRemoved);
+        assert_eq!(last.actor(), &Actor::Account(owner.account.id()));
+    }
+
+    #[tokio::test]
+    async fn removing_an_invited_admin_revokes_the_invite() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let token = last_token(&f);
+
+        f.service
+            .remove_account(&owner, &account.id())
+            .await
+            .unwrap();
+
+        assert_matches!(
+            f.service.accept_invite(&accept(&token)).await,
+            Err(AcceptInviteError::InvalidInvite)
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_unknown_account_is_not_found() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+
+        let result = f.service.remove_account(&owner, &AccountId::new()).await;
+
+        assert_matches!(result, Err(RemoveAccountError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn the_last_owner_cannot_be_removed() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+
+        let result = f.service.remove_account(&owner, &owner.account.id()).await;
+
+        assert_matches!(result, Err(RemoveAccountError::LastOwner));
+        assert!(f.datastore.accounts()[0].is_active());
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_can_be_removed_while_another_remains() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let second = Account::owner(EmailAddress::new("second@example.com").unwrap());
+        f.datastore.with_account(&second, Some(PASSWORD));
+
+        let result = f.service.remove_account(&owner, &second.id()).await;
+
+        assert_ok!(result);
+    }
+
+    #[tokio::test]
+    async fn an_owner_lists_every_account() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        let accounts = f.service.list_accounts(&owner).await.unwrap();
+
+        assert_eq!(accounts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_invite_email_leaves_the_invite_resendable() {
+        let f = fixture_with(RecordingInviteSender::failing());
+        let owner = owner_caller(&f);
+
+        let result = f.service.invite_admin(&owner, &invitee()).await;
+
+        assert_matches!(result, Err(InviteAdminError::Unknown(_)));
+        let stored = f
+            .datastore
+            .find_account_by_email(&invitee())
+            .await
+            .unwrap()
+            .expect("the account exists");
+        assert_eq!(stored.status(), AccountStatus::Invited);
+        assert_eq!(f.datastore.invites_of(&stored.id()).len(), 1);
+
+        // The same store, with a working sender.
+        let working = RecordingInviteSender::default();
+        let service = AccessService::new(
+            f.datastore.clone(),
+            PlainHasher::default(),
+            FakeTokens,
+            working.clone(),
+            LoginRateLimit::new(5, 15).unwrap(),
+            InviteExpiry::from_hours(72).unwrap(),
+            RefreshTokenLifetime::from_days(7).unwrap(),
+        );
+        service.resend_invite(&owner, &stored.id()).await.unwrap();
+        let (to, token) = working.sent().pop().unwrap();
+        assert_eq!(to, invitee());
+        assert_ok!(service.accept_invite(&accept(&token)).await);
     }
 }
