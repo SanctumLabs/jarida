@@ -1,0 +1,1124 @@
+/*!
+Module `service` provides the canonical implementation of the [AuthenticationServicePort] port.
+All access-domain logic is defined here.
+*/
+
+use crate::domain::access::entities::id::SessionId;
+use crate::domain::access::ports::access_datastore::{AccessDatastorePort, RotateOutcome};
+use crate::domain::access::ports::access_tokens::AccessTokensPort;
+use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+use crate::domain::access::ports::dto::accept_invite_request::{
+    AcceptInviteError, AcceptInviteRequest,
+};
+use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+use crate::domain::access::ports::dto::login_request::{
+    AuthenticateError, IssuedTokens, LoginError, LoginRequest, LogoutError, RefreshError,
+};
+use crate::domain::access::ports::invite_sender::InviteSenderPort;
+use crate::domain::access::ports::password_hasher::PasswordHasherPort;
+use crate::domain::access::values::{
+    InviteExpiry, LoginRateLimit, RefreshToken, RefreshTokenLifetime,
+};
+use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use crate::domain::shared::ids::AccountId;
+use chrono::Utc;
+
+/// Canonical implementation of the [AuthenticationServicePort] port, through which the access
+/// domain is consumed.
+#[derive(Debug, Clone)]
+pub struct AccessService<D, H, T, I>
+where
+    D: AccessDatastorePort,
+    H: PasswordHasherPort,
+    T: AccessTokensPort,
+    I: InviteSenderPort,
+{
+    datastore: D,
+    hasher: H,
+    tokens: T,
+    #[expect(
+        dead_code,
+        reason = "read by the administration half of the service (Task 6)"
+    )]
+    invites: I,
+    login_limit: LoginRateLimit,
+    #[expect(
+        dead_code,
+        reason = "read by the administration half of the service (Task 6)"
+    )]
+    invite_expiry: InviteExpiry,
+    refresh_lifetime: RefreshTokenLifetime,
+}
+
+impl<D, H, T, I> AccessService<D, H, T, I>
+where
+    D: AccessDatastorePort,
+    H: PasswordHasherPort,
+    T: AccessTokensPort,
+    I: InviteSenderPort,
+{
+    pub fn new(
+        datastore: D,
+        hasher: H,
+        tokens: T,
+        invites: I,
+        login_limit: LoginRateLimit,
+        invite_expiry: InviteExpiry,
+        refresh_lifetime: RefreshTokenLifetime,
+    ) -> Self {
+        Self {
+            datastore,
+            hasher,
+            tokens,
+            invites,
+            login_limit,
+            invite_expiry,
+            refresh_lifetime,
+        }
+    }
+
+    /// A Refresh Token that was already replaced was presented, so the chain was copied: revoke
+    /// the whole Session.
+    async fn revoke_for_reuse(
+        &self,
+        account_id: &AccountId,
+        session_id: &SessionId,
+    ) -> Result<(), anyhow::Error> {
+        let event = AuditEvent::now(
+            Actor::Account(*account_id),
+            AuditAction::SessionRevoked,
+            Resource::session(&session_id.as_uuid()),
+        )
+        .with_detail("reason", "refresh_token_reuse");
+        self.datastore.revoke_session(session_id, &event).await
+    }
+}
+
+impl<D, H, T, I> AuthenticationServicePort for AccessService<D, H, T, I>
+where
+    D: AccessDatastorePort,
+    H: PasswordHasherPort,
+    T: AccessTokensPort,
+    I: InviteSenderPort,
+{
+    #[tracing::instrument(name = "Log in", skip_all)]
+    async fn login(&self, req: &LoginRequest) -> Result<IssuedTokens, LoginError> {
+        let now = Utc::now();
+        let period_start = self.login_limit.period_start(&now);
+
+        let failures = self
+            .datastore
+            .find_login_failures(req.email(), period_start)
+            .await?;
+        if let Some(retry_at) = self.login_limit.next_allowed_at(&failures, &now) {
+            return Err(LoginError::TooManyAttempts { retry_at });
+        }
+
+        // Check the password whether or not there is an Account to check it against, and whether
+        // or not it may log in, so the time taken tells nothing about which it is.
+        let account = self.datastore.find_account_by_email(req.email()).await?;
+        let hash = match &account {
+            Some(account) => self.datastore.find_password_hash(&account.id()).await?,
+            None => None,
+        };
+        let password_matches = self.hasher.verify(req.password(), hash.as_ref()).await?;
+        let account = account.filter(|account| password_matches && account.is_active());
+
+        self.datastore
+            .record_login_attempt(req.email(), account.is_some(), now, period_start)
+            .await?;
+        let Some(account) = account else {
+            return Err(LoginError::InvalidCredentials);
+        };
+
+        let session_id = SessionId::new();
+        let refresh = RefreshToken::generate();
+        let event = AuditEvent::now(
+            Actor::Account(account.id()),
+            AuditAction::SessionStarted,
+            Resource::session(&session_id.as_uuid()),
+        );
+        self.datastore
+            .start_session(
+                &account.id(),
+                &session_id,
+                &refresh,
+                self.refresh_lifetime.expires_at(&now),
+                &event,
+            )
+            .await?;
+        let access = self.tokens.issue(&account.id(), &session_id, now)?;
+        Ok(IssuedTokens { access, refresh })
+    }
+
+    #[tracing::instrument(name = "Refresh", skip_all)]
+    async fn refresh(&self, token: &RefreshToken) -> Result<IssuedTokens, RefreshError> {
+        let now = Utc::now();
+        let stored = self
+            .datastore
+            .find_refresh_token(token)
+            .await?
+            .ok_or(RefreshError::InvalidRefreshToken)?;
+        if stored.revoked || stored.expires_at <= now {
+            return Err(RefreshError::InvalidRefreshToken);
+        }
+        if stored.replaced {
+            self.revoke_for_reuse(&stored.account_id, &stored.session_id)
+                .await?;
+            return Err(RefreshError::InvalidRefreshToken);
+        }
+        let account = self.datastore.find_account(&stored.account_id).await?;
+        if !account.is_some_and(|account| account.is_active()) {
+            return Err(RefreshError::InvalidRefreshToken);
+        }
+
+        let refresh = RefreshToken::generate();
+        let outcome = self
+            .datastore
+            .rotate_refresh_token(token, &refresh, self.refresh_lifetime.expires_at(&now))
+            .await?;
+        if outcome == RotateOutcome::NotCurrent {
+            // Another request replaced the token between the lookup and the rotation.
+            self.revoke_for_reuse(&stored.account_id, &stored.session_id)
+                .await?;
+            return Err(RefreshError::InvalidRefreshToken);
+        }
+        let access = self
+            .tokens
+            .issue(&stored.account_id, &stored.session_id, now)?;
+        Ok(IssuedTokens { access, refresh })
+    }
+
+    #[tracing::instrument(name = "Log out", skip_all)]
+    async fn logout(&self, token: &RefreshToken) -> Result<(), LogoutError> {
+        let Some(stored) = self.datastore.find_refresh_token(token).await? else {
+            return Ok(());
+        };
+        if stored.revoked {
+            return Ok(());
+        }
+        let event = AuditEvent::now(
+            Actor::Account(stored.account_id),
+            AuditAction::SessionEnded,
+            Resource::session(&stored.session_id.as_uuid()),
+        );
+        self.datastore
+            .revoke_session(&stored.session_id, &event)
+            .await?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Authenticate", skip_all)]
+    async fn authenticate(&self, bearer: &str) -> Result<AuthenticatedAccount, AuthenticateError> {
+        let claims = self
+            .tokens
+            .verify(bearer, Utc::now())
+            .map_err(|_| AuthenticateError::Unauthenticated)?;
+        let account = self
+            .datastore
+            .find_live_session_account(&claims.session_id)
+            .await?
+            .filter(|account| account.id() == claims.account_id && account.is_active())
+            .ok_or(AuthenticateError::Unauthenticated)?;
+        Ok(AuthenticatedAccount {
+            account,
+            session_id: claims.session_id,
+        })
+    }
+
+    async fn accept_invite(&self, _req: &AcceptInviteRequest) -> Result<(), AcceptInviteError> {
+        todo!("Task 6")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AccessService;
+    use crate::domain::access::entities::account::Account;
+    use crate::domain::access::entities::id::{InviteId, SessionId};
+    use crate::domain::access::ports::access_datastore::{
+        AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
+        RotateOutcome, StoredRefreshToken,
+    };
+    use crate::domain::access::ports::access_tokens::{
+        AccessClaims, AccessTokensPort, InvalidAccessToken,
+    };
+    use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+    use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+    use crate::domain::access::ports::dto::login_request::{
+        AuthenticateError, LoginError, LoginRequest, RefreshError,
+    };
+    use crate::domain::access::ports::invite_sender::InviteSenderPort;
+    use crate::domain::access::ports::password_hasher::PasswordHasherPort;
+    use crate::domain::access::values::{
+        AccessToken, AccountStatus, InviteExpiry, InviteToken, IssuedAccessToken, LoginRateLimit,
+        Password, PasswordHash, RefreshToken, RefreshTokenLifetime, Role,
+    };
+    use crate::domain::audit::{Actor, AuditAction, AuditEvent};
+    use crate::domain::shared::ids::AccountId;
+    use crate::domain::shared::values::email::EmailAddress;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use claims::{assert_matches, assert_ok};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone)]
+    struct StoredSession {
+        account_id: AccountId,
+        revoked: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StoredToken {
+        token: RefreshToken,
+        session_id: SessionId,
+        account_id: AccountId,
+        expires_at: DateTime<Utc>,
+        replaced: bool,
+        revoked: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StoredInvite {
+        id: InviteId,
+        account_id: AccountId,
+        token: InviteToken,
+        expires_at: DateTime<Utc>,
+        used: bool,
+        revoked: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Attempt {
+        succeeded: bool,
+        at: DateTime<Utc>,
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        accounts: Vec<Account>,
+        hashes: Vec<(AccountId, PasswordHash)>,
+        invites: Vec<StoredInvite>,
+        sessions: Vec<(SessionId, StoredSession)>,
+        tokens: Vec<StoredToken>,
+        attempts: Vec<(EmailAddress, Attempt)>,
+        audit: Vec<AuditEvent>,
+    }
+
+    fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
+        a.as_ref().eq_ignore_ascii_case(b.as_ref())
+    }
+
+    /// In-memory adapter for [AccessDatastorePort]: everything behind one lock, so each method is
+    /// atomic, as a transaction is.
+    #[derive(Debug, Clone, Default)]
+    struct InMemoryAccessDatastore {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl InMemoryAccessDatastore {
+        fn with_account(&self, account: &Account, password: Option<&str>) {
+            let mut state = self.state.lock().unwrap();
+            state.accounts.push(account.clone());
+            if let Some(password) = password {
+                state
+                    .hashes
+                    .push((account.id(), PasswordHash::new(format!("hash:{password}"))));
+            }
+        }
+
+        fn audit(&self) -> Vec<AuditEvent> {
+            self.state.lock().unwrap().audit.clone()
+        }
+
+        fn failure_times(&self, email: &EmailAddress) -> Vec<DateTime<Utc>> {
+            let state = self.state.lock().unwrap();
+            state
+                .attempts
+                .iter()
+                .filter(|(e, a)| same_email(e, email) && !a.succeeded)
+                .map(|(_, a)| a.at)
+                .collect()
+        }
+
+        fn token(&self, token: &RefreshToken) -> StoredToken {
+            let state = self.state.lock().unwrap();
+            state
+                .tokens
+                .iter()
+                .find(|t| &t.token == token)
+                .unwrap()
+                .clone()
+        }
+
+        fn session_revoked(&self, id: &SessionId) -> bool {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .iter()
+                .find(|(s, _)| s == id)
+                .unwrap()
+                .1
+                .revoked
+        }
+
+        fn revoke_account_sessions(state: &mut State, id: &AccountId) {
+            for (session_id, session) in state.sessions.iter_mut() {
+                if &session.account_id == id {
+                    session.revoked = true;
+                    for token in state
+                        .tokens
+                        .iter_mut()
+                        .filter(|t| &t.session_id == session_id)
+                    {
+                        token.revoked = true;
+                    }
+                }
+            }
+        }
+
+        fn store_account(state: &mut State, account: &Account) {
+            match state.accounts.iter_mut().find(|a| a.id() == account.id()) {
+                Some(existing) => *existing = account.clone(),
+                None => state.accounts.push(account.clone()),
+            }
+        }
+
+        fn revoke_usable_invites(state: &mut State, id: &AccountId) {
+            for invite in state.invites.iter_mut().filter(|i| &i.account_id == id) {
+                invite.revoked = true;
+            }
+        }
+    }
+
+    impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_account_by_email(
+            &self,
+            email: &EmailAddress,
+        ) -> Result<Option<Account>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .accounts
+                .iter()
+                .find(|a| same_email(a.email(), email))
+                .cloned())
+        }
+
+        async fn find_account(&self, id: &AccountId) -> Result<Option<Account>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state.accounts.iter().find(|a| &a.id() == id).cloned())
+        }
+
+        async fn find_password_hash(
+            &self,
+            id: &AccountId,
+        ) -> Result<Option<PasswordHash>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .hashes
+                .iter()
+                .find(|(a, _)| a == id)
+                .map(|(_, h)| h.clone()))
+        }
+
+        async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
+            Ok(self.state.lock().unwrap().accounts.clone())
+        }
+
+        async fn insert_owner(
+            &self,
+            account: &Account,
+            hash: &PasswordHash,
+            event: &AuditEvent,
+        ) -> Result<(), InsertOwnerError> {
+            let mut state = self.state.lock().unwrap();
+            if state
+                .accounts
+                .iter()
+                .any(|a| same_email(a.email(), account.email()))
+            {
+                return Err(InsertOwnerError::EmailTaken);
+            }
+            state.accounts.push(account.clone());
+            state.hashes.push((account.id(), hash.clone()));
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn save_invite(
+            &self,
+            account: &Account,
+            token: &InviteToken,
+            _invited_by: &AccountId,
+            expires_at: DateTime<Utc>,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            Self::store_account(&mut state, account);
+            Self::revoke_usable_invites(&mut state, &account.id());
+            state.invites.push(StoredInvite {
+                id: InviteId::new(),
+                account_id: account.id(),
+                token: token.clone(),
+                expires_at,
+                used: false,
+                revoked: false,
+            });
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn revoke_invites(
+            &self,
+            id: &AccountId,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            Self::revoke_usable_invites(&mut state, id);
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn find_usable_invite(
+            &self,
+            token: &InviteToken,
+            now: DateTime<Utc>,
+        ) -> Result<Option<(InviteId, Account)>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            let invite = state
+                .invites
+                .iter()
+                .find(|i| &i.token == token && !i.used && !i.revoked && i.expires_at > now);
+            Ok(invite.and_then(|i| {
+                let account = state.accounts.iter().find(|a| a.id() == i.account_id)?;
+                Some((i.id, account.clone()))
+            }))
+        }
+
+        async fn accept_invite(
+            &self,
+            invite: InviteId,
+            account: &Account,
+            hash: &PasswordHash,
+            event: &AuditEvent,
+        ) -> Result<(), AcceptInviteStoreError> {
+            let mut state = self.state.lock().unwrap();
+            let stored = state.invites.iter_mut().find(|i| i.id == invite);
+            match stored {
+                Some(i) if !i.used && !i.revoked => i.used = true,
+                _ => return Err(AcceptInviteStoreError::NoLongerUsable),
+            }
+            state.hashes.retain(|(a, _)| a != &account.id());
+            state.hashes.push((account.id(), hash.clone()));
+            Self::store_account(&mut state, account);
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn remove_account(
+            &self,
+            account: &Account,
+            event: &AuditEvent,
+        ) -> Result<(), RemoveAccountStoreError> {
+            let mut state = self.state.lock().unwrap();
+            let other_owner = state
+                .accounts
+                .iter()
+                .any(|a| a.id() != account.id() && a.is_active() && a.role() == Role::Owner);
+            if account.role() == Role::Owner && !other_owner {
+                return Err(RemoveAccountStoreError::LastOwner);
+            }
+            Self::store_account(&mut state, account);
+            Self::revoke_account_sessions(&mut state, &account.id());
+            Self::revoke_usable_invites(&mut state, &account.id());
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn set_password(
+            &self,
+            id: &AccountId,
+            hash: &PasswordHash,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.hashes.retain(|(a, _)| a != id);
+            state.hashes.push((*id, hash.clone()));
+            Self::revoke_account_sessions(&mut state, id);
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn record_login_attempt(
+            &self,
+            email: &EmailAddress,
+            succeeded: bool,
+            at: DateTime<Utc>,
+            prune_before: DateTime<Utc>,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.attempts.retain(|(_, a)| a.at >= prune_before);
+            state
+                .attempts
+                .push((email.clone(), Attempt { succeeded, at }));
+            Ok(())
+        }
+
+        async fn find_login_failures(
+            &self,
+            email: &EmailAddress,
+            since: DateTime<Utc>,
+        ) -> Result<Vec<DateTime<Utc>>, anyhow::Error> {
+            let mut times: Vec<_> = self
+                .failure_times(email)
+                .into_iter()
+                .filter(|at| *at >= since)
+                .collect();
+            times.sort();
+            Ok(times)
+        }
+
+        async fn start_session(
+            &self,
+            account_id: &AccountId,
+            session_id: &SessionId,
+            refresh_token: &RefreshToken,
+            expires_at: DateTime<Utc>,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.sessions.push((
+                *session_id,
+                StoredSession {
+                    account_id: *account_id,
+                    revoked: false,
+                },
+            ));
+            state.tokens.push(StoredToken {
+                token: refresh_token.clone(),
+                session_id: *session_id,
+                account_id: *account_id,
+                expires_at,
+                replaced: false,
+                revoked: false,
+            });
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn find_refresh_token(
+            &self,
+            token: &RefreshToken,
+        ) -> Result<Option<StoredRefreshToken>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .tokens
+                .iter()
+                .find(|t| &t.token == token)
+                .map(|t| StoredRefreshToken {
+                    session_id: t.session_id,
+                    account_id: t.account_id,
+                    expires_at: t.expires_at,
+                    replaced: t.replaced,
+                    revoked: t.revoked,
+                }))
+        }
+
+        async fn rotate_refresh_token(
+            &self,
+            old: &RefreshToken,
+            new: &RefreshToken,
+            expires_at: DateTime<Utc>,
+        ) -> Result<RotateOutcome, anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            let Some(index) = state.tokens.iter().position(|t| &t.token == old) else {
+                return Ok(RotateOutcome::NotCurrent);
+            };
+            if state.tokens[index].replaced || state.tokens[index].revoked {
+                return Ok(RotateOutcome::NotCurrent);
+            }
+            state.tokens[index].replaced = true;
+            let next = StoredToken {
+                token: new.clone(),
+                expires_at,
+                replaced: false,
+                revoked: false,
+                ..state.tokens[index].clone()
+            };
+            state.tokens.push(next);
+            Ok(RotateOutcome::Rotated)
+        }
+
+        async fn revoke_session(
+            &self,
+            id: &SessionId,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            if let Some((_, session)) = state.sessions.iter_mut().find(|(s, _)| s == id) {
+                session.revoked = true;
+            }
+            for token in state.tokens.iter_mut().filter(|t| &t.session_id == id) {
+                token.revoked = true;
+            }
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn find_live_session_account(
+            &self,
+            id: &SessionId,
+        ) -> Result<Option<Account>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            let Some((_, session)) = state.sessions.iter().find(|(s, _)| s == id) else {
+                return Ok(None);
+            };
+            if session.revoked {
+                return Ok(None);
+            }
+            Ok(state
+                .accounts
+                .iter()
+                .find(|a| a.id() == session.account_id)
+                .cloned())
+        }
+    }
+
+    /// Hasher whose hash is `hash:<password>`, counting the checks it is asked to do.
+    #[derive(Debug, Clone, Default)]
+    struct PlainHasher {
+        verifications: Arc<AtomicUsize>,
+        verifications_without_hash: Arc<AtomicUsize>,
+    }
+
+    impl PasswordHasherPort for PlainHasher {
+        async fn hash(&self, password: &Password) -> Result<PasswordHash, anyhow::Error> {
+            Ok(PasswordHash::new(format!("hash:{}", password.expose())))
+        }
+
+        async fn verify(
+            &self,
+            password: &Password,
+            hash: Option<&PasswordHash>,
+        ) -> Result<bool, anyhow::Error> {
+            self.verifications.fetch_add(1, Ordering::SeqCst);
+            match hash {
+                None => {
+                    self.verifications_without_hash
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(false)
+                }
+                Some(hash) => Ok(hash.as_ref() == format!("hash:{}", password.expose())),
+            }
+        }
+    }
+
+    /// Access Tokens that are just `<account>.<session>`; `bad` is the one invalid token.
+    #[derive(Debug, Clone, Default)]
+    struct FakeTokens;
+
+    impl AccessTokensPort for FakeTokens {
+        fn issue(
+            &self,
+            account_id: &AccountId,
+            session_id: &SessionId,
+            _now: DateTime<Utc>,
+        ) -> Result<IssuedAccessToken, anyhow::Error> {
+            Ok(IssuedAccessToken {
+                token: AccessToken::new(format!(
+                    "{}.{}",
+                    account_id.as_uuid(),
+                    session_id.as_uuid()
+                )),
+                expires_in_seconds: 900,
+            })
+        }
+
+        fn verify(
+            &self,
+            token: &str,
+            _now: DateTime<Utc>,
+        ) -> Result<AccessClaims, InvalidAccessToken> {
+            let (account, session) = token.split_once('.').ok_or(InvalidAccessToken)?;
+            let account: uuid::Uuid = account.parse().map_err(|_| InvalidAccessToken)?;
+            let session: uuid::Uuid = session.parse().map_err(|_| InvalidAccessToken)?;
+            Ok(AccessClaims {
+                account_id: AccountId::from(account),
+                session_id: SessionId::from(session),
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct RecordingInviteSender {
+        sent: Arc<Mutex<Vec<(EmailAddress, InviteToken)>>>,
+        fail: bool,
+    }
+
+    #[expect(dead_code, reason = "used by the invite tests (Task 6)")]
+    impl RecordingInviteSender {
+        fn failing() -> Self {
+            Self {
+                fail: true,
+                ..Self::default()
+            }
+        }
+
+        fn sent(&self) -> Vec<(EmailAddress, InviteToken)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl InviteSenderPort for RecordingInviteSender {
+        async fn send_invite(
+            &self,
+            email: &EmailAddress,
+            token: &InviteToken,
+        ) -> Result<(), anyhow::Error> {
+            if self.fail {
+                return Err(anyhow::anyhow!("the mail server is down"));
+            }
+            self.sent
+                .lock()
+                .unwrap()
+                .push((email.clone(), token.clone()));
+            Ok(())
+        }
+    }
+
+    type TestService =
+        AccessService<InMemoryAccessDatastore, PlainHasher, FakeTokens, RecordingInviteSender>;
+
+    const PASSWORD: &str = "correct horse battery";
+
+    struct Fixture {
+        service: TestService,
+        datastore: InMemoryAccessDatastore,
+        hasher: PlainHasher,
+    }
+
+    fn fixture() -> Fixture {
+        let datastore = InMemoryAccessDatastore::default();
+        let hasher = PlainHasher::default();
+        let service = AccessService::new(
+            datastore.clone(),
+            hasher.clone(),
+            FakeTokens,
+            RecordingInviteSender::default(),
+            LoginRateLimit::new(5, 15).unwrap(),
+            InviteExpiry::from_hours(72).unwrap(),
+            RefreshTokenLifetime::from_days(7).unwrap(),
+        );
+        Fixture {
+            service,
+            datastore,
+            hasher,
+        }
+    }
+
+    fn email() -> EmailAddress {
+        EmailAddress::new("ada@example.com").unwrap()
+    }
+
+    fn password(raw: &str) -> Password {
+        Password::new(raw).unwrap()
+    }
+
+    fn login_request(raw: &str) -> LoginRequest {
+        LoginRequest::new(email(), password(raw))
+    }
+
+    fn active_owner(f: &Fixture) -> Account {
+        let account = Account::owner(email());
+        f.datastore.with_account(&account, Some(PASSWORD));
+        account
+    }
+
+    fn removed(account: &Account) -> Account {
+        let mut account = account.clone();
+        account.remove();
+        account
+    }
+
+    async fn logged_in(
+        f: &Fixture,
+    ) -> (
+        Account,
+        crate::domain::access::ports::dto::login_request::IssuedTokens,
+    ) {
+        let account = active_owner(f);
+        let tokens = f.service.login(&login_request(PASSWORD)).await.unwrap();
+        (account, tokens)
+    }
+
+    #[tokio::test]
+    async fn login_with_the_right_password_starts_a_session() {
+        let f = fixture();
+        let account = active_owner(&f);
+
+        let tokens = f.service.login(&login_request(PASSWORD)).await.unwrap();
+
+        assert_eq!(tokens.access.expires_in_seconds, 900);
+        let stored = f.datastore.token(&tokens.refresh);
+        assert_eq!(stored.account_id, account.id());
+        assert!(!stored.replaced && !stored.revoked);
+        let audit = f.datastore.audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action(), AuditAction::SessionStarted);
+        assert_eq!(audit[0].actor(), &Actor::Account(account.id()));
+        assert_eq!(
+            audit[0].resource().id(),
+            stored.session_id.as_uuid().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn login_with_a_wrong_password_is_invalid_credentials() {
+        let f = fixture();
+        active_owner(&f);
+
+        let result = f.service.login(&login_request("not the password")).await;
+
+        assert_matches!(result, Err(LoginError::InvalidCredentials));
+        assert!(f.datastore.audit().is_empty());
+        assert_eq!(f.datastore.failure_times(&email()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_for_an_unknown_email_is_invalid_credentials_and_still_verifies() {
+        let f = fixture();
+
+        let result = f.service.login(&login_request(PASSWORD)).await;
+
+        assert_matches!(result, Err(LoginError::InvalidCredentials));
+        assert_eq!(
+            f.hasher.verifications_without_hash.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(f.datastore.failure_times(&email()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_for_an_invited_or_removed_account_is_invalid_credentials() {
+        for account in [
+            Account::invited_admin(email()),
+            removed(&Account::owner(email())),
+        ] {
+            let f = fixture();
+            // The password is right, but the Account may not log in.
+            f.datastore.with_account(&account, Some(PASSWORD));
+
+            let result = f.service.login(&login_request(PASSWORD)).await;
+
+            assert_matches!(result, Err(LoginError::InvalidCredentials));
+            assert_ne!(account.status(), AccountStatus::Active);
+            // The password was still checked against the stored hash.
+            assert_eq!(f.hasher.verifications.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                f.hasher.verifications_without_hash.load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(f.datastore.failure_times(&email()).len(), 1);
+            assert!(f.datastore.audit().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sixth_failure_within_fifteen_minutes_is_too_many_attempts() {
+        let f = fixture();
+        active_owner(&f);
+        for _ in 0..5 {
+            let result = f.service.login(&login_request("not the password")).await;
+            assert_matches!(result, Err(LoginError::InvalidCredentials));
+        }
+        let first_failure = f.datastore.failure_times(&email())[0];
+        let checked = f.hasher.verifications.load(Ordering::SeqCst);
+
+        let result = f.service.login(&login_request(PASSWORD)).await;
+
+        match result {
+            Err(LoginError::TooManyAttempts { retry_at }) => {
+                assert_eq!(retry_at, first_failure + TimeDelta::minutes(15));
+            }
+            other => panic!("expected TooManyAttempts, got {other:?}"),
+        }
+        assert_eq!(f.hasher.verifications.load(Ordering::SeqCst), checked);
+    }
+
+    #[tokio::test]
+    async fn refresh_rotates_the_token() {
+        let f = fixture();
+        let (account, first) = logged_in(&f).await;
+
+        let second = f.service.refresh(&first.refresh).await.unwrap();
+
+        assert_ne!(second.refresh, first.refresh);
+        assert!(f.datastore.token(&first.refresh).replaced);
+        let new = f.datastore.token(&second.refresh);
+        assert!(!new.replaced && !new.revoked);
+        assert_eq!(new.account_id, account.id());
+        assert_eq!(new.session_id, f.datastore.token(&first.refresh).session_id);
+        assert!(new.expires_at > Utc::now() + TimeDelta::days(6));
+        assert_eq!(second.access.expires_in_seconds, 900);
+    }
+
+    #[tokio::test]
+    async fn presenting_a_replaced_refresh_token_revokes_the_session() {
+        let f = fixture();
+        let (account, first) = logged_in(&f).await;
+        let second = f.service.refresh(&first.refresh).await.unwrap();
+        let session_id = f.datastore.token(&first.refresh).session_id;
+
+        let result = f.service.refresh(&first.refresh).await;
+
+        assert_matches!(result, Err(RefreshError::InvalidRefreshToken));
+        assert!(f.datastore.session_revoked(&session_id));
+        let revoked: Vec<_> = f
+            .datastore
+            .audit()
+            .into_iter()
+            .filter(|e| e.action() == AuditAction::SessionRevoked)
+            .collect();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].actor(), &Actor::Account(account.id()));
+        assert_eq!(revoked[0].resource().id(), session_id.as_uuid().to_string());
+        assert_eq!(
+            revoked[0].details().get("reason").map(String::as_str),
+            Some("refresh_token_reuse")
+        );
+        assert_matches!(
+            f.service.refresh(&second.refresh).await,
+            Err(RefreshError::InvalidRefreshToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_with_an_unknown_token_is_invalid() {
+        let f = fixture();
+
+        let result = f.service.refresh(&RefreshToken::generate()).await;
+
+        assert_matches!(result, Err(RefreshError::InvalidRefreshToken));
+    }
+
+    #[tokio::test]
+    async fn refresh_for_a_removed_account_is_invalid() {
+        let f = fixture();
+        let (account, tokens) = logged_in(&f).await;
+        f.datastore
+            .state
+            .lock()
+            .unwrap()
+            .accounts
+            .iter_mut()
+            .for_each(|a| *a = removed(&account));
+
+        let result = f.service.refresh(&tokens.refresh).await;
+
+        assert_matches!(result, Err(RefreshError::InvalidRefreshToken));
+        assert!(!f.datastore.token(&tokens.refresh).replaced);
+    }
+
+    #[tokio::test]
+    async fn an_expired_refresh_token_is_invalid() {
+        let f = fixture();
+        let (_, tokens) = logged_in(&f).await;
+        f.datastore.state.lock().unwrap().tokens[0].expires_at = Utc::now() - TimeDelta::seconds(1);
+
+        let result = f.service.refresh(&tokens.refresh).await;
+
+        assert_matches!(result, Err(RefreshError::InvalidRefreshToken));
+        assert!(!f.datastore.token(&tokens.refresh).replaced);
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_the_session() {
+        let f = fixture();
+        let (account, tokens) = logged_in(&f).await;
+        let session_id = f.datastore.token(&tokens.refresh).session_id;
+
+        assert_ok!(f.service.logout(&tokens.refresh).await);
+
+        assert!(f.datastore.session_revoked(&session_id));
+        let ended: Vec<_> = f
+            .datastore
+            .audit()
+            .into_iter()
+            .filter(|e| e.action() == AuditAction::SessionEnded)
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].actor(), &Actor::Account(account.id()));
+        assert_matches!(
+            f.service.refresh(&tokens.refresh).await,
+            Err(RefreshError::InvalidRefreshToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_with_an_unknown_token_is_ok() {
+        let f = fixture();
+
+        assert_ok!(f.service.logout(&RefreshToken::generate()).await);
+
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn authenticate_returns_the_active_account() {
+        let f = fixture();
+        let (account, tokens) = logged_in(&f).await;
+        let session_id = f.datastore.token(&tokens.refresh).session_id;
+
+        let authenticated = f
+            .service
+            .authenticate(tokens.access.token.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            authenticated,
+            AuthenticatedAccount {
+                account: account.clone(),
+                session_id
+            }
+        );
+        assert_eq!(authenticated.actor(), Actor::Account(account.id()));
+    }
+
+    #[tokio::test]
+    async fn authenticate_refuses_a_revoked_session() {
+        let f = fixture();
+        let (_, tokens) = logged_in(&f).await;
+        f.service.logout(&tokens.refresh).await.unwrap();
+
+        let result = f.service.authenticate(tokens.access.token.as_ref()).await;
+
+        assert_matches!(result, Err(AuthenticateError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn authenticate_refuses_a_removed_account() {
+        let f = fixture();
+        let (account, tokens) = logged_in(&f).await;
+        f.datastore
+            .state
+            .lock()
+            .unwrap()
+            .accounts
+            .iter_mut()
+            .for_each(|a| *a = removed(&account));
+
+        let result = f.service.authenticate(tokens.access.token.as_ref()).await;
+
+        assert_matches!(result, Err(AuthenticateError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn authenticate_refuses_a_bad_token() {
+        let f = fixture();
+
+        let result = f.service.authenticate("bad").await;
+
+        assert_matches!(result, Err(AuthenticateError::Unauthenticated));
+    }
+}
