@@ -11,8 +11,8 @@ telemetry:
 database:
   host: "localhost"
   port: 5432
-  username: "jarida-user"
-  password: "jarida-pass"
+  username: "jarida_app"
+  password: "jarida-app-pass"
   name: "jaridadb"
   require_ssl: false
 

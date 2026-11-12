@@ -6,6 +6,7 @@
 db.shell: ## Opens psql inside the local Postgres container, e.g. make db.shell
 	docker compose exec postgres psql -U $${POSTGRES_USER:-jarida-user} -d $${POSTGRES_DB:-jarida-pass}
 
+# DATABASE_URL (below) is the owner role: it runs migrations and owns the tables. The app runs as jarida_app.
 DATABASE_USER ?= jarida-user
 DATABASE_PASSWORD ?= jarida-pass
 DATABASE_HOST ?= localhost
