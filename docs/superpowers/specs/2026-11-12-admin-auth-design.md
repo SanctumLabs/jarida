@@ -26,6 +26,7 @@ There is no traffic and there are no real users yet, so breaking changes are acc
 - Every Admin action writes an **Audit Event** (who, what, which resource, when) in the same transaction as the change.
 - Database triggers on selected tables write **Change Records** for every `INSERT`, `UPDATE` and `DELETE`, excluding secret and personal columns, so changes made behind the application's back (a manual SQL statement, a script) are visible. Audit Events and Change Records carry the Postgres transaction id, so a Change Record with no matching Audit Event is a change the application did not make.
 - Login works the same whether the client is a script today or a browser frontend later.
+- The application connects to Postgres as a restricted runtime role that cannot change, delete or forge audit records, or alter the triggers. Migrations run as the role that owns the tables.
 
 ## Non-goals
 
@@ -55,6 +56,10 @@ There is no traffic and there are no real users yet, so breaking changes are acc
 Everything in AGENTS.md applies: domain/inbound/outbound/infra/app layering, ports in `domain/<context>/ports`, value objects that are always valid, one error enum per operation, `ApiV1::scope` gets each new service as another argument, `query!` with committed `.sqlx/`, new migrations only, Conventional Commits, `CONTEXT.md` updated in the same change.
 
 Postgres is 17 (`compose.yaml`). The integration tests use `testcontainers_modules::postgres::Postgres::default()`, whose default image tag may be older than 13; `pg_current_xact_id()` needs 13+, so pin the test image to `17-alpine` to match.
+
+`compose.yaml` also defines a CockroachDB cluster. CockroachDB does not support `xid8`, `pg_current_xact_id()` or this trigger design. The app is built for Postgres; running on CockroachDB is not a goal of this project.
+
+`scripts/database/postgres/init-db.sh` does not parse today (a curly quote on line 25 leaves a string open, so `bash -n` fails and a fresh compose volume never initialises). It is fixed here, because the runtime role is created there.
 
 ## Domain language
 
@@ -147,7 +152,8 @@ Project 2 onward adds actions such as `newsletter.created` and `subscription.rem
 - `table_name text`, `operation text` (`INSERT`/`UPDATE`/`DELETE`)
 - `row_id text`: the primary key of the changed row.
 - `old_row jsonb NULL`, `new_row jsonb NULL`: the row as JSON with the excluded columns removed.
-- `db_user text DEFAULT current_user`, `application_name text`, `client_addr inet`
+- `db_user text`: `session_user`, the role that logged in. Not `current_user`: the trigger function is `SECURITY DEFINER` (see "Database roles"), so inside it `current_user` is always the owner role.
+- `application_name text`, `client_addr inet`
 - `app_actor text NULL`: `current_setting('jarida.actor', true)`, set by the application with `SET LOCAL` in each audited transaction. Informational only; the transaction id is the reliable link.
 - `transaction_id xid8 NOT NULL DEFAULT pg_current_xact_id()`
 
@@ -179,7 +185,23 @@ WHERE NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.transaction_id = c.transa
   AND coalesce(c.app_actor, '') NOT LIKE 'migration:%';
 ```
 
-**Known limit:** the application connects as one database role, which owns the tables. Anyone with those credentials can disable a trigger or delete from `change_records`. Enforcing append-only needs a separate runtime role with only `INSERT`/`SELECT` on the audit tables; see "Questions answered" below.
+### Database roles
+
+Today the app connects as `jarida-user`, which also runs the migrations and owns every table. With that role, anyone holding the app's credentials could delete Change Records or disable the triggers. So there are now two roles:
+
+- **Owner role** (`jarida-user` locally, renamed or kept as the builder prefers): owns the schema and every table, runs migrations, runs `make db.prepare`, and is what an operator uses to read the audit trail and run the detection query.
+- **Runtime role** (`jarida_app`, a fixed name that migrations refer to): the login role the server and the CLI connect as. It owns nothing, so it cannot `ALTER`, `DROP`, `TRUNCATE` or disable triggers on any table.
+
+Grants, written in migrations:
+
+- Business tables (`subscribers`, `subscriptions`, `subscription_tokens`, `accounts`, `credentials`, `invites`, `refresh_tokens`, `login_attempts`): only the privileges the code uses (`SELECT`, `INSERT`, `UPDATE`, plus `DELETE` where a flow deletes, such as pruning `login_attempts`).
+- `audit_events`: `INSERT` and `SELECT` only. No `UPDATE`, `DELETE` or `TRUNCATE`.
+- `change_records`: nothing. The runtime role can neither read nor write it. Rows are written only by `record_change()`, which is `SECURITY DEFINER`, owned by the owner role, with `SET search_path = pg_catalog, public`. So the app cannot forge Change Records either.
+- No `ALTER DEFAULT PRIVILEGES`. A new table is inaccessible to the app until its migration grants access explicitly, which fails loudly in the integration tests rather than quietly over-granting.
+
+Who creates the runtime role: roles are cluster-wide and have passwords, so a migration does not create it. It is created by provisioning: the compose init script, the CI and testcontainers setup, and, in production, whoever provisions the database. Migrations only `GRANT` to it, and the first migration of this project grants on the existing tables as well.
+
+What this still does not stop: someone with the owner role's credentials or superuser access. That is accepted; those credentials are not on the app's servers.
 
 ## Flows
 
@@ -277,6 +299,8 @@ Invites use the existing `EmailSenderPort` with a new method (for example `send_
 - Keep `auth.expiration_in_minutes` (15) and `auth.refresh_expiration_in_days` (7).
 - New: invite expiry hours (72), invite URL, login rate limit (5 failures per 15 minutes).
 - Settings structs under `app/config/` for `auth` and `password_hashing` (today they are ignored YAML).
+- `database.username` / `database.password` become the **runtime role's** credentials (`jarida_app`) in `local.yaml`, `docker.yaml` and production. The owner role's credentials are not app settings: they are the `DATABASE_URL` that sqlx-cli, `make db.prepare` and the migration targets use, and the superuser that compose and testcontainers start with.
+- `compose.yaml` / `init-db.sh`: create `jarida_app` with its development password on first boot. Both CI configs and the testcontainers setup do the same before migrating.
 
 ## Testing
 
@@ -286,6 +310,9 @@ Per AGENTS.md: domain services with in-memory adapters (permissions, the last-Ow
 - the triggers writing Change Records with the excluded columns absent
 - the detection query finding a change made with raw SQL and not finding one made through the service
 - uniqueness of hashed tokens, and the at-most-one-password constraint
+- the runtime role cannot `UPDATE`, `DELETE` or `TRUNCATE` `audit_events`, cannot read or write `change_records`, and cannot `ALTER TABLE ... DISABLE TRIGGER`; each attempt fails with a permission error
+
+`tests/conf/` changes to match: start the container as the superuser, create `jarida_app`, run migrations as the owner, point `spawn_app()` at `jarida_app`, and keep `get_test_db().pool()` on the owner, so tests can still assert on any table, `change_records` included.
 
 ## Left to the builder
 
@@ -307,11 +334,13 @@ Per AGENTS.md: domain services with in-memory adapters (permissions, the last-Ow
 - Rotation is atomic (`UPDATE ... WHERE replaced_at IS NULL AND revoked_at IS NULL RETURNING`). Two concurrent refreshes with the same token therefore look like reuse, and the Session is revoked. There is no grace window: API clients refresh one at a time. Revisit when a browser frontend with several tabs exists.
 - `login_attempts` rows older than the rate-limit window are not needed. Delete them opportunistically on login, or leave them until there is a scheduled job. Either is fine at this volume.
 - Failed logins are not Audit Events. They are in `login_attempts`, which the Owner can query.
+- The runtime role gets no read access to `change_records`, so out-of-band detection is an operator task run as the owner role, not something the app can do or hide.
+- Every migration grants explicitly; there are no default privileges.
 - Account email addresses and Subscriber email addresses are independent. The same address can be both, with no link between them until project 4.
 
 ## Questions answered by the user
 
-- **Separate database role for append-only audit tables:** see the end of this section once answered.
+- **Separate database role for append-only audit tables:** yes, in this project. See "Database roles".
 
 ## Decided for later projects (not built here)
 
