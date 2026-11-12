@@ -6,10 +6,6 @@ use actix_web::{FromRequest, HttpRequest};
 use std::fmt::{Debug, Formatter};
 use std::future::{Ready, ready};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the admin handlers extract it in Task 12")
-)]
 const MALFORMED: &str = "missing or malformed bearer token";
 
 /// The access token from an `Authorization: Bearer <token>` header.
@@ -17,10 +13,6 @@ const MALFORMED: &str = "missing or malformed bearer token";
 /// The scheme is matched without regard to letter case and whitespace around the token is
 /// ignored. A handler passes [`BearerToken::as_str`] to `authenticate`; the token itself is
 /// checked there, not here.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the admin handlers extract it in Task 12")
-)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct BearerToken(String);
 
@@ -31,10 +23,6 @@ impl Debug for BearerToken {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the admin handlers extract it in Task 12")
-)]
 impl BearerToken {
     pub fn as_str(&self) -> &str {
         &self.0

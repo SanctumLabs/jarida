@@ -1,18 +1,28 @@
 //! Stand-ins for the services a handler test does not exercise.
 
+use crate::domain::access::entities::account::Account;
+use crate::domain::access::entities::id::SessionId;
+use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::accept_invite_request::{
     AcceptInviteError, AcceptInviteRequest,
+};
+use crate::domain::access::ports::dto::admin::{
+    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
+    ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
 use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::access::ports::dto::login_request::{
     AuthenticateError, IssuedTokens, LoginError, LoginRequest, LogoutError, RefreshError,
 };
 use crate::domain::access::values::RefreshToken;
+use crate::domain::access::values::{AccountStatus, Role};
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::domain::shared::ids::AccountId;
+use crate::domain::shared::values::email::EmailAddress;
 
 /// Implements [`AdminServicePort`] for `$service`, every method `unimplemented!()`, for tests of
 /// handlers that never call it.
@@ -126,3 +136,195 @@ impl AuthenticationServicePort for UnusedAccessService {
 }
 
 unused_admin_service!(UnusedAccessService);
+
+/// How a [`StubAccessService`] answers every admin operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Succeeds,
+    Forbidden,
+    NotFound,
+    AlreadyActive,
+    LastOwner,
+}
+
+/// Both access ports for the admin handler tests.
+///
+/// `authenticate` accepts the token `"valid"` as `caller` and refuses any other. Every admin
+/// operation answers with `outcome` (or `Unknown` when the outcome does not apply to it) and
+/// records its name and arguments in `calls`, so a test can see what the handler asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct StubAccessService {
+    pub caller: AuthenticatedAccount,
+    pub outcome: Outcome,
+    pub listed: Vec<Account>,
+    pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StubAccessService {
+    pub const TOKEN: &'static str = "Bearer valid";
+
+    pub fn new(role: Role, outcome: Outcome) -> Self {
+        let email = EmailAddress::new("caller@example.com").unwrap();
+        let account = Account::restore(AccountId::new(), email, role, AccountStatus::Active);
+        Self {
+            caller: AuthenticatedAccount {
+                account,
+                session_id: SessionId::new(),
+            },
+            outcome,
+            listed: Vec::new(),
+            calls: Default::default(),
+        }
+    }
+
+    pub fn owner(outcome: Outcome) -> Self {
+        Self::new(Role::Owner, outcome)
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl AuthenticationServicePort for StubAccessService {
+    async fn login(&self, _: &LoginRequest) -> Result<IssuedTokens, LoginError> {
+        unimplemented!("the admin handlers never log in")
+    }
+
+    async fn refresh(&self, _: &RefreshToken) -> Result<IssuedTokens, RefreshError> {
+        unimplemented!("the admin handlers never refresh")
+    }
+
+    async fn logout(&self, _: &RefreshToken) -> Result<(), LogoutError> {
+        unimplemented!("the admin handlers never log out")
+    }
+
+    async fn authenticate(&self, bearer: &str) -> Result<AuthenticatedAccount, AuthenticateError> {
+        if bearer == "valid" {
+            Ok(self.caller.clone())
+        } else {
+            Err(AuthenticateError::Unauthenticated)
+        }
+    }
+
+    async fn accept_invite(&self, _: &AcceptInviteRequest) -> Result<(), AcceptInviteError> {
+        unimplemented!("the admin handlers never accept an invite")
+    }
+}
+
+impl AdminServicePort for StubAccessService {
+    async fn create_owner(&self, _: &CreateOwnerRequest) -> Result<Account, CreateOwnerError> {
+        unimplemented!("the admin handlers never create an owner")
+    }
+
+    async fn reset_password(&self, _: &ResetPasswordRequest) -> Result<(), ResetPasswordError> {
+        unimplemented!("the admin handlers never reset a password")
+    }
+
+    async fn invite_admin(
+        &self,
+        caller: &AuthenticatedAccount,
+        email: &EmailAddress,
+    ) -> Result<Account, InviteAdminError> {
+        self.record(format!(
+            "invite_admin {email} as {}",
+            caller.account.id().as_uuid()
+        ));
+        match self.outcome {
+            Outcome::Succeeds => Ok(Account::invited_admin(email.clone())),
+            Outcome::Forbidden => Err(InviteAdminError::Forbidden),
+            Outcome::NotFound => Err(InviteAdminError::NotFound),
+            Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
+            Outcome::LastOwner => {
+                Err(anyhow::anyhow!("unexpected outcome for invite_admin").into())
+            }
+        }
+    }
+
+    async fn resend_invite(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), InviteAdminError> {
+        self.record(format!("resend_invite {}", id.as_uuid()));
+        match self.outcome {
+            Outcome::Succeeds => Ok(()),
+            Outcome::Forbidden => Err(InviteAdminError::Forbidden),
+            Outcome::NotFound => Err(InviteAdminError::NotFound),
+            Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
+            Outcome::LastOwner => {
+                Err(anyhow::anyhow!("unexpected outcome for resend_invite").into())
+            }
+        }
+    }
+
+    async fn revoke_invite(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), RevokeInviteError> {
+        self.record(format!("revoke_invite {}", id.as_uuid()));
+        match self.outcome {
+            Outcome::Succeeds => Ok(()),
+            Outcome::Forbidden => Err(RevokeInviteError::Forbidden),
+            Outcome::NotFound => Err(RevokeInviteError::NotFound),
+            Outcome::AlreadyActive | Outcome::LastOwner => {
+                Err(anyhow::anyhow!("unexpected outcome for revoke_invite").into())
+            }
+        }
+    }
+
+    async fn remove_account(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(), RemoveAccountError> {
+        self.record(format!("remove_account {}", id.as_uuid()));
+        match self.outcome {
+            Outcome::Succeeds => Ok(()),
+            Outcome::Forbidden => Err(RemoveAccountError::Forbidden),
+            Outcome::NotFound => Err(RemoveAccountError::NotFound),
+            Outcome::LastOwner => Err(RemoveAccountError::LastOwner),
+            Outcome::AlreadyActive => {
+                Err(anyhow::anyhow!("unexpected outcome for remove_account").into())
+            }
+        }
+    }
+
+    async fn list_accounts(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<Vec<Account>, ListAccountsError> {
+        self.record("list_accounts".to_string());
+        match self.outcome {
+            Outcome::Succeeds => Ok(self.listed.clone()),
+            Outcome::Forbidden => Err(ListAccountsError::Forbidden),
+            _ => Err(anyhow::anyhow!("unexpected outcome for list_accounts").into()),
+        }
+    }
+}
+
+/// Sends `request` to `/api/v1` backed by `service`; returns the status and the body as JSON
+/// (`Null` when the body is empty).
+pub(crate) async fn send(
+    service: &StubAccessService,
+    request: actix_web::test::TestRequest,
+) -> (u16, serde_json::Value) {
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(UnusedSubscriptionService),
+        web::Data::new(service.clone()),
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}

@@ -1,6 +1,7 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::admin::admin_api;
 use crate::inbound::http::auth::auth_api;
 use crate::inbound::http::subscriptions::subscriptions_api;
 use actix_web::{Scope, web};
@@ -22,5 +23,6 @@ impl ApiV1 {
             .app_data(access_service)
             .service(subscriptions_api::SubscriptionsApiV1::routes::<S>())
             .service(auth_api::AuthApiV1::routes::<A>())
+            .service(admin_api::AdminApiV1::routes::<A>())
     }
 }

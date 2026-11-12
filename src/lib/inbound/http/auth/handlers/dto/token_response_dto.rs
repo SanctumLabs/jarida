@@ -2,7 +2,8 @@ use crate::domain::access::ports::dto::login_request::IssuedTokens;
 use serde::Serialize;
 use std::fmt::{Debug, Formatter};
 
-/// The tokens a login or a refresh hands out, in the shape of an OAuth 2.0 token response.
+/// The tokens a login or a refresh hands out. The fields are returned inside the standard
+/// `data` envelope, like every other response.
 ///
 /// Holds the tokens as plain strings, for serialization only.
 #[derive(PartialEq, Eq, Serialize)]

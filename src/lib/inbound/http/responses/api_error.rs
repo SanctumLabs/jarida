@@ -15,10 +15,6 @@ pub enum ApiError {
     #[error("{0}")]
     Unauthorized(String),
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the admin handlers return it in Task 12")
-    )]
     #[error("{0}")]
     Forbidden(String),
 
