@@ -1,6 +1,10 @@
 application:
   host: 0.0.0.0
 
+# Development only; never reuse this key outside local development.
+auth:
+  secret_key: "development-only-secret-key-not-for-production-0123456789"
+
 database:
   host: postgres
   require_ssl: false

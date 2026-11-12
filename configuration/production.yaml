@@ -5,10 +5,10 @@ application:
 database:
   require_ssl: true
 
+# Set the signing key (at least 32 bytes) with APP_AUTH__SECRET_KEY; never commit it.
+# Startup fails when it is missing or too short.
 auth:
-  secret_key: "production-secret-key-must-be-very-secure"
   expiration_in_minutes: 15
-  refresh_key: "another-refresh-secret-key-that-must-be-very-secure"
   refresh_expiration_in_days: 7
 
 redis:
