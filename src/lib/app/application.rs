@@ -69,8 +69,12 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
     let subscription_datastore = SubscriptionDatastore::new(postgres_client);
-    let email_sender = email_sender(&configuration.email, &configuration.application.base_url)
-        .map_err(std::io::Error::other)?;
+    let email_sender = email_sender(
+        &configuration.email,
+        &configuration.application.base_url,
+        &configuration.auth.invite_url,
+    )
+    .map_err(std::io::Error::other)?;
     let confirmation_window =
         ConfirmationWindow::from_hours(configuration.subscriptions.confirmation_window_hours)
             .map_err(std::io::Error::other)?;
@@ -119,10 +123,12 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
 fn email_sender(
     settings: &EmailSettings,
     app_base_url: &str,
+    invite_url: &str,
 ) -> Result<EmailSender, anyhow::Error> {
     match settings.provider {
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
             app_base_url.to_string(),
+            invite_url.to_string(),
         ))),
         EmailProvider::Resend => {
             let resend = settings.resend.as_ref().ok_or_else(|| {
@@ -139,6 +145,7 @@ fn email_sender(
                 http_client,
                 settings.sender.clone(),
                 app_base_url.to_string(),
+                invite_url.to_string(),
             )))
         }
     }
