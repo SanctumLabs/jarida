@@ -37,10 +37,7 @@ pub async fn login<A: AuthenticationServicePort>(
     let domain_req = request.try_into_domain()?;
     let tokens = access_service.login(&domain_req).await?;
 
-    Ok(ApiSuccess::new(
-        StatusCode::OK,
-        TokenResponseDto::from(&tokens),
-    ))
+    Ok(ApiSuccess::new(StatusCode::OK, TokenResponseDto::from(&tokens)).no_store())
 }
 
 #[cfg(test)]
@@ -153,6 +150,15 @@ mod tests {
             body.contains(&format!(r#""refresh_token":"{}""#, "ab".repeat(32))),
             "{body}"
         );
+    }
+
+    #[actix_web::test]
+    async fn tokens_are_not_cached() {
+        let response = post_login(StubService::Issues, VALID_BODY).await;
+
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers().get("Cache-Control").unwrap(), "no-store");
+        assert_eq!(response.headers().get("Pragma").unwrap(), "no-cache");
     }
 
     #[actix_web::test]

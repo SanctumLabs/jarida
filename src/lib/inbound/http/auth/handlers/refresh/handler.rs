@@ -35,10 +35,7 @@ pub async fn refresh<A: AuthenticationServicePort>(
     let token = refresh_token_from(&request)?;
     let tokens = access_service.refresh(&token).await?;
 
-    Ok(ApiSuccess::new(
-        StatusCode::OK,
-        TokenResponseDto::from(&tokens),
-    ))
+    Ok(ApiSuccess::new(StatusCode::OK, TokenResponseDto::from(&tokens)).no_store())
 }
 
 #[cfg(test)]
@@ -98,7 +95,7 @@ mod tests {
 
     unused_admin_service!(StubService);
 
-    async fn post_refresh(body: String) -> (u16, String) {
+    async fn refresh_response(body: String) -> actix_web::dev::ServiceResponse {
         let app = test::init_service(App::new().service(ApiV1::scope(
             web::Data::new(UnusedSubscriptionService),
             web::Data::new(StubService),
@@ -109,7 +106,11 @@ mod tests {
             .insert_header(("Content-Type", "application/json"))
             .set_payload(body)
             .to_request();
-        let response = test::call_service(&app, request).await;
+        test::call_service(&app, request).await
+    }
+
+    async fn post_refresh(body: String) -> (u16, String) {
+        let response = refresh_response(body).await;
         let status = response.status().as_u16();
         let body = test::read_body(response).await;
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -133,6 +134,15 @@ mod tests {
             body.contains(&format!(r#""refresh_token":"{}""#, "ef".repeat(32))),
             "{body}"
         );
+    }
+
+    #[actix_web::test]
+    async fn new_tokens_are_not_cached() {
+        let response = refresh_response(body_with(current_token().as_ref())).await;
+
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers().get("Cache-Control").unwrap(), "no-store");
+        assert_eq!(response.headers().get("Pragma").unwrap(), "no-cache");
     }
 
     #[actix_web::test]
