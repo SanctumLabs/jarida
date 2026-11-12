@@ -11,7 +11,7 @@ This is the first of four projects, in this order:
 3. **Unsubscribe and Removal**: ending a Subscription.
 4. **Subscriber accounts**: Subscribers who log in (name changes, and anything else that needs a known Subscriber).
 
-Decisions already made for projects 2 to 4 are recorded at the end so they are not lost. They are not part of this build.
+Decisions already made for projects 2 to 4 are in their own briefs, listed under "Later projects" at the end. They are not part of this build.
 
 There is no traffic and there are no real users yet, so breaking changes are acceptable. Migrations must still carry existing rows forward (AGENTS.md).
 
@@ -342,27 +342,10 @@ Per AGENTS.md: domain services with in-memory adapters (permissions, the last-Ow
 
 - **Separate database role for append-only audit tables:** yes, in this project. See "Database roles".
 
-## Decided for later projects (not built here)
+## Later projects
 
-### Project 2: Newsletters
+Decisions made for projects 2 to 4 while designing this one live in their own briefs:
 
-- A `newsletters` table and a Newsletter entity. An Admin creates one with a **name** (unique), a **description** and optional **icon** and **banner** images. The server generates the **slug** from the name, and it never changes.
-- Images are attached after creation through pre-signed uploads only: the server issues a pre-signed POST with content-length and content-type conditions and records the object key as pending, the client uploads directly to object storage, and the client calls a completion endpoint where the server HEADs the object before showing it. No background worker. No hotlinked URLs.
-- A public read endpoint lists Newsletters for the frontend.
-- Subscribing moves to `POST /newsletters/{id}/subscriptions`. `subscriptions` gains `newsletter_id`, existing rows go to one default Newsletter, and the confirmed-per-subscriber unique index and the latest-subscription index become per `(subscriber_id, newsletter_id)`.
-- Current Subscription and Duplicate Subscription become per (Subscriber, Newsletter). Every Subscription is confirmed on its own; Confirmed means "agreed, from their inbox, to this Newsletter". Update `CONTEXT.md`, which says there is exactly one Newsletter.
-- The confirmation email names the Newsletter. Confirm links work as now.
-- **The first Subscriber Name given wins.** Subscribe never renames an existing Subscriber. This fixes the current behaviour where an unconfirmed Subscribe renames the Subscriber, which multiple Newsletters would make reachable on someone else's Confirmed Subscriptions. Changing a name waits for Subscriber accounts.
-- The Confirmation Request Limit stays per email address, across Newsletters, with the default unchanged. No batch subscribe.
-
-### Project 3: Unsubscribe and Removal
-
-- Subscription Status gains ended states (Unsubscribed, Removed) with `ended_at`.
-- A separate long-lived unsubscribe token per Subscription, stored hashed, usable without logging in (one-click `List-Unsubscribe`, RFC 8058). The Confirmation Token is not reused for this.
-- Fix: Confirming an ended Subscription with an old Confirmation Token must be refused, not revive it (`service.rs` short-circuits only on Confirmed, and `Subscription::confirm` only refuses Expired).
-- Fix: `Subscription::is_current` must mean "Confirmed, or Pending and not Expired", not `!is_expired`, so that subscribing again after an Unsubscribe creates a new Subscription instead of failing.
-- Open for that project: whether there is an "unsubscribe from everything" (a Subscriber-level suppression).
-
-### Project 4: Subscriber accounts
-
-- Subscribers who log in, reusing the Account and Credential model from this project. Name changes live here.
+- `docs/superpowers/specs/2026-11-12-newsletters-brief.md`
+- `docs/superpowers/specs/2026-11-12-unsubscribe-brief.md`
+- `docs/superpowers/specs/2026-11-12-subscriber-accounts-brief.md`
