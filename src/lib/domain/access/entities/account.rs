@@ -1,0 +1,168 @@
+use crate::domain::access::values::{AccountStatus, Role};
+use crate::domain::shared::ids::AccountId;
+use crate::domain::shared::values::email::EmailAddress;
+use thiserror::Error;
+
+/// Someone who can log in to the API, identified by their Email Address.
+///
+/// An Account is only ever Active after it was Invited (or created as an Owner), and only Active
+/// Accounts can log in or act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    id: AccountId,
+    email: EmailAddress,
+    role: Role,
+    status: AccountStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("only an invited account can be activated")]
+pub struct AccountNotInvited;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("an active account cannot be invited again")]
+pub struct AccountAlreadyActive;
+
+impl Account {
+    /// A new Owner, who needs no Invite and is Active at once.
+    pub fn owner(email: EmailAddress) -> Self {
+        Self::restore(AccountId::new(), email, Role::Owner, AccountStatus::Active)
+    }
+
+    /// A new Admin, Invited and not yet able to log in.
+    pub fn invited_admin(email: EmailAddress) -> Self {
+        Self::restore(AccountId::new(), email, Role::Admin, AccountStatus::Invited)
+    }
+
+    /// An existing Account, rebuilt from storage.
+    pub fn restore(id: AccountId, email: EmailAddress, role: Role, status: AccountStatus) -> Self {
+        Self {
+            id,
+            email,
+            role,
+            status,
+        }
+    }
+
+    pub fn id(&self) -> AccountId {
+        self.id
+    }
+
+    pub fn email(&self) -> &EmailAddress {
+        &self.email
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn status(&self) -> AccountStatus {
+        self.status
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status == AccountStatus::Active
+    }
+
+    /// An Invited Account accepted its Invite and may now log in.
+    pub fn activate(&mut self) -> Result<(), AccountNotInvited> {
+        if self.status != AccountStatus::Invited {
+            return Err(AccountNotInvited);
+        }
+        self.status = AccountStatus::Active;
+        Ok(())
+    }
+
+    /// Invite the Account again: an Invited one stays Invited (with a new Invite), a Removed one
+    /// becomes Invited. An Active one has nothing to be invited to.
+    pub fn reinvite(&mut self) -> Result<(), AccountAlreadyActive> {
+        if self.status == AccountStatus::Active {
+            return Err(AccountAlreadyActive);
+        }
+        self.status = AccountStatus::Invited;
+        Ok(())
+    }
+
+    pub fn remove(&mut self) {
+        self.status = AccountStatus::Removed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Account;
+    use crate::domain::access::values::{AccountStatus, Role};
+    use crate::domain::shared::values::email::EmailAddress;
+
+    fn email() -> EmailAddress {
+        EmailAddress::new("ada@example.com").unwrap()
+    }
+
+    fn invited() -> Account {
+        Account::invited_admin(email())
+    }
+
+    #[test]
+    fn an_invited_admin_activates() {
+        let mut account = invited();
+        account.activate().unwrap();
+        assert_eq!(account.status(), AccountStatus::Active);
+        assert_eq!(account.role(), Role::Admin);
+    }
+
+    #[test]
+    fn an_active_account_cannot_be_activated_again() {
+        let mut account = Account::owner(email());
+        assert!(account.activate().is_err());
+        assert_eq!(account.status(), AccountStatus::Active);
+    }
+
+    #[test]
+    fn a_removed_admin_can_be_reinvited() {
+        let mut account = invited();
+        account.activate().unwrap();
+        account.remove();
+        account.reinvite().unwrap();
+        assert_eq!(account.status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn an_invited_admin_stays_invited_when_reinvited() {
+        let mut account = invited();
+        account.reinvite().unwrap();
+        assert_eq!(account.status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn an_active_admin_cannot_be_reinvited() {
+        let mut account = invited();
+        account.activate().unwrap();
+        assert!(account.reinvite().is_err());
+        assert_eq!(account.status(), AccountStatus::Active);
+    }
+
+    #[test]
+    fn removing_makes_any_account_removed() {
+        for mut account in [invited(), Account::owner(email())] {
+            account.remove();
+            assert_eq!(account.status(), AccountStatus::Removed);
+        }
+    }
+
+    #[test]
+    fn only_active_accounts_are_active() {
+        let mut account = invited();
+        assert!(!account.is_active());
+        account.activate().unwrap();
+        assert!(account.is_active());
+        account.remove();
+        assert!(!account.is_active());
+    }
+
+    #[test]
+    fn owners_start_active_and_invited_admins_start_invited() {
+        assert!(Account::owner(email()).is_active());
+        assert_eq!(Account::owner(email()).role(), Role::Owner);
+        assert_eq!(invited().status(), AccountStatus::Invited);
+    }
+}
