@@ -319,7 +319,7 @@ async fn login_failures_match_regardless_of_case() {
     let long_ago = now - TimeDelta::hours(2);
 
     store
-        .record_login_attempt(&email("Ada@Example.com"), false, long_ago, long_ago)
+        .record_login_attempt(&email("Ada@Example.com"), long_ago, long_ago)
         .await
         .unwrap();
     for (raw, succeeded, minutes) in [
@@ -328,15 +328,18 @@ async fn login_failures_match_regardless_of_case() {
         ("ada@EXAMPLE.com", false, 1),
         ("bob@example.com", false, 1),
     ] {
-        store
+        let attempt = store
             .record_login_attempt(
                 &email(raw),
-                succeeded,
                 now - TimeDelta::minutes(minutes),
                 now - TimeDelta::minutes(15),
             )
             .await
             .unwrap();
+        if succeeded {
+            // Run as the runtime role, which may change only whether an attempt succeeded.
+            store.mark_login_attempt_succeeded(&attempt).await.unwrap();
+        }
     }
 
     let failures = store

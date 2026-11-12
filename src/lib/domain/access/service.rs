@@ -351,6 +351,13 @@ where
             return Err(LoginError::TooManyAttempts { retry_at });
         }
 
+        // Recorded as a failure before the password is checked, so every attempt still being
+        // checked counts toward the limit, however many arrive at once.
+        let attempt = self
+            .datastore
+            .record_login_attempt(req.email(), now, period_start)
+            .await?;
+
         // Check the password whether or not there is an Account to check it against, and whether
         // or not it may log in, so the time taken tells nothing about which it is.
         let account = self.datastore.find_account_by_email(req.email()).await?;
@@ -366,14 +373,17 @@ where
             _ => None,
         };
 
-        let started = match verified {
-            Some((account, hash)) => self.start_session(&account, &hash, now).await?,
-            None => None,
+        let Some((account, hash)) = verified else {
+            return Err(LoginError::InvalidCredentials);
         };
+        let tokens = self
+            .start_session(&account, &hash, now)
+            .await?
+            .ok_or(LoginError::InvalidCredentials)?;
         self.datastore
-            .record_login_attempt(req.email(), started.is_some(), now, period_start)
+            .mark_login_attempt_succeeded(&attempt)
             .await?;
-        started.ok_or(LoginError::InvalidCredentials)
+        Ok(tokens)
     }
 
     #[tracing::instrument(name = "Refresh", skip_all)]
@@ -483,7 +493,7 @@ where
 mod tests {
     use super::AccessService;
     use crate::domain::access::entities::account::Account;
-    use crate::domain::access::entities::id::{InviteId, SessionId};
+    use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
         RotateOutcome, StartSessionError, StoredRefreshToken,
@@ -553,6 +563,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     struct Attempt {
+        id: LoginAttemptId,
         succeeded: bool,
         at: DateTime<Utc>,
     }
@@ -601,6 +612,10 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn attempt_count(&self) -> usize {
+            self.state.lock().unwrap().attempts.len()
         }
 
         fn session_count(&self) -> usize {
@@ -877,15 +892,31 @@ mod tests {
         async fn record_login_attempt(
             &self,
             email: &EmailAddress,
-            succeeded: bool,
             at: DateTime<Utc>,
             prune_before: DateTime<Utc>,
-        ) -> Result<(), anyhow::Error> {
+        ) -> Result<LoginAttemptId, anyhow::Error> {
             let mut state = self.state.lock().unwrap();
             state.attempts.retain(|(_, a)| a.at >= prune_before);
-            state
-                .attempts
-                .push((email.clone(), Attempt { succeeded, at }));
+            let id = LoginAttemptId::new();
+            state.attempts.push((
+                email.clone(),
+                Attempt {
+                    id,
+                    succeeded: false,
+                    at,
+                },
+            ));
+            Ok(id)
+        }
+
+        async fn mark_login_attempt_succeeded(
+            &self,
+            id: &LoginAttemptId,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            if let Some((_, attempt)) = state.attempts.iter_mut().find(|(_, a)| &a.id == id) {
+                attempt.succeeded = true;
+            }
             Ok(())
         }
 
@@ -1021,11 +1052,13 @@ mod tests {
         }
     }
 
-    /// Hasher whose hash is `hash:<password>`, counting the checks it is asked to do.
+    /// Hasher whose hash is `hash:<password>`, counting the checks it is asked to do. A check
+    /// takes `delay`, as argon2 takes a while.
     #[derive(Debug, Clone, Default)]
     struct PlainHasher {
         verifications: Arc<AtomicUsize>,
         verifications_without_hash: Arc<AtomicUsize>,
+        delay: Option<std::time::Duration>,
     }
 
     impl PasswordHasherPort for PlainHasher {
@@ -1039,6 +1072,9 @@ mod tests {
             hash: Option<&PasswordHash>,
         ) -> Result<bool, anyhow::Error> {
             self.verifications.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
             match hash {
                 None => {
                     self.verifications_without_hash
@@ -1139,8 +1175,11 @@ mod tests {
     }
 
     fn fixture_with(sender: RecordingInviteSender) -> Fixture {
+        build_fixture(sender, PlainHasher::default())
+    }
+
+    fn build_fixture(sender: RecordingInviteSender, hasher: PlainHasher) -> Fixture {
         let datastore = InMemoryAccessDatastore::default();
-        let hasher = PlainHasher::default();
         let service = AccessService::new(
             datastore.clone(),
             hasher.clone(),
@@ -1201,6 +1240,9 @@ mod tests {
         let tokens = f.service.login(&login_request(PASSWORD)).await.unwrap();
 
         assert_eq!(tokens.access.expires_in_seconds, 900);
+        // The attempt is recorded, and as a success, so it is not a failure.
+        assert_eq!(f.datastore.attempt_count(), 1);
+        assert!(f.datastore.failure_times(&email()).is_empty());
         let stored = f.datastore.token(&tokens.refresh);
         assert_eq!(stored.account_id, account.id());
         assert!(!stored.replaced && !stored.revoked);
@@ -1305,6 +1347,31 @@ mod tests {
             other => panic!("expected TooManyAttempts, got {other:?}"),
         }
         assert_eq!(f.hasher.verifications.load(Ordering::SeqCst), checked);
+    }
+
+    #[tokio::test]
+    async fn concurrent_logins_check_at_most_the_limit_of_passwords() {
+        let hasher = PlainHasher {
+            delay: Some(std::time::Duration::from_millis(20)),
+            ..PlainHasher::default()
+        };
+        let f = build_fixture(RecordingInviteSender::default(), hasher);
+        active_owner(&f);
+
+        // A burst that arrives while the first checks are still running.
+        let mut logins = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let service = f.service.clone();
+            logins.spawn(async move { service.login(&login_request("not the password")).await });
+        }
+        let results = logins.join_all().await;
+
+        assert_eq!(f.hasher.verifications.load(Ordering::SeqCst), 5);
+        let refused = results
+            .iter()
+            .filter(|r| matches!(r, Err(LoginError::TooManyAttempts { .. })))
+            .count();
+        assert_eq!(refused, 3);
     }
 
     #[tokio::test]

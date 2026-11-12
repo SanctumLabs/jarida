@@ -1,5 +1,5 @@
 use crate::domain::access::entities::account::Account;
-use crate::domain::access::entities::id::{InviteId, SessionId};
+use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::values::{InviteToken, PasswordHash, RefreshToken};
 use crate::domain::audit::AuditEvent;
 use crate::domain::shared::ids::AccountId;
@@ -175,12 +175,21 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
 
     /// Record a login attempt for `email` (matched regardless of letter case, as in
     /// [Self::find_account_by_email]) at `at`, and forget attempts before `prune_before`.
+    ///
+    /// The attempt is stored as a failure, and stays one until
+    /// [Self::mark_login_attempt_succeeded], so an attempt whose password is still being checked
+    /// already counts toward the login limit.
     fn record_login_attempt(
         &self,
         email: &EmailAddress,
-        succeeded: bool,
         at: DateTime<Utc>,
         prune_before: DateTime<Utc>,
+    ) -> impl Future<Output = Result<LoginAttemptId, anyhow::Error>> + Send;
+
+    /// Mark a recorded login attempt as succeeded, so it no longer counts as a failure.
+    fn mark_login_attempt_succeeded(
+        &self,
+        id: &LoginAttemptId,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 
     /// When `email` (matched regardless of letter case, as in [Self::find_account_by_email])

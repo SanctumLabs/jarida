@@ -1,5 +1,5 @@
 use crate::domain::access::entities::account::Account;
-use crate::domain::access::entities::id::{InviteId, SessionId};
+use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
     RotateOutcome, StartSessionError, StoredRefreshToken,
@@ -610,10 +610,9 @@ impl AccessDatastorePort for AccessDatastore {
     async fn record_login_attempt(
         &self,
         email: &EmailAddress,
-        succeeded: bool,
         at: DateTime<Utc>,
         prune_before: DateTime<Utc>,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<LoginAttemptId, anyhow::Error> {
         sqlx::query!(
             r#"DELETE FROM login_attempts WHERE attempted_at < $1"#,
             prune_before,
@@ -622,17 +621,33 @@ impl AccessDatastorePort for AccessDatastore {
         .await
         .context("failed to prune old login attempts")?;
 
+        let id = LoginAttemptId::new();
         sqlx::query!(
             r#"INSERT INTO login_attempts (id, email, attempted_at, succeeded)
-            VALUES ($1, $2, $3, $4)"#,
-            Uuid::new_v4(),
+            VALUES ($1, $2, $3, false)"#,
+            id.as_uuid(),
             email.as_ref(),
             at,
-            succeeded,
         )
         .execute(self.client.pool())
         .await
         .context("failed to record a login attempt")?;
+        Ok(id)
+    }
+
+    #[tracing::instrument(
+        name = "Mark a login attempt succeeded in the database",
+        skip_all,
+        fields(login_attempt_id = %id.as_uuid())
+    )]
+    async fn mark_login_attempt_succeeded(&self, id: &LoginAttemptId) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"UPDATE login_attempts SET succeeded = true WHERE id = $1"#,
+            id.as_uuid(),
+        )
+        .execute(self.client.pool())
+        .await
+        .with_context(|| format!("failed to mark login attempt {} succeeded", id.as_uuid()))?;
         Ok(())
     }
 

@@ -2,7 +2,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use thiserror::Error;
 
 /// How many failed logins an Email Address can have within a rolling period before further
-/// attempts are refused, so nobody can guess a password by trying over and over.
+/// attempts are refused, so nobody can guess a password by trying over and over. An attempt
+/// whose password is still being checked counts as a failure until it succeeds, so a burst of
+/// simultaneous attempts gets no more guesses than the same attempts one after another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoginRateLimit {
     failures: usize,

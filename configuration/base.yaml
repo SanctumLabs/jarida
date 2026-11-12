@@ -30,6 +30,8 @@ password_hashing:
   memory_cost: 65536
   time_cost: 3
   parallelism: 4
+  # At most this many hashes and checks run at once; each holds memory_cost KiB while it runs.
+  max_concurrent: 4
 
 redis:
   url: "redis://127.0.0.1:6379"

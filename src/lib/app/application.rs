@@ -151,7 +151,12 @@ pub fn access_service(
     )?;
     Ok(AccessService::new(
         AccessDatastore::new(postgres),
-        Argon2PasswordHasher::new(hashing.memory_cost, hashing.time_cost, hashing.parallelism)?,
+        Argon2PasswordHasher::new(
+            hashing.memory_cost,
+            hashing.time_cost,
+            hashing.parallelism,
+            hashing.max_concurrent()?,
+        )?,
         JwtAccessTokens::new(auth.validated_secret()?, auth.access_token_lifetime()?),
         invites,
         LoginRateLimit::new(
