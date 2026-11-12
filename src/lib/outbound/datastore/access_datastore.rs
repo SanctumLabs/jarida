@@ -2,7 +2,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, SessionId};
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, StoredRefreshToken,
+    RotateOutcome, StartSessionError, StoredRefreshToken,
 };
 use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken, Role};
 use crate::domain::audit::AuditEvent;
@@ -33,6 +33,10 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 /// `FOR NO KEY UPDATE`: it excludes every other writer of the row as `FOR UPDATE` does, but not
 /// the `FOR KEY SHARE` lock that inserting a row that references the Account (an Audit Event
 /// naming it as Actor, an Invite it sent) takes, which would otherwise deadlock with it.
+///
+/// Starting a Session locks the Account and its password Credential `FOR SHARE` while it checks
+/// them, so it waits for, and is waited for by, a password reset or a removal of the Account,
+/// which lock the Account `FOR NO KEY UPDATE` first.
 #[derive(Debug, Clone)]
 pub struct AccessDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -529,6 +533,8 @@ impl AccessDatastorePort for AccessDatastore {
         .with_context(|| format!("failed to mark invite {} used", invite.as_uuid()))?;
         Self::save_password(&mut tx, &account.id(), hash).await?;
         Self::update_account(&mut tx, account).await?;
+        // An Account invited again after a removal starts with no Session from before.
+        Self::revoke_account_sessions(&mut tx, &account.id()).await?;
 
         tx.commit()
             .await
@@ -562,6 +568,10 @@ impl AccessDatastorePort for AccessDatastore {
             tracing::debug!("refused to remove the last active owner");
             return Err(RemoveAccountStoreError::LastOwner);
         }
+        // An Admin is not among the Owners locked above. Locking the Account makes a concurrent
+        // login wait, so its Session is either started before this, and revoked below, or
+        // refused after it.
+        Self::lock_account(&mut tx, &account.id()).await?;
 
         audit::record(&mut tx, event).await?;
         Self::update_account(&mut tx, account).await?;
@@ -584,6 +594,9 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
         let mut tx = self.begin().await?;
+        // Makes a concurrent login wait, so its Session is either started before this, and
+        // revoked below, or refused after it for checking the old password.
+        Self::lock_account(&mut tx, id).await?;
         audit::record(&mut tx, event).await?;
         Self::save_password(&mut tx, id, hash).await?;
         Self::revoke_account_sessions(&mut tx, id).await?;
@@ -652,12 +665,32 @@ impl AccessDatastorePort for AccessDatastore {
     async fn start_session(
         &self,
         account_id: &AccountId,
+        verified: &PasswordHash,
         session_id: &SessionId,
         refresh_token: &RefreshToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), StartSessionError> {
         let mut tx = self.begin().await?;
+
+        // A reset or removal that commits while this waits for the locks changes the rows it
+        // waited on, and Postgres checks the conditions again against the committed rows.
+        let still_valid = sqlx::query_scalar!(
+            r#"SELECT a.id FROM accounts a
+            JOIN credentials c ON c.account_id = a.id AND c.kind = 'password'
+            WHERE a.id = $1 AND a.status = 'active' AND c.password_hash = $2
+            FOR SHARE OF a, c"#,
+            account_id.as_uuid(),
+            verified.as_ref(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock account {}", account_id.as_uuid()))?;
+        if still_valid.is_none() {
+            tracing::debug!("account is no longer active or its password changed");
+            return Err(StartSessionError::NoLongerValid);
+        }
+
         audit::record(&mut tx, event).await?;
         sqlx::query!(
             r#"INSERT INTO sessions (id, account_id) VALUES ($1, $2)"#,

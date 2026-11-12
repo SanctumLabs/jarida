@@ -46,6 +46,17 @@ pub enum AcceptInviteStoreError {
 }
 
 #[derive(Debug, Error)]
+pub enum StartSessionError {
+    /// By the time of the write the Account was no longer Active, or its password was no longer
+    /// the one the login verified.
+    #[error("the login is no longer valid")]
+    NoLongerValid,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
 pub enum RemoveAccountStoreError {
     /// No other Active Owner would remain.
     #[error("the last active owner cannot be removed")]
@@ -123,8 +134,9 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<Option<(InviteId, Account)>, anyhow::Error>> + Send;
 
-    /// Mark the Invite used, store the password Credential and store the Account (Active). The
-    /// Invite MUST be marked used only if it is still usable, atomically with the rest.
+    /// Mark the Invite used, store the password Credential, store the Account (Active) and revoke
+    /// any Session it still has from before. The Invite MUST be marked used only if it is still
+    /// usable, atomically with the rest.
     ///
     /// # Errors
     ///
@@ -138,7 +150,9 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<(), AcceptInviteStoreError>> + Send;
 
     /// Store `account` (Removed) and revoke its Sessions and Invites. MUST lock all Active Owner
-    /// rows and refuse if no other Active Owner would remain.
+    /// rows and refuse if no other Active Owner would remain. MUST also lock the Account so that
+    /// it excludes a concurrent [Self::start_session]: a Session is either started before the
+    /// removal, and revoked by it, or refused after it.
     ///
     /// # Errors
     ///
@@ -149,7 +163,9 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), RemoveAccountStoreError>> + Send;
 
-    /// Replace the Account's password Credential and revoke every one of its Sessions.
+    /// Replace the Account's password Credential and revoke every one of its Sessions. MUST lock
+    /// the Account so that it excludes a concurrent [Self::start_session], as
+    /// [Self::remove_account] does.
     fn set_password(
         &self,
         id: &AccountId,
@@ -175,15 +191,27 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         since: DateTime<Utc>,
     ) -> impl Future<Output = Result<Vec<DateTime<Utc>>, anyhow::Error>> + Send;
 
-    /// Store a new Session for the Account, with its first Refresh Token.
+    /// Store a new Session for the Account, with its first Refresh Token, for a login that
+    /// verified the password against `verified`.
+    ///
+    /// MUST, in the same transaction and under locks that [Self::set_password] and
+    /// [Self::remove_account] wait for, check that the Account is still Active and that its
+    /// password hash is still `verified`, and write nothing otherwise. So a Session never starts
+    /// after a password reset or a removal that the login raced with.
+    ///
+    /// # Errors
+    ///
+    /// - [StartSessionError::NoLongerValid] if the Account is no longer Active or its password
+    ///   changed.
     fn start_session(
         &self,
         account_id: &AccountId,
+        verified: &PasswordHash,
         session_id: &SessionId,
         refresh_token: &RefreshToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+    ) -> impl Future<Output = Result<(), StartSessionError>> + Send;
 
     fn find_refresh_token(
         &self,

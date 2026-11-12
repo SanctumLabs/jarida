@@ -8,7 +8,7 @@ use jarida_lib::domain::access::entities::account::Account;
 use jarida_lib::domain::access::entities::id::SessionId;
 use jarida_lib::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome,
+    RotateOutcome, StartSessionError,
 };
 use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
@@ -110,12 +110,18 @@ async fn accept(store: &AccessDatastore, token: &InviteToken) -> Account {
     account
 }
 
-async fn start_session(store: &AccessDatastore, account: &Account) -> (SessionId, RefreshToken) {
+/// Starts a Session for `account` as a login that verified `hash` would.
+async fn try_start_session(
+    store: &AccessDatastore,
+    account: &Account,
+    verified: &PasswordHash,
+) -> Result<(SessionId, RefreshToken), StartSessionError> {
     let session_id = SessionId::new();
     let token = RefreshToken::generate();
     store
         .start_session(
             &account.id(),
+            verified,
             &session_id,
             &token,
             Utc::now() + TimeDelta::days(7),
@@ -125,9 +131,20 @@ async fn start_session(store: &AccessDatastore, account: &Account) -> (SessionId
                 Resource::session(&session_id.as_uuid()),
             ),
         )
+        .await?;
+    Ok((session_id, token))
+}
+
+/// Starts a Session for `account`, which has a password, as a login with that password would.
+async fn start_session(store: &AccessDatastore, account: &Account) -> (SessionId, RefreshToken) {
+    let hash = store
+        .find_password_hash(&account.id())
         .await
-        .expect("Failed to start a session");
-    (session_id, token)
+        .unwrap()
+        .expect("the account should have a password");
+    try_start_session(store, account, &hash)
+        .await
+        .expect("Failed to start a session")
 }
 
 async fn count(pool: &PgPool, sql: &str) -> i64 {
@@ -883,4 +900,178 @@ async fn accounts_are_listed_and_found_by_id() {
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn a_session_is_not_started_with_a_stale_hash_or_for_a_removed_account() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    // The password was reset after the login read the hash it verified.
+    store
+        .set_password(
+            &owner.id(),
+            &hash("reset"),
+            &event(cli(), AuditAction::PasswordReset, &owner),
+        )
+        .await
+        .unwrap();
+    // The Admin was removed after the login read their hash.
+    let (_, token) = invite(&store, &owner, "ada@example.com").await;
+    let mut admin = accept(&store, &token).await;
+    admin.remove();
+    store
+        .remove_account(
+            &admin,
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::AccountRemoved,
+                &admin,
+            ),
+        )
+        .await
+        .unwrap();
+    let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
+
+    for (account, verified) in [(&owner, hash("owner")), (&admin, hash("admin"))] {
+        let result = try_start_session(&store, account, &verified).await;
+
+        assert_matches!(
+            result,
+            Err(StartSessionError::NoLongerValid),
+            "{}",
+            account.email()
+        );
+    }
+    assert_eq!(count(&db.pool(), "SELECT count(*) FROM sessions").await, 0);
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM refresh_tokens").await,
+        0
+    );
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM audit_events").await,
+        events
+    );
+}
+
+#[tokio::test]
+async fn accepting_an_invite_revokes_any_session_of_the_account() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (admin, token) = invite(&store, &owner, "ada@example.com").await;
+    // A Session left over from before the Account was removed and invited again.
+    let leftover = Uuid::new_v4();
+    sqlx::query("INSERT INTO sessions (id, account_id) VALUES ($1, $2)")
+        .bind(leftover)
+        .bind(admin.id().as_uuid())
+        .execute(&db.pool())
+        .await
+        .unwrap();
+
+    accept(&store, &token).await;
+
+    assert_eq!(
+        store
+            .find_live_session_account(&SessionId::from(leftover))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_session_waits_for_a_concurrent_reset_and_is_then_refused() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    // A password reset in progress: it locked the Account and changed the hash, uncommitted.
+    let mut reset = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(owner.id().as_uuid())
+        .execute(&mut *reset)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE credentials SET password_hash = $2 WHERE account_id = $1")
+        .bind(owner.id().as_uuid())
+        .bind(hash("reset").as_ref())
+        .execute(&mut *reset)
+        .await
+        .unwrap();
+
+    // A login that verified the old password.
+    let login = {
+        let (store, owner) = (store.clone(), owner.clone());
+        tokio::spawn(async move { try_start_session(&store, &owner, &hash("owner")).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!login.is_finished(), "the login should wait for the reset");
+    reset.commit().await.unwrap();
+
+    assert_matches!(login.await.unwrap(), Err(StartSessionError::NoLongerValid));
+    assert_eq!(count(&db.pool(), "SELECT count(*) FROM sessions").await, 0);
+}
+
+#[tokio::test]
+async fn a_reset_or_removal_waits_for_a_starting_session_and_then_revokes_it() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (_, token) = invite(&store, &owner, "ada@example.com").await;
+    let admin = accept(&store, &token).await;
+
+    for remove in [false, true] {
+        // A Session being started: the Account and Credential are locked as start_session
+        // locks them, and the Session is stored, uncommitted.
+        let mut login = db.pool().begin().await.unwrap();
+        sqlx::query(
+            "SELECT a.id FROM accounts a JOIN credentials c ON c.account_id = a.id
+             WHERE a.id = $1 FOR SHARE OF a, c",
+        )
+        .bind(admin.id().as_uuid())
+        .execute(&mut *login)
+        .await
+        .unwrap();
+        let session_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO sessions (id, account_id) VALUES ($1, $2)")
+            .bind(session_id)
+            .bind(admin.id().as_uuid())
+            .execute(&mut *login)
+            .await
+            .unwrap();
+
+        let write = {
+            let (store, owner, mut admin) = (store.clone(), owner.clone(), admin.clone());
+            tokio::spawn(async move {
+                if remove {
+                    admin.remove();
+                    let removed = event(
+                        Actor::Account(owner.id()),
+                        AuditAction::AccountRemoved,
+                        &admin,
+                    );
+                    store.remove_account(&admin, &removed).await.unwrap();
+                } else {
+                    let reset = event(cli(), AuditAction::PasswordReset, &admin);
+                    store
+                        .set_password(&admin.id(), &hash("reset"), &reset)
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!write.is_finished(), "remove = {remove}: should wait");
+        login.commit().await.unwrap();
+        write.await.unwrap();
+
+        assert_eq!(
+            store
+                .find_live_session_account(&SessionId::from(session_id))
+                .await
+                .unwrap(),
+            None,
+            "remove = {remove}"
+        );
+    }
 }

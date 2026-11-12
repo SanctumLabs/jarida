@@ -7,7 +7,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::SessionId;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome,
+    RotateOutcome, StartSessionError,
 };
 use crate::domain::access::ports::access_tokens::AccessTokensPort;
 use crate::domain::access::ports::admin_service::AdminServicePort;
@@ -26,12 +26,13 @@ use crate::domain::access::ports::dto::login_request::{
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::values::{
-    AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, RefreshToken, RefreshTokenLifetime,
+    AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, PasswordHash, RefreshToken,
+    RefreshTokenLifetime,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 /// Canonical implementation of the [AuthenticationServicePort] and [AdminServicePort] ports,
 /// through which the access domain is consumed.
@@ -93,6 +94,45 @@ where
         )
         .with_detail("reason", "refresh_token_reuse");
         self.datastore.revoke_session(session_id, &event).await
+    }
+
+    /// Start a Session for `account`, whose password a login just checked against `verified`.
+    /// `None` when the Account was removed or its password reset since the check: the datastore
+    /// refuses the Session then, so a login that raced either never outlives it.
+    async fn start_session(
+        &self,
+        account: &Account,
+        verified: &PasswordHash,
+        now: DateTime<Utc>,
+    ) -> Result<Option<IssuedTokens>, anyhow::Error> {
+        let session_id = SessionId::new();
+        let refresh = RefreshToken::generate();
+        let event = AuditEvent::now(
+            Actor::Account(account.id()),
+            AuditAction::SessionStarted,
+            Resource::session(&session_id.as_uuid()),
+        );
+        match self
+            .datastore
+            .start_session(
+                &account.id(),
+                verified,
+                &session_id,
+                &refresh,
+                self.refresh_lifetime.expires_at(&now),
+                &event,
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(StartSessionError::NoLongerValid) => {
+                tracing::debug!("the account was removed or its password reset during the login");
+                return Ok(None);
+            }
+            Err(StartSessionError::Unknown(e)) => return Err(e),
+        }
+        let access = self.tokens.issue(&account.id(), &session_id, now)?;
+        Ok(Some(IssuedTokens { access, refresh }))
     }
 
     /// Commit the new Invite for `account`, then send it. Every path that invites goes through
@@ -319,33 +359,21 @@ where
             None => None,
         };
         let password_matches = self.hasher.verify(req.password(), hash.as_ref()).await?;
-        let account = account.filter(|account| password_matches && account.is_active());
-
-        self.datastore
-            .record_login_attempt(req.email(), account.is_some(), now, period_start)
-            .await?;
-        let Some(account) = account else {
-            return Err(LoginError::InvalidCredentials);
+        let verified = match (account, hash) {
+            (Some(account), Some(hash)) if password_matches && account.is_active() => {
+                Some((account, hash))
+            }
+            _ => None,
         };
 
-        let session_id = SessionId::new();
-        let refresh = RefreshToken::generate();
-        let event = AuditEvent::now(
-            Actor::Account(account.id()),
-            AuditAction::SessionStarted,
-            Resource::session(&session_id.as_uuid()),
-        );
+        let started = match verified {
+            Some((account, hash)) => self.start_session(&account, &hash, now).await?,
+            None => None,
+        };
         self.datastore
-            .start_session(
-                &account.id(),
-                &session_id,
-                &refresh,
-                self.refresh_lifetime.expires_at(&now),
-                &event,
-            )
+            .record_login_attempt(req.email(), started.is_some(), now, period_start)
             .await?;
-        let access = self.tokens.issue(&account.id(), &session_id, now)?;
-        Ok(IssuedTokens { access, refresh })
+        started.ok_or(LoginError::InvalidCredentials)
     }
 
     #[tracing::instrument(name = "Refresh", skip_all)]
@@ -458,7 +486,7 @@ mod tests {
     use crate::domain::access::entities::id::{InviteId, SessionId};
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-        RotateOutcome, StoredRefreshToken,
+        RotateOutcome, StartSessionError, StoredRefreshToken,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -529,6 +557,14 @@ mod tests {
         at: DateTime<Utc>,
     }
 
+    /// A concurrent write that lands right after login reads the password hash, while the
+    /// password is being checked.
+    #[derive(Debug, Clone)]
+    enum Interleaved {
+        ResetPassword(PasswordHash),
+        Remove,
+    }
+
     #[derive(Debug, Default)]
     struct State {
         accounts: Vec<Account>,
@@ -538,6 +574,7 @@ mod tests {
         tokens: Vec<StoredToken>,
         attempts: Vec<(EmailAddress, Attempt)>,
         audit: Vec<AuditEvent>,
+        after_password_read: Option<Interleaved>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -564,6 +601,16 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn session_count(&self) -> usize {
+            self.state.lock().unwrap().sessions.len()
+        }
+
+        /// The next read of a password hash is followed by `write`, as if it committed
+        /// concurrently.
+        fn after_next_password_read(&self, write: Interleaved) {
+            self.state.lock().unwrap().after_password_read = Some(write);
         }
 
         fn accounts(&self) -> Vec<Account> {
@@ -674,12 +721,27 @@ mod tests {
             &self,
             id: &AccountId,
         ) -> Result<Option<PasswordHash>, anyhow::Error> {
-            let state = self.state.lock().unwrap();
-            Ok(state
+            let mut state = self.state.lock().unwrap();
+            let hash = state
                 .hashes
                 .iter()
                 .find(|(a, _)| a == id)
-                .map(|(_, h)| h.clone()))
+                .map(|(_, h)| h.clone());
+            match state.after_password_read.take() {
+                Some(Interleaved::ResetPassword(new)) => {
+                    state.hashes.retain(|(a, _)| a != id);
+                    state.hashes.push((*id, new));
+                    Self::revoke_account_sessions(&mut state, id);
+                }
+                Some(Interleaved::Remove) => {
+                    if let Some(account) = state.accounts.iter_mut().find(|a| &a.id() == id) {
+                        account.remove();
+                    }
+                    Self::revoke_account_sessions(&mut state, id);
+                }
+                None => {}
+            }
+            Ok(hash)
         }
 
         async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
@@ -773,6 +835,7 @@ mod tests {
             state.hashes.retain(|(a, _)| a != &account.id());
             state.hashes.push((account.id(), hash.clone()));
             Self::store_account(&mut state, account);
+            Self::revoke_account_sessions(&mut state, &account.id());
             state.audit.push(event.clone());
             Ok(())
         }
@@ -843,12 +906,24 @@ mod tests {
         async fn start_session(
             &self,
             account_id: &AccountId,
+            verified: &PasswordHash,
             session_id: &SessionId,
             refresh_token: &RefreshToken,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
-        ) -> Result<(), anyhow::Error> {
+        ) -> Result<(), StartSessionError> {
             let mut state = self.state.lock().unwrap();
+            let active = state
+                .accounts
+                .iter()
+                .any(|a| &a.id() == account_id && a.is_active());
+            let current = state
+                .hashes
+                .iter()
+                .any(|(a, h)| a == account_id && h == verified);
+            if !(active && current) {
+                return Err(StartSessionError::NoLongerValid);
+            }
             state.sessions.push((
                 *session_id,
                 StoredSession {
@@ -1187,6 +1262,26 @@ mod tests {
             );
             assert_eq!(f.datastore.failure_times(&email()).len(), 1);
             assert!(f.datastore.audit().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_or_removal_during_login_starts_no_session() {
+        for write in [
+            Interleaved::ResetPassword(PasswordHash::new("hash:a brand new password".into())),
+            Interleaved::Remove,
+        ] {
+            let f = fixture();
+            active_owner(&f);
+            // It lands after login read the hash, while the old password is being checked.
+            f.datastore.after_next_password_read(write.clone());
+
+            let result = f.service.login(&login_request(PASSWORD)).await;
+
+            assert_matches!(result, Err(LoginError::InvalidCredentials), "{write:?}");
+            assert_eq!(f.datastore.session_count(), 0, "{write:?}");
+            assert!(f.datastore.audit().is_empty(), "{write:?}");
+            assert_eq!(f.datastore.failure_times(&email()).len(), 1, "{write:?}");
         }
     }
 

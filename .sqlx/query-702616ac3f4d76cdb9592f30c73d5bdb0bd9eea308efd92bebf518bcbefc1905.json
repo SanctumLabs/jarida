@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id FROM accounts a\n            JOIN credentials c ON c.account_id = a.id AND c.kind = 'password'\n            WHERE a.id = $1 AND a.status = 'active' AND c.password_hash = $2\n            FOR SHARE OF a, c",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "accounts",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "702616ac3f4d76cdb9592f30c73d5bdb0bd9eea308efd92bebf518bcbefc1905"
+}
