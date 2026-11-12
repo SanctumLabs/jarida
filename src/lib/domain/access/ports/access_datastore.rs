@@ -157,7 +157,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 
-    /// Record a login attempt for `email` at `at`, and forget attempts before `prune_before`.
+    /// Record a login attempt for `email` (matched regardless of letter case, as in
+    /// [Self::find_account_by_email]) at `at`, and forget attempts before `prune_before`.
     fn record_login_attempt(
         &self,
         email: &EmailAddress,
@@ -166,7 +167,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         prune_before: DateTime<Utc>,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 
-    /// When `email` failed to log in since `since`, oldest first.
+    /// When `email` (matched regardless of letter case, as in [Self::find_account_by_email])
+    /// failed to log in since `since`, oldest first.
     fn find_login_failures(
         &self,
         email: &EmailAddress,

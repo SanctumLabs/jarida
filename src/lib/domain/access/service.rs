@@ -946,6 +946,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failures_count_across_letter_case_variants() {
+        let f = fixture();
+        active_owner(&f);
+        let variants = [
+            "Ada@Example.com",
+            "ada@example.com",
+            "ADA@EXAMPLE.COM",
+            "aDa@example.com",
+            "ada@EXAMPLE.com",
+        ];
+        for variant in variants {
+            let req = LoginRequest::new(
+                EmailAddress::new(variant).unwrap(),
+                password("wrong password!"),
+            );
+            assert_matches!(
+                f.service.login(&req).await,
+                Err(LoginError::InvalidCredentials)
+            );
+        }
+        let checked = f.hasher.verifications.load(Ordering::SeqCst);
+
+        let sixth = LoginRequest::new(
+            EmailAddress::new("aDA@example.COM").unwrap(),
+            password(PASSWORD),
+        );
+        let result = f.service.login(&sixth).await;
+
+        assert_matches!(result, Err(LoginError::TooManyAttempts { .. }));
+        assert_eq!(f.hasher.verifications.load(Ordering::SeqCst), checked);
+    }
+
+    #[tokio::test]
     async fn refresh_rotates_the_token() {
         let f = fixture();
         let (account, first) = logged_in(&f).await;
