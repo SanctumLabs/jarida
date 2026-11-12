@@ -74,12 +74,14 @@ impl Account {
     }
 
     /// Invite the Account again: an Invited one stays Invited (with a new Invite), a Removed one
-    /// becomes Invited. An Active one has nothing to be invited to.
+    /// becomes Invited. Invitations are for Admins, so the Account comes back as an Admin, even
+    /// if it was an Owner. An Active one has nothing to be invited to.
     pub fn reinvite(&mut self) -> Result<(), AccountAlreadyActive> {
         if self.status == AccountStatus::Active {
             return Err(AccountAlreadyActive);
         }
         self.status = AccountStatus::Invited;
+        self.role = Role::Admin;
         Ok(())
     }
 
@@ -124,6 +126,15 @@ mod tests {
         account.remove();
         account.reinvite().unwrap();
         assert_eq!(account.status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn reinviting_a_removed_owner_makes_them_an_invited_admin() {
+        let mut account = Account::owner(email());
+        account.remove();
+        account.reinvite().unwrap();
+        assert_eq!(account.status(), AccountStatus::Invited);
+        assert_eq!(account.role(), Role::Admin);
     }
 
     #[test]

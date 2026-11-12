@@ -187,9 +187,9 @@ where
                 AccountStatus::Invited => (account, AuditAction::InviteResent),
                 AccountStatus::Removed => {
                     let mut account = account;
-                    account
-                        .reinvite()
-                        .map_err(|_| InviteAdminError::AlreadyActive)?;
+                    account.reinvite().map_err(|e| {
+                        anyhow::Error::new(e).context("reinviting a removed account failed")
+                    })?;
                     (account, AuditAction::AccountInvited)
                 }
             },
@@ -1696,6 +1696,37 @@ mod tests {
             AuditAction::AccountInvited
         );
         assert_ok!(f.service.accept_invite(&accept(&last_token(&f))).await);
+    }
+
+    #[tokio::test]
+    async fn inviting_a_removed_owner_reinvites_them_as_an_admin() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let removed_owner = Account::restore(
+            AccountId::new(),
+            invitee(),
+            Role::Owner,
+            AccountStatus::Removed,
+        );
+        f.datastore.with_account(&removed_owner, None);
+
+        let again = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        assert_eq!(again.id(), removed_owner.id());
+        assert_eq!(again.status(), AccountStatus::Invited);
+        assert_eq!(again.role(), Role::Admin);
+        f.service
+            .accept_invite(&accept(&last_token(&f)))
+            .await
+            .unwrap();
+        let stored = f
+            .datastore
+            .find_account(&removed_owner.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status(), AccountStatus::Active);
+        assert_eq!(stored.role(), Role::Admin);
     }
 
     #[tokio::test]
