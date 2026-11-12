@@ -33,3 +33,7 @@ db.migrate.add: tools.check.slqxcli ## Adds a new migration. e.g make db.migrate
 db.migrate.run: tools.check.slqxcli ## Runs migration. e.g make db.migrate.run DATABASE_URL=<database-ur>, DATABASE_URL is defaulted
 	@echo "Running migration"
 	sqlx migrate run --database-url $(DATABASE_URL)
+
+.PHONY: db.audit.unmatched
+db.audit.unmatched: ## Lists Change Records with no Audit Event in the same transaction. Run as the owner role, e.g. make db.audit.unmatched DATABASE_URL=<database-url>
+	psql "$(DATABASE_URL)" -f scripts/database/audit/unmatched_changes.sql
