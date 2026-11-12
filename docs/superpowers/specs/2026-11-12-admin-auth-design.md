@@ -196,7 +196,7 @@ Grants, written in migrations:
 
 - Business tables (`subscribers`, `subscriptions`, `subscription_tokens`, `accounts`, `credentials`, `invites`, `refresh_tokens`, `login_attempts`): only the privileges the code uses (`SELECT`, `INSERT`, `UPDATE`, plus `DELETE` where a flow deletes, such as pruning `login_attempts`).
 - `audit_events`: `INSERT` and `SELECT` only. No `UPDATE`, `DELETE` or `TRUNCATE`.
-- `change_records`: nothing. The runtime role can neither read nor write it. Rows are written only by `record_change()`, which is `SECURITY DEFINER`, owned by the owner role, with `SET search_path = pg_catalog, public`. So the app cannot forge Change Records either.
+- `change_records`: nothing. The runtime role can neither read nor write it. Rows are written only by `record_change()`, which is `SECURITY DEFINER`, owned by the owner role, with `SET search_path = pg_catalog, pg_temp` and schema-qualified relations (so a temp table of the runtime role cannot capture the insert), and `EXECUTE` revoked from `PUBLIC` (so the runtime role cannot attach it to its own tables). So the app cannot forge Change Records either.
 - No `ALTER DEFAULT PRIVILEGES`. A new table is inaccessible to the app until its migration grants access explicitly, which fails loudly in the integration tests rather than quietly over-granting.
 
 Who creates the runtime role: roles are cluster-wide and have passwords, so a migration does not create it. It is created by provisioning: the compose init script, the CI and testcontainers setup, and, in production, whoever provisions the database. Migrations only `GRANT` to it, and the first migration of this project grants on the existing tables as well.
