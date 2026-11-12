@@ -18,7 +18,6 @@ use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use actix_web::{App, HttpServer, dev::Server, web};
-use chrono::TimeDelta;
 use std::net::TcpListener;
 use std::time::Duration;
 use tracing_actix_web::TracingLogger;
@@ -69,13 +68,13 @@ impl Application {
 ///
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
-/// * `configuration`: Settings for the database the datastores connect to and the email provider.
+/// * `configuration`: Settings for the database the datastores connect to, the email provider and
+///   the access service (see [`access_service`]).
 fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
     let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
-    let access_datastore = AccessDatastore::new(postgres_client);
     let email_sender = email_sender(
         &configuration.email,
         &configuration.application.base_url,
@@ -100,26 +99,9 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
         confirmation_request_limit,
     ));
 
-    let auth = &configuration.auth;
-    let hashing = &configuration.password_hashing;
-    let access_service = web::Data::new(AccessService::new(
-        access_datastore,
-        Argon2PasswordHasher::new(hashing.memory_cost, hashing.time_cost, hashing.parallelism)
-            .map_err(std::io::Error::other)?,
-        JwtAccessTokens::new(
-            auth.validated_secret().map_err(std::io::Error::other)?,
-            TimeDelta::minutes(i64::from(auth.expiration_in_minutes)),
-        ),
-        email_sender.clone(),
-        LoginRateLimit::new(
-            auth.login_failures_per_period,
-            auth.login_failure_period_minutes,
-        )
-        .map_err(std::io::Error::other)?,
-        InviteExpiry::from_hours(auth.invite_expiry_hours).map_err(std::io::Error::other)?,
-        RefreshTokenLifetime::from_days(auth.refresh_expiration_in_days)
-            .map_err(std::io::Error::other)?,
-    ));
+    let access_service = web::Data::new(
+        access_service(configuration, postgres_client).map_err(std::io::Error::other)?,
+    );
 
     // let openapi = ApiDoc::openapi();
 
@@ -144,6 +126,41 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     .run();
 
     Ok(server)
+}
+
+/// The access service the server and the command line share: Accounts, Sessions and Invites
+/// stored through `postgres`, passwords hashed with argon2id, Access Tokens signed with
+/// `auth.secret_key`, and Invites sent by the configured `email.provider`.
+///
+/// # Errors
+/// Returns an error if `auth.secret_key` is shorter than 32 bytes,
+/// `auth.expiration_in_minutes` is 0, or any other `auth`, `password_hashing` or `email` setting
+/// is out of range.
+pub fn access_service(
+    configuration: &Settings,
+    postgres: PostgresClient,
+) -> anyhow::Result<
+    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, EmailSender>,
+> {
+    let auth = &configuration.auth;
+    let hashing = &configuration.password_hashing;
+    let invites = email_sender(
+        &configuration.email,
+        &configuration.application.base_url,
+        &auth.invite_url,
+    )?;
+    Ok(AccessService::new(
+        AccessDatastore::new(postgres),
+        Argon2PasswordHasher::new(hashing.memory_cost, hashing.time_cost, hashing.parallelism)?,
+        JwtAccessTokens::new(auth.validated_secret()?, auth.access_token_lifetime()?),
+        invites,
+        LoginRateLimit::new(
+            auth.login_failures_per_period,
+            auth.login_failure_period_minutes,
+        )?,
+        InviteExpiry::from_hours(auth.invite_expiry_hours)?,
+        RefreshTokenLifetime::from_days(auth.refresh_expiration_in_days)?,
+    ))
 }
 
 /// Builds the [`EmailSender`] for the configured `email.provider`.

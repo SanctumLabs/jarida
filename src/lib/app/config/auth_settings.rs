@@ -1,4 +1,5 @@
 use anyhow::bail;
+use chrono::TimeDelta;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
@@ -38,6 +39,15 @@ impl AuthSettings {
         }
         Ok(self.secret_key.clone())
     }
+
+    /// Returns the Access Token lifetime, or an error when it is under a minute: a lifetime of
+    /// 0 would issue Access Tokens that have already expired.
+    pub fn access_token_lifetime(&self) -> anyhow::Result<TimeDelta> {
+        if self.expiration_in_minutes < 1 {
+            bail!("auth.expiration_in_minutes must be at least 1");
+        }
+        Ok(TimeDelta::minutes(i64::from(self.expiration_in_minutes)))
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +72,28 @@ mod tests {
             .validated_secret()
             .unwrap_err();
         assert_eq!(err.to_string(), "auth.secret_key must be at least 32 bytes");
+    }
+
+    #[test]
+    fn an_access_token_lifetime_of_0_minutes_is_refused() {
+        let mut settings = settings_with_secret(&"a".repeat(32));
+        settings.expiration_in_minutes = 0;
+
+        let err = settings.access_token_lifetime().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth.expiration_in_minutes must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_access_token_lifetime_is_in_minutes() {
+        let settings = settings_with_secret(&"a".repeat(32));
+
+        assert_eq!(
+            settings.access_token_lifetime().unwrap(),
+            TimeDelta::minutes(15)
+        );
     }
 
     #[test]
