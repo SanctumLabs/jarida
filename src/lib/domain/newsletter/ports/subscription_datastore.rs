@@ -1,3 +1,4 @@
+use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
@@ -15,6 +16,9 @@ use chrono::{DateTime, Utc};
 /// Confirmation Requests ever sent to a Subscriber only grows. The writes below take that number
 /// as the caller last read it (`expected_requests`): the caller decided from what it read that
 /// the write is allowed, so the writes MUST check, atomically with writing, that it is unchanged.
+/// They check the latest Subscription the caller read the same way, because the caller reads the
+/// latest Subscription and the count in separate steps: a concurrent Subscribe can commit between
+/// them, so the count alone can match a state the caller never saw.
 /// Concurrent writes for one Subscriber are serialised.
 pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     /// Asynchronously find the Subscriber with `email`, if any.
@@ -44,12 +48,14 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - MUST return [SubscribeError::ChangedConcurrently] if a different Subscriber with the same
-    ///   Email Address already exists, or if the Subscriber has been sent other than
-    ///   `expected_requests` Confirmation Requests. Nothing is persisted in either case.
+    ///   Email Address already exists, if the Subscriber's latest Subscription by Subscribed At is
+    ///   not `expected_latest` (`None`: they have none), or if the Subscriber has been sent other
+    ///   than `expected_requests` Confirmation Requests. Nothing is persisted in any of these cases.
     fn insert_subscription(
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
+        expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
