@@ -50,13 +50,23 @@ async fn an_insert_that_saw_a_stale_latest_subscription_is_refused() {
     let winner = Subscription::pending(expired.subscriber().clone());
     assert_ok!(
         store
-            .insert_subscription(&winner, &ConfirmationToken::generate(), Some(expired.id()), 1)
+            .insert_subscription(
+                &winner,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                1
+            )
             .await
     );
 
     let loser = Subscription::pending(expired.subscriber().clone());
     let stale = store
-        .insert_subscription(&loser, &ConfirmationToken::generate(), Some(expired.id()), 2)
+        .insert_subscription(
+            &loser,
+            &ConfirmationToken::generate(),
+            Some(expired.id()),
+            2,
+        )
         .await;
 
     assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));

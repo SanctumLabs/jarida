@@ -763,11 +763,21 @@ mod tests {
 
         assert_ok!(
             datastore
-                .insert_subscription(&first, &ConfirmationToken::generate(), Some(expired.id()), 1)
+                .insert_subscription(
+                    &first,
+                    &ConfirmationToken::generate(),
+                    Some(expired.id()),
+                    1
+                )
                 .await
         );
         let stale = datastore
-            .insert_subscription(&second, &ConfirmationToken::generate(), Some(expired.id()), 1)
+            .insert_subscription(
+                &second,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                1,
+            )
             .await;
 
         assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
@@ -789,13 +799,23 @@ mod tests {
         let loser = Subscription::pending(subscriber);
         assert_ok!(
             datastore
-                .insert_subscription(&winner, &ConfirmationToken::generate(), Some(expired.id()), 1)
+                .insert_subscription(
+                    &winner,
+                    &ConfirmationToken::generate(),
+                    Some(expired.id()),
+                    1
+                )
                 .await
         );
 
         // The loser saw `expired` as the latest, but two Confirmation Requests sent.
         let stale = datastore
-            .insert_subscription(&loser, &ConfirmationToken::generate(), Some(expired.id()), 2)
+            .insert_subscription(
+                &loser,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                2,
+            )
             .await;
 
         assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
