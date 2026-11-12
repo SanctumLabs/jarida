@@ -8,7 +8,6 @@ use crate::inbound::http::subscriptions::handlers::subscribe::subscribe_request_
 };
 use actix_web::http::StatusCode;
 use actix_web::web;
-use chrono::Utc;
 
 impl From<ParseSubscribeHttpRequestError> for ApiError {
     fn from(e: ParseSubscribeHttpRequestError) -> Self {
@@ -23,13 +22,7 @@ impl From<SubscribeError> for ApiError {
                 Self::Conflict(e.to_string())
             }
             SubscribeError::TooManyConfirmationRequests { retry_at, .. } => {
-                // Round up, so a client that waits exactly this long is allowed.
-                let wait = retry_at - Utc::now();
-                let seconds = (wait.num_milliseconds().max(0) as u64).div_ceil(1000);
-                Self::TooManyRequests {
-                    message: e.to_string(),
-                    retry_after_seconds: seconds,
-                }
+                Self::too_many_requests(e.to_string(), retry_at)
             }
             SubscribeError::Unknown(cause) => cause.into(),
         }
@@ -60,6 +53,7 @@ mod tests {
     };
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
     use crate::inbound::http::api::ApiV1;
+    use crate::inbound::http::test_support::UnusedAccessService;
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::{TimeDelta, Utc};
@@ -100,8 +94,11 @@ mod tests {
 
     /// POSTs `body` to the subscribe route backed by `service`; returns the status and body.
     async fn post_subscribe(service: StubService, body: &'static str) -> (u16, String) {
-        let app =
-            test::init_service(App::new().service(ApiV1::scope(web::Data::new(service)))).await;
+        let app = test::init_service(App::new().service(ApiV1::scope(
+            web::Data::new(service),
+            web::Data::new(UnusedAccessService),
+        )))
+        .await;
         let request = test::TestRequest::post()
             .uri("/api/v1/subscriptions")
             .insert_header(("Content-Type", "application/json"))
@@ -132,9 +129,10 @@ mod tests {
 
     #[actix_web::test]
     async fn too_many_confirmation_requests_returns_429_with_retry_after() {
-        let app = test::init_service(App::new().service(ApiV1::scope(web::Data::new(
-            StubService::TooManyConfirmationRequests,
-        ))))
+        let app = test::init_service(App::new().service(ApiV1::scope(
+            web::Data::new(StubService::TooManyConfirmationRequests),
+            web::Data::new(UnusedAccessService),
+        )))
         .await;
         let request = test::TestRequest::post()
             .uri("/api/v1/subscriptions")

@@ -1,5 +1,7 @@
 use crate::app::config::email_settings::{EmailProvider, EmailSettings};
 use crate::app::config::settings::Settings;
+use crate::domain::access::service::AccessService;
+use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
@@ -8,11 +10,15 @@ use crate::inbound::http::monitoring::monitoring_api;
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::outbound::datastore::access_datastore::AccessDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
+use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
+use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use actix_web::{App, HttpServer, dev::Server, web};
+use chrono::TimeDelta;
 use std::net::TcpListener;
 use std::time::Duration;
 use tracing_actix_web::TracingLogger;
@@ -68,7 +74,8 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
-    let subscription_datastore = SubscriptionDatastore::new(postgres_client);
+    let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
+    let access_datastore = AccessDatastore::new(postgres_client);
     let email_sender = email_sender(
         &configuration.email,
         &configuration.application.base_url,
@@ -88,9 +95,30 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
-        email_sender,
+        email_sender.clone(),
         confirmation_window,
         confirmation_request_limit,
+    ));
+
+    let auth = &configuration.auth;
+    let hashing = &configuration.password_hashing;
+    let access_service = web::Data::new(AccessService::new(
+        access_datastore,
+        Argon2PasswordHasher::new(hashing.memory_cost, hashing.time_cost, hashing.parallelism)
+            .map_err(std::io::Error::other)?,
+        JwtAccessTokens::new(
+            auth.validated_secret().map_err(std::io::Error::other)?,
+            TimeDelta::minutes(i64::from(auth.expiration_in_minutes)),
+        ),
+        email_sender.clone(),
+        LoginRateLimit::new(
+            auth.login_failures_per_period,
+            auth.login_failure_period_minutes,
+        )
+        .map_err(std::io::Error::other)?,
+        InviteExpiry::from_hours(auth.invite_expiry_hours).map_err(std::io::Error::other)?,
+        RefreshTokenLifetime::from_days(auth.refresh_expiration_in_days)
+            .map_err(std::io::Error::other)?,
     ));
 
     // let openapi = ApiDoc::openapi();
@@ -103,7 +131,10 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
             // .app_data(redis_cache.clone())
             // .app_data(rate_limiter.clone())
             // .wrap(RefreshTokenMiddleware::new())
-            .service(api::ApiV1::scope(subscription_service.clone()))
+            .service(api::ApiV1::scope(
+                subscription_service.clone(),
+                access_service.clone(),
+            ))
             .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
         //     .url("/api-docs/openapi.json", openapi.clone())
