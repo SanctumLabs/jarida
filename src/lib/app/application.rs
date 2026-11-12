@@ -75,10 +75,14 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
     let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
+    let invite_url = configuration
+        .auth
+        .validated_invite_url()
+        .map_err(std::io::Error::other)?;
     let email_sender = email_sender(
         &configuration.email,
         &configuration.application.base_url,
-        &configuration.auth.invite_url,
+        &invite_url,
     )
     .map_err(std::io::Error::other)?;
     let confirmation_window =
@@ -134,7 +138,8 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
 ///
 /// # Errors
 /// Returns an error if `auth.secret_key` is shorter than 32 bytes,
-/// `auth.expiration_in_minutes` is 0, or any other `auth`, `password_hashing` or `email` setting
+/// `auth.expiration_in_minutes` is 0, `auth.invite_url` is not an absolute `http` or `https` URL
+/// without a fragment, or any other `auth`, `password_hashing` or `email` setting
 /// is out of range.
 pub fn access_service(
     configuration: &Settings,
@@ -147,7 +152,7 @@ pub fn access_service(
     let invites = email_sender(
         &configuration.email,
         &configuration.application.base_url,
-        &auth.invite_url,
+        &auth.validated_invite_url()?,
     )?;
     Ok(AccessService::new(
         AccessDatastore::new(postgres),

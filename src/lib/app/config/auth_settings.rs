@@ -1,5 +1,6 @@
 use anyhow::bail;
 use chrono::TimeDelta;
+use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
@@ -20,7 +21,9 @@ pub struct AuthSettings {
     /// How long an Invite can wait to be accepted.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub invite_expiry_hours: u32,
-    /// The page where an invitee accepts their Invite; the token is appended to it.
+    /// The page where an invitee accepts their Invite; the token is appended to it as a query
+    /// parameter. An absolute `http` or `https` URL with no fragment; production sets it with
+    /// `APP_AUTH__INVITE_URL`.
     pub invite_url: String,
     /// How many failed logins an email address can have per period.
     #[serde(deserialize_with = "deserialize_number_from_string")]
@@ -38,6 +41,25 @@ impl AuthSettings {
             bail!("auth.secret_key must be at least {MIN_SECRET_BYTES} bytes");
         }
         Ok(self.secret_key.clone())
+    }
+
+    /// Returns `invite_url`, or an error when it is not an absolute `http` or `https` URL, or has
+    /// a fragment, which would swallow the token appended after it.
+    pub fn validated_invite_url(&self) -> anyhow::Result<String> {
+        const EXPECTED: &str = "auth.invite_url must be an absolute http or https URL";
+        let url = match Url::parse(&self.invite_url) {
+            Ok(url) => url,
+            Err(e) => bail!("{EXPECTED}, such as https://admin.example.com/invite: {e}"),
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("{EXPECTED}, not {}", url.scheme());
+        }
+        if url.fragment().is_some() {
+            bail!(
+                "auth.invite_url must not have a fragment: the token is appended as a query parameter"
+            );
+        }
+        Ok(self.invite_url.clone())
     }
 
     /// Returns the Access Token lifetime, or an error when it is under a minute: a lifetime of
@@ -93,6 +115,59 @@ mod tests {
         assert_eq!(
             settings.access_token_lifetime().unwrap(),
             TimeDelta::minutes(15)
+        );
+    }
+
+    fn settings_with_invite_url(invite_url: &str) -> AuthSettings {
+        AuthSettings {
+            invite_url: invite_url.to_string(),
+            ..settings_with_secret(&"a".repeat(32))
+        }
+    }
+
+    #[test]
+    fn an_absolute_http_or_https_invite_url_is_accepted() {
+        for url in [
+            "https://admin.example.com/invite",
+            "http://127.0.0.1:8900/docs/invite",
+            "https://admin.example.com/invite?lang=en",
+        ] {
+            assert_eq!(
+                settings_with_invite_url(url)
+                    .validated_invite_url()
+                    .unwrap(),
+                url
+            );
+        }
+    }
+
+    #[test]
+    fn an_invite_url_that_is_not_an_absolute_http_url_is_refused() {
+        for url in [
+            "",
+            "/docs/invite",
+            "admin.example.com/invite",
+            "ftp://example.com/invite",
+        ] {
+            let err = settings_with_invite_url(url)
+                .validated_invite_url()
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("auth.invite_url must be an absolute http or https URL"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invite_url_with_a_fragment_is_refused() {
+        let err = settings_with_invite_url("https://admin.example.com/invite#accept")
+            .validated_invite_url()
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth.invite_url must not have a fragment: the token is appended as a query parameter"
         );
     }
 

@@ -7,6 +7,8 @@ database:
 
 # Set the signing key (at least 32 bytes) with APP_AUTH__SECRET_KEY; never commit it.
 # Startup fails when it is missing or too short.
+# Set APP_AUTH__INVITE_URL to the page where invitees accept their Invite (an absolute https URL
+# with no fragment); otherwise Invite emails link to base.yaml's local development address.
 auth:
   expiration_in_minutes: 15
   refresh_expiration_in_days: 7
