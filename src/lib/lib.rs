@@ -3,4 +3,4 @@ mod core;
 pub mod domain;
 mod inbound;
 pub mod infra;
-mod outbound;
+pub mod outbound;
