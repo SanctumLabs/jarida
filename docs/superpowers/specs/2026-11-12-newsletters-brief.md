@@ -1,5 +1,7 @@
 # Newsletters: brief
 
+Tracked in https://github.com/SanctumLabs/jarida/issues/14.
+
 Project 2 of 4 (after Admin authentication, before Unsubscribe and Removal). This is not a design yet: it records what was decided while designing project 1, so the design for this project starts from it. Context: `docs/superpowers/specs/2026-11-12-admin-auth-design.md`.
 
 **Depends on:** Admin authentication (creating a Newsletter is an Admin action and writes an Audit Event).

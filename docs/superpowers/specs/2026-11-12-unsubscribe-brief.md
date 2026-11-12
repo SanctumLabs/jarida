@@ -1,5 +1,7 @@
 # Unsubscribe and Removal: brief
 
+Tracked in https://github.com/SanctumLabs/jarida/issues/15.
+
 Project 3 of 4 (after Newsletters). Not a design yet: it records what was decided while designing project 1. Context: `docs/superpowers/specs/2026-11-12-admin-auth-design.md`.
 
 **Depends on:** Newsletters (an Unsubscribe is from one Subscription to one Newsletter) and Admin authentication (Removal is an Admin action).
