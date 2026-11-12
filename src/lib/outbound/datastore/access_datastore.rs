@@ -2,7 +2,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, StartSessionError, StoredRefreshToken,
+    RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
 };
 use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken, Role};
 use crate::domain::audit::AuditEvent;
@@ -126,7 +126,8 @@ impl AccessDatastore {
         Ok(())
     }
 
-    /// Inserts `account`, or updates it if it is already stored.
+    /// Inserts `account`, or updates it if it is already stored. Fails with a unique violation of
+    /// [`ACCOUNTS_EMAIL_KEY`] if it is new and another Account has its Email Address.
     #[tracing::instrument(
         name = "Save an account in the database",
         skip_all,
@@ -135,7 +136,7 @@ impl AccessDatastore {
     async fn save_account(
         tx: &mut Transaction<'_, Postgres>,
         account: &Account,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), sqlx::Error> {
         sqlx::query!(
             r#"INSERT INTO accounts (id, email, role, status) VALUES ($1, $2, $3, $4)
             ON CONFLICT (id) DO UPDATE
@@ -147,8 +148,7 @@ impl AccessDatastore {
             account.status().as_str(),
         )
         .execute(&mut **tx)
-        .await
-        .with_context(|| format!("failed to save account {}", account.id().as_uuid()))?;
+        .await?;
         Ok(())
     }
 
@@ -397,21 +397,32 @@ impl AccessDatastorePort for AccessDatastore {
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SaveInviteError> {
         let mut tx = self.begin().await?;
 
         // The caller read the Account before this transaction. If it became Active since (its
         // Invite was accepted), storing it as Invited would undo that.
         if Self::lock_account(&mut tx, &account.id()).await? == Some(AccountStatus::Active) {
             tracing::debug!("account became active concurrently");
-            bail!(
+            return Err(anyhow!(
                 "account {} became active, so it cannot be invited",
                 account.id().as_uuid()
-            );
+            )
+            .into());
         }
 
         audit::record(&mut tx, event).await?;
-        Self::save_account(&mut tx, account).await?;
+        Self::save_account(&mut tx, account).await.map_err(|e| {
+            if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
+                // A concurrent first Invite of the same email stored its Account first.
+                tracing::debug!("an account with the email address already exists");
+                SaveInviteError::EmailTaken
+            } else {
+                anyhow!(e)
+                    .context(format!("failed to save account {}", account.id().as_uuid()))
+                    .into()
+            }
+        })?;
         Self::revoke_usable_invites(&mut tx, &account.id()).await?;
         sqlx::query!(
             r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)

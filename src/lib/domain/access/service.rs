@@ -7,7 +7,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::SessionId;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, StartSessionError,
+    RotateOutcome, SaveInviteError, StartSessionError,
 };
 use crate::domain::access::ports::access_tokens::AccessTokensPort;
 use crate::domain::access::ports::admin_service::AdminServicePort;
@@ -139,12 +139,18 @@ where
     /// here: the Invite is stored (revoking any earlier usable one) before the email is sent, so
     /// a failed send leaves an Invite that can be resent. This is the step an outbox relay would
     /// replace.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveInviteError::EmailTaken] if `account` is new and another Account took its Email
+    ///   Address first. Nothing was stored or sent.
+    /// - [SaveInviteError::Unknown] for any other failure to store the Invite, or to send it.
     async fn issue_invite(
         &self,
         caller: &AuthenticatedAccount,
         account: &Account,
         action: AuditAction,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SaveInviteError> {
         let now = Utc::now();
         let token = InviteToken::generate();
         let event = AuditEvent::now(caller.actor(), action, Resource::account(&account.id()));
@@ -157,7 +163,7 @@ where
                 &event,
             )
             .await?;
-        self.invites.send_invite(account.email(), &token).await
+        Ok(self.invites.send_invite(account.email(), &token).await?)
     }
 }
 
@@ -217,25 +223,36 @@ where
         if !may_manage_admins(caller) {
             return Err(InviteAdminError::Forbidden);
         }
-        let (account, action) = match self.datastore.find_account_by_email(email).await? {
-            None => (
-                Account::invited_admin(email.clone()),
-                AuditAction::AccountInvited,
-            ),
-            Some(account) => match account.status() {
-                AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
-                AccountStatus::Invited => (account, AuditAction::InviteResent),
-                AccountStatus::Removed => {
-                    let mut account = account;
-                    account.reinvite().map_err(|e| {
-                        anyhow::Error::new(e).context("reinviting a removed account failed")
-                    })?;
-                    (account, AuditAction::AccountInvited)
+        // A concurrent first Invite of the same email can store its Account between the lookup
+        // and the save, which then refuses. Looking again finds that Account Invited, so this
+        // Invite becomes a resend, as it would have been a moment later.
+        for _ in 0..2 {
+            let (account, action) = match self.datastore.find_account_by_email(email).await? {
+                None => (
+                    Account::invited_admin(email.clone()),
+                    AuditAction::AccountInvited,
+                ),
+                Some(account) => match account.status() {
+                    AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
+                    AccountStatus::Invited => (account, AuditAction::InviteResent),
+                    AccountStatus::Removed => {
+                        let mut account = account;
+                        account.reinvite().map_err(|e| {
+                            anyhow::Error::new(e).context("reinviting a removed account failed")
+                        })?;
+                        (account, AuditAction::AccountInvited)
+                    }
+                },
+            };
+            match self.issue_invite(caller, &account, action).await {
+                Ok(()) => return Ok(account),
+                Err(SaveInviteError::EmailTaken) => {
+                    tracing::debug!("the email address was invited concurrently; looking again");
                 }
-            },
-        };
-        self.issue_invite(caller, &account, action).await?;
-        Ok(account)
+                Err(SaveInviteError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(anyhow::anyhow!("the email address was taken by another account while inviting").into())
     }
 
     #[tracing::instrument(name = "Resend invite", skip_all)]
@@ -257,9 +274,19 @@ where
             AccountStatus::Removed => return Err(InviteAdminError::NotFound),
             AccountStatus::Invited => {}
         }
-        self.issue_invite(caller, &account, AuditAction::InviteResent)
-            .await?;
-        Ok(())
+        match self
+            .issue_invite(caller, &account, AuditAction::InviteResent)
+            .await
+        {
+            Ok(()) => Ok(()),
+            // The Account is stored already, so its Email Address is its own.
+            Err(SaveInviteError::EmailTaken) => Err(anyhow::anyhow!(
+                "account {} could not keep its email address",
+                id.as_uuid()
+            )
+            .into()),
+            Err(SaveInviteError::Unknown(e)) => Err(e.into()),
+        }
     }
 
     #[tracing::instrument(name = "Revoke invite", skip_all)]
@@ -496,7 +523,7 @@ mod tests {
     use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-        RotateOutcome, StartSessionError, StoredRefreshToken,
+        RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -586,6 +613,9 @@ mod tests {
         attempts: Vec<(EmailAddress, Attempt)>,
         audit: Vec<AuditEvent>,
         after_password_read: Option<Interleaved>,
+        /// An Invited Account a concurrent first Invite of the same email stores just before the
+        /// next save of an Invite.
+        before_next_invite_save: Option<Account>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -612,6 +642,12 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        /// The next save of an Invite finds `racer` already stored, with its own Invite, as if a
+        /// concurrent first Invite of the same email committed first.
+        fn before_next_invite_save(&self, racer: Account) {
+            self.state.lock().unwrap().before_next_invite_save = Some(racer);
         }
 
         fn attempt_count(&self) -> usize {
@@ -790,8 +826,26 @@ mod tests {
             _invited_by: &AccountId,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
-        ) -> Result<(), anyhow::Error> {
+        ) -> Result<(), SaveInviteError> {
             let mut state = self.state.lock().unwrap();
+            if let Some(racer) = state.before_next_invite_save.take() {
+                Self::store_account(&mut state, &racer);
+                state.invites.push(StoredInvite {
+                    id: InviteId::new(),
+                    account_id: racer.id(),
+                    token: InviteToken::generate(),
+                    expires_at,
+                    used: false,
+                    revoked: false,
+                });
+            }
+            let taken = state
+                .accounts
+                .iter()
+                .any(|a| a.id() != account.id() && same_email(a.email(), account.email()));
+            if taken {
+                return Err(SaveInviteError::EmailTaken);
+            }
             Self::store_account(&mut state, account);
             Self::revoke_usable_invites(&mut state, &account.id());
             state.invites.push(StoredInvite {
@@ -1825,6 +1879,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_first_invite_of_the_same_email_makes_this_one_a_resend() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        // Another Owner's first Invite of the same email commits between the lookup and the save.
+        let racer = Account::invited_admin(invitee());
+        f.datastore.before_next_invite_save(racer.clone());
+
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        assert_eq!(account.id(), racer.id());
+        let same_email: Vec<_> = f
+            .datastore
+            .accounts()
+            .into_iter()
+            .filter(|a| a.email() == &invitee())
+            .collect();
+        assert_eq!(same_email.len(), 1);
+        assert_eq!(f.sender.sent().len(), 1);
+        assert_eq!(
+            f.datastore.audit().last().unwrap().action(),
+            AuditAction::InviteResent
+        );
+        // The racer's Invite was superseded by the one just sent.
+        let invites = f.datastore.invites_of(&racer.id());
+        assert_eq!(invites.len(), 2);
+        assert_eq!(
+            invites.iter().filter(|i| i.is_usable(Utc::now())).count(),
+            1
+        );
+        assert_eq!(f.sender.sent()[0].1, invites[1].token);
     }
 
     #[tokio::test]

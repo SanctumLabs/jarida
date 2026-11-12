@@ -8,7 +8,7 @@ use jarida_lib::domain::access::entities::account::Account;
 use jarida_lib::domain::access::entities::id::SessionId;
 use jarida_lib::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, StartSessionError,
+    RotateOutcome, SaveInviteError, StartSessionError,
 };
 use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
@@ -1077,4 +1077,37 @@ async fn a_reset_or_removal_waits_for_a_starting_session_and_then_revokes_it() {
             "remove = {remove}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_second_first_invite_of_the_same_email_is_email_taken() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    invite(&store, &owner, "ada@example.com").await;
+    let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
+
+    // A concurrent first Invite of the same email, with its own new Account, saves second.
+    let second = Account::invited_admin(email("Ada@Example.com"));
+    let result = store
+        .save_invite(
+            &second,
+            &InviteToken::generate(),
+            &owner.id(),
+            Utc::now() + TimeDelta::hours(72),
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::AccountInvited,
+                &second,
+            ),
+        )
+        .await;
+
+    assert_matches!(result, Err(SaveInviteError::EmailTaken));
+    assert_eq!(count(&db.pool(), "SELECT count(*) FROM accounts").await, 2);
+    assert_eq!(count(&db.pool(), "SELECT count(*) FROM invites").await, 1);
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM audit_events").await,
+        events
+    );
 }

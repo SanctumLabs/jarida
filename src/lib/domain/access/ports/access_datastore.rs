@@ -36,6 +36,17 @@ pub enum InsertOwnerError {
 }
 
 #[derive(Debug, Error)]
+pub enum SaveInviteError {
+    /// Another Account has the Email Address: a concurrent first Invite of it stored its own
+    /// Account first.
+    #[error("an account with this email address already exists")]
+    EmailTaken,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
 pub enum AcceptInviteStoreError {
     /// The Invite was used, revoked or expired by the time of the write.
     #[error("the invite is no longer usable")]
@@ -110,6 +121,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
 
     /// Store `account` (Invited) if new or update it, revoke its usable Invites and store a new
     /// one that expires at `expires_at`.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveInviteError::EmailTaken] if `account` is new and another Account has its Email
+    ///   Address. Nothing is stored.
     fn save_invite(
         &self,
         account: &Account,
@@ -117,7 +133,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+    ) -> impl Future<Output = Result<(), SaveInviteError>> + Send;
 
     /// Revoke the usable Invites of the Account.
     fn revoke_invites(
