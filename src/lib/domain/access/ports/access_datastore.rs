@@ -1,6 +1,6 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
-use crate::domain::access::values::{InviteToken, PasswordHash, RefreshToken};
+use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken};
 use crate::domain::audit::AuditEvent;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
@@ -41,6 +41,11 @@ pub enum SaveInviteError {
     /// Account first.
     #[error("an account with this email address already exists")]
     EmailTaken,
+
+    /// The Account is no longer in the Account Status the caller read: a concurrent removal,
+    /// acceptance or Invite changed it first.
+    #[error("the account changed while it was being invited")]
+    StatusChanged,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -122,13 +127,20 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// Store `account` (Invited) if new or update it, revoke its usable Invites and store a new
     /// one that expires at `expires_at`.
     ///
+    /// `read_status` is the Account Status the caller read before deciding to invite: `None` for
+    /// an Account it found no row for. The caller read it outside this write, so the write MUST
+    /// lock the Account's row and check, atomically with writing, that it is unchanged.
+    ///
     /// # Errors
     ///
     /// - [SaveInviteError::EmailTaken] if `account` is new and another Account has its Email
     ///   Address. Nothing is stored.
+    /// - [SaveInviteError::StatusChanged] if the stored Account Status is not `read_status` (for
+    ///   example a resend raced by a removal). Nothing is stored.
     fn save_invite(
         &self,
         account: &Account,
+        read_status: Option<AccountStatus>,
         token: &InviteToken,
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,

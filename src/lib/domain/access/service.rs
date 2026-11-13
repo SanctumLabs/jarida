@@ -144,11 +144,14 @@ where
     ///
     /// - [SaveInviteError::EmailTaken] if `account` is new and another Account took its Email
     ///   Address first. Nothing was stored or sent.
+    /// - [SaveInviteError::StatusChanged] if the Account is no longer in `read_status`, the
+    ///   Account Status the caller read. Nothing was stored or sent.
     /// - [SaveInviteError::Unknown] for any other failure to store the Invite, or to send it.
     async fn issue_invite(
         &self,
         caller: &AuthenticatedAccount,
         account: &Account,
+        read_status: Option<AccountStatus>,
         action: AuditAction,
     ) -> Result<(), SaveInviteError> {
         let now = Utc::now();
@@ -157,6 +160,7 @@ where
         self.datastore
             .save_invite(
                 account,
+                read_status,
                 &token,
                 &caller.account.id(),
                 self.invite_expiry.expires_at(&now),
@@ -223,11 +227,13 @@ where
         if !may_manage_admins(caller) {
             return Err(InviteAdminError::Forbidden);
         }
-        // A concurrent first Invite of the same email can store its Account between the lookup
-        // and the save, which then refuses. Looking again finds that Account Invited, so this
-        // Invite becomes a resend, as it would have been a moment later.
+        // A concurrent write can change the Account between the lookup and the save: a first
+        // Invite of the same email, a removal, or an acceptance. The save then refuses, and
+        // looking again decides from the new state, as this Invite would have a moment later.
         for _ in 0..2 {
-            let (account, action) = match self.datastore.find_account_by_email(email).await? {
+            let found = self.datastore.find_account_by_email(email).await?;
+            let read_status = found.as_ref().map(Account::status);
+            let (account, action) = match found {
                 None => (
                     Account::invited_admin(email.clone()),
                     AuditAction::AccountInvited,
@@ -244,15 +250,18 @@ where
                     }
                 },
             };
-            match self.issue_invite(caller, &account, action).await {
+            match self
+                .issue_invite(caller, &account, read_status, action)
+                .await
+            {
                 Ok(()) => return Ok(account),
-                Err(SaveInviteError::EmailTaken) => {
-                    tracing::debug!("the email address was invited concurrently; looking again");
+                Err(SaveInviteError::EmailTaken | SaveInviteError::StatusChanged) => {
+                    tracing::debug!("the account changed while inviting; looking again");
                 }
                 Err(SaveInviteError::Unknown(e)) => return Err(e.into()),
             }
         }
-        Err(anyhow::anyhow!("the email address was taken by another account while inviting").into())
+        Err(anyhow::anyhow!("the account kept changing while inviting").into())
     }
 
     #[tracing::instrument(name = "Resend invite", skip_all)]
@@ -264,29 +273,44 @@ where
         if !may_manage_admins(caller) {
             return Err(InviteAdminError::Forbidden);
         }
-        let account = self
-            .datastore
-            .find_account(id)
-            .await?
-            .ok_or(InviteAdminError::NotFound)?;
-        match account.status() {
-            AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
-            AccountStatus::Removed => return Err(InviteAdminError::NotFound),
-            AccountStatus::Invited => {}
+        // A removal or acceptance can commit between the read and the save, which then refuses;
+        // reading again answers from the new state (NotFound or AlreadyActive).
+        for _ in 0..2 {
+            let account = self
+                .datastore
+                .find_account(id)
+                .await?
+                .ok_or(InviteAdminError::NotFound)?;
+            match account.status() {
+                AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
+                AccountStatus::Removed => return Err(InviteAdminError::NotFound),
+                AccountStatus::Invited => {}
+            }
+            match self
+                .issue_invite(
+                    caller,
+                    &account,
+                    Some(AccountStatus::Invited),
+                    AuditAction::InviteResent,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(SaveInviteError::StatusChanged) => {
+                    tracing::debug!("the account changed while resending; reading again");
+                }
+                // The Account is stored already, so its Email Address is its own.
+                Err(SaveInviteError::EmailTaken) => {
+                    return Err(anyhow::anyhow!(
+                        "account {} could not keep its email address",
+                        id.as_uuid()
+                    )
+                    .into());
+                }
+                Err(SaveInviteError::Unknown(e)) => return Err(e.into()),
+            }
         }
-        match self
-            .issue_invite(caller, &account, AuditAction::InviteResent)
-            .await
-        {
-            Ok(()) => Ok(()),
-            // The Account is stored already, so its Email Address is its own.
-            Err(SaveInviteError::EmailTaken) => Err(anyhow::anyhow!(
-                "account {} could not keep its email address",
-                id.as_uuid()
-            )
-            .into()),
-            Err(SaveInviteError::Unknown(e)) => Err(e.into()),
-        }
+        Err(anyhow::anyhow!("account {} kept changing while resending", id.as_uuid()).into())
     }
 
     #[tracing::instrument(name = "Revoke invite", skip_all)]
@@ -822,22 +846,36 @@ mod tests {
         async fn save_invite(
             &self,
             account: &Account,
+            read_status: Option<AccountStatus>,
             token: &InviteToken,
             _invited_by: &AccountId,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
         ) -> Result<(), SaveInviteError> {
             let mut state = self.state.lock().unwrap();
+            // A concurrent write that commits first: an Invite of the racer, or its removal.
             if let Some(racer) = state.before_next_invite_save.take() {
                 Self::store_account(&mut state, &racer);
-                state.invites.push(StoredInvite {
-                    id: InviteId::new(),
-                    account_id: racer.id(),
-                    token: InviteToken::generate(),
-                    expires_at,
-                    used: false,
-                    revoked: false,
-                });
+                if racer.status() == AccountStatus::Invited {
+                    state.invites.push(StoredInvite {
+                        id: InviteId::new(),
+                        account_id: racer.id(),
+                        token: InviteToken::generate(),
+                        expires_at,
+                        used: false,
+                        revoked: false,
+                    });
+                } else {
+                    Self::revoke_usable_invites(&mut state, &racer.id());
+                }
+            }
+            let stored = state
+                .accounts
+                .iter()
+                .find(|a| a.id() == account.id())
+                .map(Account::status);
+            if stored != read_status {
+                return Err(SaveInviteError::StatusChanged);
             }
             let taken = state
                 .accounts
@@ -1912,6 +1950,32 @@ mod tests {
             1
         );
         assert_eq!(f.sender.sent()[0].1, invites[1].token);
+    }
+
+    #[tokio::test]
+    async fn a_resend_raced_by_a_removal_does_not_undo_it() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let invited = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        // Another Owner's removal commits between the resend's read and its save.
+        let mut removed = invited.clone();
+        removed.remove();
+        f.datastore.before_next_invite_save(removed);
+        let audit = f.datastore.audit().len();
+
+        let result = f.service.resend_invite(&owner, &invited.id()).await;
+
+        assert_matches!(result, Err(InviteAdminError::NotFound));
+        let stored = f.datastore.find_account(&invited.id()).await.unwrap();
+        assert_eq!(stored.unwrap().status(), AccountStatus::Removed);
+        assert!(
+            f.datastore
+                .invites_of(&invited.id())
+                .iter()
+                .all(|i| !i.is_usable(Utc::now()))
+        );
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.sender.sent().len(), 1);
     }
 
     #[tokio::test]

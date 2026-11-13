@@ -72,6 +72,7 @@ async fn invite(
     store
         .save_invite(
             &admin,
+            None,
             &token,
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),
@@ -820,6 +821,7 @@ async fn a_new_invite_revokes_the_previous_one() {
     store
         .save_invite(
             &admin,
+            Some(AccountStatus::Invited),
             &second,
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),
@@ -862,6 +864,7 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
     let result = store
         .save_invite(
             &stale,
+            Some(AccountStatus::Invited),
             &InviteToken::generate(),
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),
@@ -873,8 +876,67 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
         )
         .await;
 
-    assert!(result.is_err());
+    assert_matches!(result, Err(SaveInviteError::StatusChanged));
     assert_eq!(status_of(&db.pool(), &stale).await, "active");
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM audit_events").await,
+        events
+    );
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM invites").await,
+        invites
+    );
+}
+
+/// A resend that read the Account as Invited, raced by a removal that committed first: storing
+/// the stale Invited copy would undo the removal and leave a usable Invite.
+#[tokio::test]
+async fn a_stale_resend_does_not_undo_a_removal() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (stale, _) = invite(&store, &owner, "ada@example.com").await;
+    let mut removed = stale.clone();
+    removed.remove();
+    store
+        .remove_account(
+            &removed,
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::AccountRemoved,
+                &removed,
+            ),
+        )
+        .await
+        .unwrap();
+    let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
+    let invites = count(&db.pool(), "SELECT count(*) FROM invites").await;
+    let token = InviteToken::generate();
+
+    let result = store
+        .save_invite(
+            &stale,
+            Some(AccountStatus::Invited),
+            &token,
+            &owner.id(),
+            Utc::now() + TimeDelta::hours(72),
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::InviteResent,
+                &stale,
+            ),
+        )
+        .await;
+
+    assert_matches!(result, Err(SaveInviteError::StatusChanged));
+    assert_eq!(status_of(&db.pool(), &stale).await, "removed");
+    assert!(
+        store
+            .find_usable_invite(&token, Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         count(&db.pool(), "SELECT count(*) FROM audit_events").await,
         events
@@ -1092,6 +1154,7 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
     let result = store
         .save_invite(
             &second,
+            None,
             &InviteToken::generate(),
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),

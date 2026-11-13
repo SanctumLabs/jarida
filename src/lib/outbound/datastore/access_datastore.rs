@@ -393,6 +393,7 @@ impl AccessDatastorePort for AccessDatastore {
     async fn save_invite(
         &self,
         account: &Account,
+        read_status: Option<AccountStatus>,
         token: &InviteToken,
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,
@@ -400,15 +401,12 @@ impl AccessDatastorePort for AccessDatastore {
     ) -> Result<(), SaveInviteError> {
         let mut tx = self.begin().await?;
 
-        // The caller read the Account before this transaction. If it became Active since (its
-        // Invite was accepted), storing it as Invited would undo that.
-        if Self::lock_account(&mut tx, &account.id()).await? == Some(AccountStatus::Active) {
-            tracing::debug!("account became active concurrently");
-            return Err(anyhow!(
-                "account {} became active, so it cannot be invited",
-                account.id().as_uuid()
-            )
-            .into());
+        // The caller read the Account before this transaction. If its status changed since (its
+        // Invite was accepted, or it was removed), storing it as Invited would undo that.
+        let stored = Self::lock_account(&mut tx, &account.id()).await?;
+        if stored != read_status {
+            tracing::debug!(?stored, ?read_status, "account changed concurrently");
+            return Err(SaveInviteError::StatusChanged);
         }
 
         audit::record(&mut tx, event).await?;
