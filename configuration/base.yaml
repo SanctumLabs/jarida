@@ -12,7 +12,8 @@ database:
   host: "localhost"
   port: 5432
   username: "jarida_app"
-  password: "jarida-app-pass"
+  # No default password: local.yaml and docker.yaml carry the development one, and every other
+  # environment must set APP_DATABASE__PASSWORD, or startup fails.
   name: "jaridadb"
   require_ssl: false
 
