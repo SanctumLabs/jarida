@@ -17,7 +17,7 @@ There is no traffic and no existing data: there are no Subscriptions today.
 
 ## Goals
 
-- Admins create a Newsletter with a name, a description and optional icon and banner images. The server generates its slug.
+- Admins create a Newsletter with a name, a description and optional icon and banner images. The server generates its slug. A new Newsletter is a Draft: it is invisible to the public and accepts no Subscribes until an Admin publishes it.
 - Any Admin (the Owner included) can edit, delete and restore any Newsletter. Each Newsletter records the Admin who created it.
 - Editing the name, description or images never reaches subscribers, and every change is an Audit Event.
 - Deleting a Newsletter hides it, refuses new Subscribes and Confirms for it, and leaves its Subscriptions dormant: unchanged, but receiving nothing.
@@ -40,6 +40,7 @@ There is no traffic and no existing data: there are no Subscriptions today.
 ## Anti-goals (a failure even if it works)
 
 - A deleted Newsletter's dormant Subscriptions receive anything, or anyone can newly subscribe to or confirm for a deleted Newsletter.
+- A Draft Newsletter appears in any public response or accepts a Subscribe.
 - Restoring a Newsletter after its 30 days, or a Newsletter that has been permanently deleted.
 - A new Newsletter takes the name or slug of a deleted Newsletter that can still be restored.
 - An image URL that changes content under the same URL (the CDN would keep serving the old image).
@@ -56,7 +57,8 @@ Everything in AGENTS.md (layering, ports, value objects, error enums per operati
 - **Newsletter** (redefined): a publication people subscribe to receive. There are many. It has a Newsletter Name, a Description, a Slug, and optionally an Icon and a Banner. _Avoid_: list, mailing list, publication, channel.
 - **Newsletter Name**: unique among Newsletters that are not permanently deleted, ignoring letter case.
 - **Slug**: the URL-friendly form of the Newsletter Name, made once when the Newsletter is created and never changed, even when it is renamed. Unique on the same terms as the name. Public URLs use the Newsletter's id; the Slug is for the frontend's own use.
-- **Newsletter Status**: **Active** or **Deleted**. A Deleted Newsletter is either restorable or **Permanently Deleted** (see below).
+- **Newsletter Status**: **Draft** (created, being prepared, invisible to the public), **Published** (listed publicly and open to Subscribes) or **Deleted**. A Deleted Newsletter is either restorable or **Permanently Deleted** (see below). _Avoid_: active, live, archived.
+- **Publish**: an Admin making a Draft Newsletter Published. It happens once; there is no unpublishing (see "Calls made by the designer").
 - **Restore Window**: how long a Deleted Newsletter can be restored, counted from its deletion. Configurable; default 30 days.
 - **Restore**: an Admin bringing a Deleted Newsletter back within its Restore Window. Its Subscriptions return with it.
 - **Permanently Deleted**: a Deleted Newsletter whose Restore Window has passed. It cannot be restored, and its name and Slug are free.
@@ -75,7 +77,8 @@ Everything in AGENTS.md (layering, ports, value objects, error enums per operati
 - `id uuid` PK
 - `name text NOT NULL`, `slug text NOT NULL`, `description text NOT NULL`
 - `created_by uuid NOT NULL REFERENCES accounts(id)`
-- `status text NOT NULL CHECK (status IN ('active','deleted','purged'))`
+- `status text NOT NULL CHECK (status IN ('draft','published','deleted','purged'))`
+- `published_at timestamptz NULL`, `published_by uuid NULL REFERENCES accounts(id)`: set when Published and kept after that, including while Deleted. Restore uses them to tell a deleted Draft from a deleted Published Newsletter.
 - `deleted_at timestamptz NULL`, `deleted_by uuid NULL REFERENCES accounts(id)`: set when Deleted, cleared when Restored. A CHECK keeps them set exactly when the status is `deleted` or `purged`.
 - `created_at`, `updated_at`
 - Unique index on `lower(name)` and a unique index on `slug`, both `WHERE status <> 'purged'`.
@@ -119,16 +122,25 @@ A new permission in the one place roles map to permissions, `Role::can_manage_ne
 
 ### Creating
 
-`POST /api/v1/admin/newsletters` `{name, description}` → `201` with the Newsletter.
+`POST /api/v1/admin/newsletters` `{name, description}` → `201` with the Newsletter, in Draft.
 
 - `NewsletterName` and `Description` value objects. My call: name 1–100 characters, description up to 2 000 characters, both trimmed and non-empty, using the existing `SafeString` rules.
 - The Slug is generated from the name: lowercase, ASCII, words joined by `-`, non-ASCII letters transliterated or dropped. If another live or restorable Newsletter holds that Slug, append `-2`, `-3` and so on. Different names can produce the same Slug ("Rust!" and "Rust?").
 - A name taken by a live or restorable Newsletter is `409`. A name held only by a Newsletter past its Restore Window is free (see "Permanent deletion").
 - Audit Event `newsletter.created`, actor the Admin.
 
+### Publishing
+
+`POST /api/v1/admin/newsletters/{id}/publish` → `200` with the Newsletter.
+
+- A Draft becomes Published, recording `published_at` and `published_by`. Audit Event `newsletter.published`. From then on it is in the public list and accepts Subscribes.
+- Publishing a Published Newsletter changes nothing and writes no Audit Event (`200`).
+- Publishing a Deleted Newsletter is `409` ("restore it first").
+- Publishing needs nothing beyond what creating already requires: images are optional.
+
 ### Editing
 
-`PATCH /api/v1/admin/newsletters/{id}` with any of `{name, description}` → `200`.
+`PATCH /api/v1/admin/newsletters/{id}` with any of `{name, description}` → `200`. Drafts and Published Newsletters can both be edited, and so can their images.
 
 - Renaming checks name uniqueness as creating does. The Slug never changes.
 - Editing a Deleted Newsletter is refused (`409`, "restore it first").
@@ -159,8 +171,8 @@ Image URLs in every response are `<storage.cdn_base_url>/<object_key>`. Keys are
 
 `DELETE /api/v1/admin/newsletters/{id}` → `200` with the Newsletter, including `restorable_until`.
 
-- Status becomes Deleted, recording `deleted_at` and `deleted_by`. Audit Event `newsletter.deleted`.
-- Subscriptions are not touched.
+- A Draft or a Published Newsletter can be deleted. Its status becomes Deleted, recording `deleted_at` and `deleted_by`. Audit Event `newsletter.deleted`.
+- Subscriptions are not touched. A deleted Draft has none, because Drafts never accept Subscribes.
 - Deleting a Deleted Newsletter is `409`.
 
 ### Restoring
@@ -168,7 +180,7 @@ Image URLs in every response are `<storage.cdn_base_url>/<object_key>`. Keys are
 `POST /api/v1/admin/newsletters/{id}/restore` → `200`.
 
 - Allowed only while `now < deleted_at + Restore Window`. After that it is `410 Gone`, "this Newsletter was permanently deleted".
-- Status becomes Active, and `deleted_at` and `deleted_by` are cleared. Audit Event `newsletter.restored`. Its Subscriptions are live again, exactly as they were.
+- It returns to the status it had before deletion: Published if `published_at` is set, Draft otherwise. `deleted_at` and `deleted_by` are cleared. Audit Event `newsletter.restored`. A restored Published Newsletter's Subscriptions are live again, exactly as they were.
 
 ### Permanent deletion
 
@@ -180,16 +192,17 @@ No job runs. A Deleted Newsletter is Permanently Deleted as soon as its Restore 
 
 ### Public reading
 
-- `GET /api/v1/newsletters?page=&per_page=` → Active Newsletters, newest first, each with `id, name, slug, description, icon_url, banner_url`. My call: `per_page` defaults to 20, maximum 100.
-- `GET /api/v1/newsletters/{id}` → one Active Newsletter; `404` for a Deleted or unknown one (the public cannot tell them apart).
+- `GET /api/v1/newsletters?page=&per_page=` → Published Newsletters, most recently published first, each with `id, name, slug, description, icon_url, banner_url`. My call: `per_page` defaults to 20, maximum 100.
+- `GET /api/v1/newsletters/{id}` → one Published Newsletter; `404` for a Draft, a Deleted or an unknown one (the public cannot tell them apart).
 
 ### Admin reading
 
-- `GET /api/v1/admin/newsletters` lists every Newsletter that is not purged, including Deleted ones with `deleted_at`, `deleted_by` and `restorable_until`.
+- `GET /api/v1/admin/newsletters` lists every Newsletter that is not purged, Drafts included, with its status, and for Deleted ones `deleted_at`, `deleted_by` and `restorable_until`.
+- `GET /api/v1/admin/newsletters/{id}` returns one, in any status but purged.
 
 ### Subscribing (changed)
 
-- `POST /api/v1/newsletters/{id}/subscriptions` `{name, email}` replaces `POST /api/v1/subscriptions`. A Deleted or unknown Newsletter is `404`.
+- `POST /api/v1/newsletters/{id}/subscriptions` `{name, email}` replaces `POST /api/v1/subscriptions`. Only a Published Newsletter accepts it; a Draft, Deleted or unknown Newsletter is `404`.
 - Everything that today looks at "the Subscriber's latest Subscription" looks at the latest Subscription *to this Newsletter*: the Duplicate check, the resend-or-new decision, `find_latest_subscription`, and the `expected_latest` guard in `insert_subscription` / `renew_confirmation_request`. This fixes the breakages listed in the brief.
 - **The first Subscriber Name given wins.** Subscribe never renames an existing Subscriber; `Subscription::change_subscriber_name`, the rename in `try_subscribe` and the name update in `save_subscriber` go away. This also stops an unconfirmed Subscribe from renaming someone's Confirmed Subscriptions.
 - The Confirmation Request Limit stays per email address, across every Newsletter, with the default unchanged.
@@ -239,7 +252,7 @@ Per AGENTS.md:
 - **Unit tests:**
   - value objects: name, description, slug generation (ASCII, collisions, non-ASCII);
   - the Restore Window arithmetic at its boundary;
-  - the Newsletter entity's transitions: delete, restore, refused restore, edit while deleted.
+  - the Newsletter entity's transitions: publish (and publishing twice), delete from Draft and from Published, restore back to the right status, refused restore, edit while deleted.
 - **Domain service, with in-memory fakes for the datastore and image ports:**
   - permissions;
   - each operation's Audit Event;
@@ -262,6 +275,9 @@ Per AGENTS.md:
 - Where the Slug's transliteration comes from: a small table or a crate.
 
 ## Calls made by the designer (check these)
+
+- No unpublish. A Published Newsletter goes back to private only by being deleted; restoring it brings it back Published, with its Subscriptions. An unpublish would have to decide what happens to its Subscriptions, which deletion already answers.
+- Publishing an already Published Newsletter is a successful no-op rather than an error, so a retried request is safe.
 
 - `purged` is a stored status, set lazily when a name or Slug is claimed, so that Postgres unique indexes can enforce "reserved while restorable". A purely time-based check cannot go in an index.
 - A Confirm for a Deleted Newsletter is refused (`410`) and works again after a Restore.
