@@ -55,6 +55,7 @@ mod tests {
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
+    use crate::inbound::http::test_support::UnusedAccessService;
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::Utc;
@@ -97,8 +98,11 @@ mod tests {
 
     /// GETs the confirm route with `query` against `service`; returns the status and body.
     async fn get_confirm(service: StubService, query: &str) -> (u16, String) {
-        let app =
-            test::init_service(App::new().service(ApiV1::scope(web::Data::new(service)))).await;
+        let app = test::init_service(App::new().service(ApiV1::scope(
+            web::Data::new(service),
+            web::Data::new(UnusedAccessService),
+        )))
+        .await;
         let request = test::TestRequest::get()
             .uri(&format!("/api/v1/subscriptions/confirm{query}"))
             .to_request();

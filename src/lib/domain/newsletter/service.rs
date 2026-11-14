@@ -68,9 +68,9 @@ where
             None => {
                 let subscriber = Subscriber::new(req.name().clone(), req.email().clone());
                 let subscription = Subscription::pending(subscriber);
-                // A new Subscriber has been sent nothing yet.
+                // A new Subscriber has no Subscription and has been sent nothing yet.
                 self.datastore
-                    .insert_subscription(&subscription, &token, 0)
+                    .insert_subscription(&subscription, &token, None, 0)
                     .await?;
                 subscription
             }
@@ -104,6 +104,8 @@ where
                     });
                 }
 
+                // What this attempt read, so the datastore can refuse the write if it changed.
+                let latest_id = latest.as_ref().map(|latest| *latest.id());
                 match latest {
                     // Still Pending and not Expired: send another Confirmation Request for it.
                     Some(mut latest) if latest.is_current(&now, &self.confirmation_window) => {
@@ -119,7 +121,12 @@ where
                         subscriber.change_name(req.name().clone());
                         let subscription = Subscription::pending(subscriber);
                         self.datastore
-                            .insert_subscription(&subscription, &token, sent.len())
+                            .insert_subscription(
+                                &subscription,
+                                &token,
+                                latest_id.as_ref(),
+                                sent.len(),
+                            )
                             .await?;
                         subscription
                     }
@@ -361,6 +368,7 @@ mod tests {
             &self,
             subscription: &Subscription,
             token: &ConfirmationToken,
+            expected_latest: Option<&SubscriptionId>,
             expected_requests: usize,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
@@ -375,6 +383,9 @@ mod tests {
                 .get(subscriber.email())
                 .is_some_and(|stored| stored.id() != subscriber.id())
             {
+                return Err(changed());
+            }
+            if latest_of(&subscriptions, subscriber).map(|s| s.id()) != expected_latest {
                 return Err(changed());
             }
             if Self::requests_sent(&tokens, &subscriptions, subscriber) != expected_requests {
@@ -752,17 +763,64 @@ mod tests {
 
         assert_ok!(
             datastore
-                .insert_subscription(&first, &ConfirmationToken::generate(), 1)
+                .insert_subscription(
+                    &first,
+                    &ConfirmationToken::generate(),
+                    Some(expired.id()),
+                    1
+                )
                 .await
         );
         let stale = datastore
-            .insert_subscription(&second, &ConfirmationToken::generate(), 1)
+            .insert_subscription(
+                &second,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                1,
+            )
             .await;
 
         assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
         let ids: Vec<_> = datastore.saved().iter().map(|s| *s.id()).collect();
         assert_eq!(ids, vec![*expired.id(), *first.id()]);
         assert_eq!(datastore.saved_tokens().len(), 2);
+    }
+
+    /// A Subscribe that read the Expired Subscription as the latest, then read the Confirmation
+    /// Request count after a concurrent Subscribe had already started a new Subscription: the
+    /// count matches, but the latest Subscription it saw is gone, so its insert must be refused.
+    #[tokio::test]
+    async fn an_insert_whose_expected_latest_subscription_is_stale_is_refused() {
+        let (service, datastore, _) = setup();
+        let expired = subscribe_ursula(&service).await;
+        datastore.backdate(24);
+        let subscriber = expired.subscriber().clone();
+        let winner = Subscription::pending(subscriber.clone());
+        let loser = Subscription::pending(subscriber);
+        assert_ok!(
+            datastore
+                .insert_subscription(
+                    &winner,
+                    &ConfirmationToken::generate(),
+                    Some(expired.id()),
+                    1
+                )
+                .await
+        );
+
+        // The loser saw `expired` as the latest, but two Confirmation Requests sent.
+        let stale = datastore
+            .insert_subscription(
+                &loser,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                2,
+            )
+            .await;
+
+        assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
+        let ids: Vec<_> = datastore.saved().iter().map(|s| *s.id()).collect();
+        assert_eq!(ids, vec![*expired.id(), *winner.id()]);
     }
 
     /// A resend that read the Subscription as Pending, but lost the race to a Confirm.

@@ -1,10 +1,14 @@
+use crate::domain::access::ports::invite_sender::InviteSenderPort;
+use crate::domain::access::values::InviteToken;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
-use crate::outbound::email::confirmation_link;
+use crate::outbound::datastore::tokens::digest;
+use crate::outbound::email::{INVITE_SUBJECT, confirmation_link, invite_link};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -19,6 +23,8 @@ pub struct ResendEmailSender {
     sender: String,
     /// Where the application is reachable, used to build the confirmation link.
     app_base_url: String,
+    /// The page that accepts an Invite, used to build the invite link.
+    invite_url: String,
 }
 
 /// The body of `POST /emails`.
@@ -32,12 +38,67 @@ struct SendEmailRequest<'a> {
 }
 
 impl ResendEmailSender {
-    pub fn new(http_client: HttpClient, sender: String, app_base_url: String) -> Self {
+    pub fn new(
+        http_client: HttpClient,
+        sender: String,
+        app_base_url: String,
+        invite_url: String,
+    ) -> Self {
         Self {
             http_client,
             sender,
             app_base_url,
+            invite_url,
         }
+    }
+
+    /// Posts `body` to Resend under `options`, and says in the error what kind of failure it was.
+    /// `what` names the message ("the confirmation request") in the error text.
+    async fn post(
+        &self,
+        body: &SendEmailRequest<'_>,
+        options: RequestOptions,
+        what: &str,
+    ) -> Result<(), anyhow::Error> {
+        let result = self.http_client.post("/emails", body, options).await;
+        result
+            .map(|_| ())
+            .or_else(|error| match error {
+                // The 2xx status is the answer. The body is never read, so one over the size limit
+                // tells nothing the sender needs, and failing the send would make the user
+                // subscribe again and get a second email under a fresh idempotency key.
+                HttpError::ResponseTooLarge => {
+                    tracing::warn!(
+                        "Resend answered 2xx with an oversized body; treating the send as accepted"
+                    );
+                    Ok(())
+                }
+                error => Err(error),
+            })
+            .map_err(|error| {
+                // Say which kind of failure it was: a log reader needs to know whether the email
+                // may still have gone out. The status body is never part of the message.
+                let message = match &error {
+                    HttpError::Timeout => {
+                        "Resend did not answer in time; delivery outcome unknown".to_string()
+                    }
+                    // A 5xx may come after Resend accepted the request, so it proves nothing.
+                    HttpError::Status { status, .. } if *status >= 500 => format!(
+                        "Resend answered with an error ({status}); delivery outcome unknown"
+                    ),
+                    HttpError::Status { status, .. } => {
+                        format!("Resend rejected {what} ({status})")
+                    }
+                    HttpError::InvalidRequest { .. } => {
+                        format!("{what} could not be built (a local error); not sent")
+                    }
+                    HttpError::CircuitOpen => {
+                        format!("Resend circuit breaker is open; {what} not sent")
+                    }
+                    _ => "failed to reach Resend".to_string(),
+                };
+                anyhow::Error::new(error).context(message)
+            })
     }
 }
 
@@ -75,54 +136,48 @@ impl EmailSenderPort for ResendEmailSender {
         // not derived from the subscriber or token: Resend remembers keys for 24 hours, and a
         // derived key would turn a legitimate re-send into a silent no-op.
         let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
-        let result = self.http_client.post("/emails", &body, options).await;
-        result
-            .map(|_| ())
-            .or_else(|error| match error {
-                // The 2xx status is the answer. The body is never read, so one over the size limit
-                // tells nothing the sender needs, and failing the send would make the user
-                // subscribe again and get a second email under a fresh idempotency key.
-                HttpError::ResponseTooLarge => {
-                    tracing::warn!(
-                        "Resend answered 2xx with an oversized body; treating the send as accepted"
-                    );
-                    Ok(())
-                }
-                error => Err(error),
-            })
-            .map_err(|error| {
-                // Say which kind of failure it was: a log reader needs to know whether the email
-                // may still have gone out. The status body is never part of the message.
-                let what = match &error {
-                    HttpError::Timeout => {
-                        "Resend did not answer in time; delivery outcome unknown".to_string()
-                    }
-                    // A 5xx may come after Resend accepted the request, so it proves nothing.
-                    HttpError::Status { status, .. } if *status >= 500 => format!(
-                        "Resend answered with an error ({status}); delivery outcome unknown"
-                    ),
-                    HttpError::Status { status, .. } => {
-                        format!("Resend rejected the confirmation request ({status})")
-                    }
-                    HttpError::InvalidRequest { .. } => {
-                        "the confirmation request could not be built (a local error); not sent"
-                            .to_string()
-                    }
-                    HttpError::CircuitOpen => {
-                        "Resend circuit breaker is open; confirmation request not sent".to_string()
-                    }
-                    _ => "failed to reach Resend".to_string(),
-                };
-                anyhow::Error::new(error).context(what)
-            })?;
+        self.post(&body, options, "the confirmation request").await
+    }
+}
 
-        Ok(())
+impl InviteSenderPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending the invite through Resend", skip_all)]
+    async fn send_invite(
+        &self,
+        email: &EmailAddress,
+        token: &InviteToken,
+    ) -> Result<(), anyhow::Error> {
+        let link = invite_link(&self.invite_url, token);
+        let html = format!(
+            "<p>You have been invited to administer Jarida.</p>\
+             <p>To set your password and activate your account, open \
+             <a href=\"{link}\">this link</a>.</p>"
+        );
+        let text = format!(
+            "You have been invited to administer Jarida.\n\n\
+             To set your password and activate your account, open {link}"
+        );
+        let body = SendEmailRequest {
+            from: &self.sender,
+            to: [email.as_ref()],
+            subject: INVITE_SUBJECT,
+            html: &html,
+            text: &text,
+        };
+
+        // The same invite sent twice is one email, so the key is derived from the token. It is a
+        // digest: the raw token, which sets a password, never goes in a header.
+        let options = RequestOptions::new()
+            .with_idempotency_key(format!("invite-{}", digest(token.as_ref())));
+        self.post(&body, options, "the invite").await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::ResendEmailSender;
+    use crate::domain::access::ports::invite_sender::InviteSenderPort;
+    use crate::domain::access::values::InviteToken;
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -150,6 +205,7 @@ mod tests {
             http_client,
             "Jarida <newsletter@example.com>".to_string(),
             "http://127.0.0.1:8900".to_string(),
+            "https://admin.example.com/invite".to_string(),
         )
     }
 
@@ -368,6 +424,7 @@ mod tests {
             http_client,
             "Jarida <newsletter@example.com>".to_string(),
             "http://127.0.0.1:8900".to_string(),
+            "https://admin.example.com/invite".to_string(),
         );
 
         let error = send_error(&sender).await;
@@ -440,5 +497,39 @@ mod tests {
             error.to_string().contains("failed to reach Resend"),
             "{chain}"
         );
+    }
+
+    #[tokio::test]
+    async fn sends_the_invite_link_to_the_invitee() {
+        let server = MockServer::start().await;
+        let token = InviteToken::generate();
+        let link = format!("https://admin.example.com/invite?token={}", token.as_ref());
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .and(body_partial_json(serde_json::json!({
+                "to": ["ada@example.com"],
+                "subject": "You have been invited to administer Jarida",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let sender = sender(&server, Duration::from_secs(5));
+        let email = EmailAddress::new("ada@example.com").unwrap();
+
+        assert_ok!(sender.send_invite(&email, &token).await);
+        assert_ok!(sender.send_invite(&email, &token).await);
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        for part in ["html", "text"] {
+            assert!(body[part].as_str().unwrap().contains(&link), "{body}");
+        }
+        // Derived from a digest of the token, so a repeat deduplicates and the token is not sent
+        // in a header.
+        let keys = idempotency_keys(&requests);
+        assert_eq!(keys[0], keys[1]);
+        assert!(keys[0].starts_with("invite-"), "{keys:?}");
+        assert!(!keys[0].contains(token.as_ref()), "{keys:?}");
     }
 }

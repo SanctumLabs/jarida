@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE invites SET revoked_at = now()\n            WHERE account_id = $1 AND used_at IS NULL AND revoked_at IS NULL AND $2 < expires_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33f79f42277302881011e35953e051a867eb4c6090402b49b7213ff116cee6ed"
+}

@@ -6,6 +6,7 @@
 db.shell: ## Opens psql inside the local Postgres container, e.g. make db.shell
 	docker compose exec postgres psql -U $${POSTGRES_USER:-jarida-user} -d $${POSTGRES_DB:-jarida-pass}
 
+# DATABASE_URL (below) is the owner role: it runs migrations and owns the tables. The app runs as jarida_app.
 DATABASE_USER ?= jarida-user
 DATABASE_PASSWORD ?= jarida-pass
 DATABASE_HOST ?= localhost
@@ -32,3 +33,7 @@ db.migrate.add: tools.check.slqxcli ## Adds a new migration. e.g make db.migrate
 db.migrate.run: tools.check.slqxcli ## Runs migration. e.g make db.migrate.run DATABASE_URL=<database-ur>, DATABASE_URL is defaulted
 	@echo "Running migration"
 	sqlx migrate run --database-url $(DATABASE_URL)
+
+.PHONY: db.audit.unmatched
+db.audit.unmatched: ## Lists Change Records with no Audit Event in the same transaction. Run as the owner role, e.g. make db.audit.unmatched DATABASE_URL=<database-url>
+	psql "$(DATABASE_URL)" -f scripts/database/audit/unmatched_changes.sql

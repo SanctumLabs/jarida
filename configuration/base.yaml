@@ -11,21 +11,28 @@ telemetry:
 database:
   host: "localhost"
   port: 5432
-  username: "jarida-user"
-  password: "jarida-pass"
+  username: "jarida_app"
+  # No default password: local.yaml and docker.yaml carry the development one, and every other
+  # environment must set APP_DATABASE__PASSWORD, or startup fails.
   name: "jaridadb"
   require_ssl: false
 
 auth:
-  secret_key: "your-default-secret-key-change-in-production"
+  # `secret_key` has no default: local.yaml and docker.yaml carry development keys,
+  # production sets APP_AUTH__SECRET_KEY. It must be at least 32 bytes.
   expiration_in_minutes: 15
-  refresh_key: "another-default-refresh-secret-key-that-you-will-have-to-change-in-production"
   refresh_expiration_in_days: 7
+  invite_expiry_hours: 72
+  invite_url: "http://127.0.0.1:8900/docs/invite"
+  login_failures_per_period: 5
+  login_failure_period_minutes: 15
 
 password_hashing:
   memory_cost: 65536
   time_cost: 3
   parallelism: 4
+  # At most this many hashes and checks run at once; each holds memory_cost KiB while it runs.
+  max_concurrent: 4
 
 redis:
   url: "redis://127.0.0.1:6379"

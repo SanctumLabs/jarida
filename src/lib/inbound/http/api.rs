@@ -1,4 +1,8 @@
+use crate::domain::access::ports::admin_service::AdminServicePort;
+use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::admin::admin_api;
+use crate::inbound::http::auth::auth_api;
 use crate::inbound::http::subscriptions::subscriptions_api;
 use actix_web::{Scope, web};
 
@@ -7,11 +11,18 @@ pub struct ApiV1;
 impl ApiV1 {
     /// The `/api/v1` scope, with the services its handlers depend on registered as app data.
     ///
-    /// Registration and routes share the type parameter `S`, so every `web::Data<S>` a handler
-    /// extracts is guaranteed to be registered.
-    pub fn scope<S: SubscriptionServicePort>(subscription_service: web::Data<S>) -> Scope {
+    /// Registration and routes share the type parameters `S` and `A`, so every `web::Data` a
+    /// handler extracts is guaranteed to be registered.
+    pub fn scope<S, A>(subscription_service: web::Data<S>, access_service: web::Data<A>) -> Scope
+    where
+        S: SubscriptionServicePort,
+        A: AuthenticationServicePort + AdminServicePort,
+    {
         web::scope("/api/v1")
             .app_data(subscription_service)
+            .app_data(access_service)
             .service(subscriptions_api::SubscriptionsApiV1::routes::<S>())
+            .service(auth_api::AuthApiV1::routes::<A>())
+            .service(admin_api::AdminApiV1::routes::<A>())
     }
 }

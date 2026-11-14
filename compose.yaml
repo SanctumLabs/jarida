@@ -11,6 +11,7 @@ services:
       POSTGRES_USER: jarida-user
       POSTGRES_PASSWORD: jarida-pass
       POSTGRES_DB: jaridadb
+      RUNTIME_DATABASE_PASSWORD: jarida-app-pass
     volumes:
       - postgres_data:/var/lib/postgresql/data
       # Scripts here run once, on first boot, while the data volume is empty.

@@ -1,7 +1,13 @@
 application:
   host: 127.0.0.1
 
+# Development only; never reuse this key outside local development.
+auth:
+  secret_key: "development-only-secret-key-not-for-production-0123456789"
+
 database:
+  # Development only: the jarida_app password compose.yaml and init-db.sh provision.
+  password: "jarida-app-pass"
   require_ssl: false
 
 redis:

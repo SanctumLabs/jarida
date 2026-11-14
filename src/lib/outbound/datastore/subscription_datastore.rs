@@ -300,6 +300,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         &self,
         subscription: &Subscription,
         token: &ConfirmationToken,
+        expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
@@ -311,8 +312,9 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
-        let (_, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
-        if sent != expected_requests {
+        let (latest, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        let latest_id = latest.map(|(id, _)| id);
+        if latest_id != expected_latest.map(SubscriptionId::as_uuid) || sent != expected_requests {
             tracing::debug!(sent, expected_requests, "subscriber changed concurrently");
             return Err(SubscribeError::ChangedConcurrently {
                 email: subscriber.email().clone(),

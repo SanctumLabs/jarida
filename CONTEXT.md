@@ -22,10 +22,6 @@ _Avoid_: subscription name, username, display name
 Where a Subscriber receives the Newsletter. It identifies the Subscriber: no two Subscribers share one.
 _Avoid_: email (on its own), contact, login
 
-**Admin**:
-A person who runs the Newsletter and may act on Subscriptions other than their own.
-_Avoid_: operator, staff, moderator
-
 ### Subscriptions
 
 **Subscription**:
@@ -98,6 +94,52 @@ _Avoid_: ban, delete, unsubscribe (when an Admin did it)
 An attempt to Subscribe with an Email Address whose Subscriber already has a Confirmed Subscription. It is refused, never merged.
 _Avoid_: conflict, already exists
 
+### Access
+
+**Account**:
+Someone who can log in to the API. It has an Email Address, a role and an Account Status.
+_Avoid_: user, login, member
+
+**Owner**:
+The role that manages Admins. There is always at least one Owner.
+_Avoid_: superuser, root, administrator
+
+**Admin**:
+The role for people who run the Newsletters, and an Account. An Owner can do everything an Admin can, so "Admin" in prose means anyone with Admin permissions, Owners included. An Admin may act on Subscriptions other than their own.
+_Avoid_: operator, staff, moderator
+
+**Account Status**:
+Where an Account is in its life: **Invited** (an Invite was sent and no password is set yet), **Active** (may log in) or **Removed** (an Owner removed them; may not log in). Only Active Accounts can log in or act.
+_Avoid_: state, enabled, disabled, suspended
+
+**Credential**:
+How an Account proves who it is. Only the password kind exists now; OAuth is a later kind.
+_Avoid_: login, auth
+
+**Invite**:
+The Owner's offer to make someone an Admin, delivered by email. It carries an Invite Token.
+_Avoid_: signup link, registration
+
+**Invite Token**:
+The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded.
+_Avoid_: activation code, invite link (the link only carries the token)
+
+**Session**:
+One login. It lasts as long as its chain of refresh tokens. Logging out ends a Session.
+_Avoid_: connection, token
+
+**Actor**:
+Who performed an action: an Account, or the CLI.
+_Avoid_: user, caller
+
+**Audit Event**:
+The application's record that an Actor did something to a resource at a time.
+_Avoid_: log entry, audit log
+
+**Change Record**:
+The database's record that a row in an audited table was inserted, updated or deleted, whoever did it.
+_Avoid_: audit event (that is the application's record), history row
+
 ## Relationships
 
 - The **Newsletter** has many **Subscribers**.
@@ -106,6 +148,8 @@ _Avoid_: conflict, already exists
 - Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. If they give a different **Subscriber Name**, the new one replaces the old.
 - Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again. The **Confirmation Request Limit** caps how often.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
+- An **Account** has one role, **Owner** or **Admin**, and one **Account Status**. An **Owner** sends an **Invite** to make someone an **Admin**; the **Account** is **Invited** until its **Invite Token** is used with a password, then **Active**.
+- Logging in starts a **Session**. Every change made on an **Actor**'s behalf produces an **Audit Event**; the database separately keeps a **Change Record** of each change to an audited row.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
 
 ## Example dialogue

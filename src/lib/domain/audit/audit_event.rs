@@ -1,0 +1,169 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use super::actor::Actor;
+use crate::domain::shared::ids::AccountId;
+
+/// What happened. Names are dotted `<resource>.<event>` strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditAction {
+    OwnerCreated,
+    AccountInvited,
+    InviteResent,
+    InviteRevoked,
+    AccountActivated,
+    AccountRemoved,
+    PasswordReset,
+    SessionStarted,
+    SessionEnded,
+    SessionRevoked,
+}
+
+impl AuditAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuditAction::OwnerCreated => "account.owner_created",
+            AuditAction::AccountInvited => "account.invited",
+            AuditAction::InviteResent => "account.invite_resent",
+            AuditAction::InviteRevoked => "account.invite_revoked",
+            AuditAction::AccountActivated => "account.activated",
+            AuditAction::AccountRemoved => "account.removed",
+            AuditAction::PasswordReset => "account.password_reset",
+            AuditAction::SessionStarted => "session.started",
+            AuditAction::SessionEnded => "session.ended",
+            AuditAction::SessionRevoked => "session.revoked",
+        }
+    }
+}
+
+/// What the action was done to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resource {
+    kind: &'static str,
+    id: String,
+}
+
+impl Resource {
+    pub fn account(id: &AccountId) -> Self {
+        Self {
+            kind: "account",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn session(id: &Uuid) -> Self {
+        Self {
+            kind: "session",
+            id: id.to_string(),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// An append-only record of an action. Details never hold secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEvent {
+    occurred_at: DateTime<Utc>,
+    actor: Actor,
+    action: AuditAction,
+    resource: Resource,
+    details: BTreeMap<String, String>,
+}
+
+impl AuditEvent {
+    pub fn now(actor: Actor, action: AuditAction, resource: Resource) -> Self {
+        Self {
+            occurred_at: Utc::now(),
+            actor,
+            action,
+            resource,
+            details: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_detail(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.details.insert(key.to_string(), value.into());
+        self
+    }
+
+    pub fn occurred_at(&self) -> DateTime<Utc> {
+        self.occurred_at
+    }
+
+    pub fn actor(&self) -> &Actor {
+        &self.actor
+    }
+
+    pub fn action(&self) -> AuditAction {
+        self.action
+    }
+
+    pub fn resource(&self) -> &Resource {
+        &self.resource
+    }
+
+    pub fn details(&self) -> &BTreeMap<String, String> {
+        &self.details
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cli() -> Actor {
+        Actor::Cli {
+            os_user: "root".to_string(),
+        }
+    }
+
+    #[test]
+    fn every_action_has_a_dotted_name() {
+        let expected = [
+            (AuditAction::OwnerCreated, "account.owner_created"),
+            (AuditAction::AccountInvited, "account.invited"),
+            (AuditAction::InviteResent, "account.invite_resent"),
+            (AuditAction::InviteRevoked, "account.invite_revoked"),
+            (AuditAction::AccountActivated, "account.activated"),
+            (AuditAction::AccountRemoved, "account.removed"),
+            (AuditAction::PasswordReset, "account.password_reset"),
+            (AuditAction::SessionStarted, "session.started"),
+            (AuditAction::SessionEnded, "session.ended"),
+            (AuditAction::SessionRevoked, "session.revoked"),
+        ];
+        for (action, name) in expected {
+            assert_eq!(action.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn details_are_kept_in_key_order() {
+        let id = AccountId::new();
+        let event = AuditEvent::now(cli(), AuditAction::AccountInvited, Resource::account(&id))
+            .with_detail("role", "admin")
+            .with_detail("email", "a@example.com");
+
+        let keys: Vec<&str> = event.details().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["email", "role"]);
+        assert_eq!(event.resource().kind(), "account");
+        assert_eq!(event.resource().id(), id.as_uuid().to_string());
+        assert_eq!(event.action(), AuditAction::AccountInvited);
+    }
+
+    #[test]
+    fn session_resource_uses_the_uuid() {
+        let uuid = Uuid::new_v4();
+        let resource = Resource::session(&uuid);
+        assert_eq!(resource.kind(), "session");
+        assert_eq!(resource.id(), uuid.to_string());
+    }
+}

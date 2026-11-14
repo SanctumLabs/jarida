@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO credentials (id, account_id, kind, password_hash)\n            VALUES ($1, $2, 'password', $3)\n            ON CONFLICT (account_id) WHERE kind = 'password' DO UPDATE\n            SET password_hash = EXCLUDED.password_hash, updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fabade7e3ed448ac31b489227027b8bbbb17e642fd728351e845d3fccfa1b8c"
+}
