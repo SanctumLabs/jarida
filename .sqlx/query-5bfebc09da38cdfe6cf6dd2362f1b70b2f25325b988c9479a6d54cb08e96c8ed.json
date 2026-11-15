@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO newsletter_images\n                (id, newsletter_id, kind, object_key, status, expires_at)\n            VALUES ($1, $2, $3, $4, 'pending', $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5bfebc09da38cdfe6cf6dd2362f1b70b2f25325b988c9479a6d54cb08e96c8ed"
+}
