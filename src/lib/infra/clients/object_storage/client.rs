@@ -23,7 +23,8 @@ pub struct ObjectMeta {
 /// An S3-compatible object store holding one bucket.
 pub trait ObjectStorage: Send + Sync + Clone + 'static {
     /// Signs a `PUT` of `key` that the store accepts only with this `content_type` and
-    /// exactly `content_length` bytes, until `expires_in` has passed.
+    /// exactly `content_length` bytes, until `expires_in` has passed, and only while no object
+    /// exists under `key` (`If-None-Match: *`), so the request works at most once.
     fn presign_put(
         &self,
         key: &str,

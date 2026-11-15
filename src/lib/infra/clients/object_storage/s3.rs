@@ -108,6 +108,9 @@ impl ObjectStorage for S3ObjectStorage {
             .key(key)
             .content_type(content_type)
             .content_length(length)
+            // Signed, so the client must send it: the store refuses the PUT once an object
+            // exists under the key, and each upload URL works exactly once.
+            .if_none_match("*")
             .presigned(presigning)
             .await
             .map_err(|e| failure("presigning the upload", &e))?;

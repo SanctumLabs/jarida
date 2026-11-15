@@ -36,12 +36,41 @@ async fn a_presigned_put_with_its_headers_uploads() {
     let signed: Vec<&str> = signed.split(';').collect();
     assert!(signed.contains(&"content-length"), "{signed:?}");
     assert!(signed.contains(&"content-type"), "{signed:?}");
+    assert!(signed.contains(&"if-none-match"), "{signed:?}");
+    assert!(
+        presigned
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("if-none-match") && value == "*"),
+        "{:?}",
+        presigned.headers
+    );
     let response = put(&presigned.url, &presigned.headers, body).await;
 
     assert!(response.status().is_success(), "{}", response.status());
     let meta = assert_some!(client.head("icons/one").await.unwrap());
     assert_eq!(meta.size_bytes, 1_000);
     assert_eq!(meta.content_type.as_deref(), Some("image/png"));
+}
+
+/// The signed `If-None-Match: *` makes each upload URL work once: a second PUT through the same
+/// pre-signed request cannot replace the object, so a confirmed image never changes under its URL.
+#[tokio::test]
+async fn a_second_put_through_the_same_presigned_request_is_refused() {
+    let storage = spawn_storage().await;
+    let client = storage.client();
+    let presigned = client
+        .presign_put("icons/once", "image/png", 1_000, EXPIRY)
+        .await
+        .unwrap();
+    let first = put(&presigned.url, &presigned.headers, vec![1u8; 1_000]).await;
+    assert!(first.status().is_success(), "{}", first.status());
+
+    let second = put(&presigned.url, &presigned.headers, vec![2u8; 1_000]).await;
+
+    assert_eq!(second.status().as_u16(), 412, "{:?}", second.text().await);
+    let stored = client.read_prefix("icons/once", 1_000).await.unwrap();
+    assert_eq!(stored, vec![1u8; 1_000]);
 }
 
 /// Review Focus: the plan relies on the store, not our code, enforcing the declared size.

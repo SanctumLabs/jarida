@@ -7,8 +7,9 @@ use chrono::{DateTime, Utc};
 
 /// How a client uploads one Newsletter Image: a request it makes straight to object storage.
 ///
-/// The request is pre-signed for exactly the declared content type and size, so the client must
-/// send `headers` as given.
+/// The request is pre-signed for exactly the declared content type and size, and works only while
+/// nothing is stored under the key, so the client must send `headers` as given, and each upload
+/// works once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageUpload {
     pub object_key: ObjectKey,
