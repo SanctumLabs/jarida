@@ -1,3 +1,4 @@
 pub mod test_app;
 pub mod test_db;
+pub mod test_newsletters;
 pub mod test_storage;

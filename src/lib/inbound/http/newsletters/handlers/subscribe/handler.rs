@@ -1,13 +1,15 @@
+use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::newsletters::handlers::subscribe::subscribe_request_dto::{
+    ParseSubscribeHttpRequestError, SubscribeRequestDto,
+};
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use crate::inbound::http::subscriptions::handlers::dto::subscription_dto::SubscriptionResponseDto;
-use crate::inbound::http::subscriptions::handlers::subscribe::subscribe_request_dto::{
-    ParseSubscribeHttpRequestError, SubscribeRequestDto,
-};
 use actix_web::http::StatusCode;
 use actix_web::web;
+use uuid::Uuid;
 
 impl From<ParseSubscribeHttpRequestError> for ApiError {
     fn from(e: ParseSubscribeHttpRequestError) -> Self {
@@ -15,9 +17,12 @@ impl From<ParseSubscribeHttpRequestError> for ApiError {
     }
 }
 
+/// A Newsletter that is not Published is a `404`, whether it is a Draft, Deleted or unknown, so
+/// the public cannot tell them apart.
 impl From<SubscribeError> for ApiError {
     fn from(e: SubscribeError) -> Self {
         match e {
+            SubscribeError::NewsletterUnavailable => Self::NotFound(e.to_string()),
             SubscribeError::Duplicate { .. } | SubscribeError::ChangedConcurrently { .. } => {
                 Self::Conflict(e.to_string())
             }
@@ -29,12 +34,23 @@ impl From<SubscribeError> for ApiError {
     }
 }
 
+/// The Newsletter Id in a path. A malformed one names no Newsletter, so it is a `404`, worded as
+/// for an unavailable one.
+fn newsletter_id(raw: &str) -> Result<NewsletterId, ApiError> {
+    Uuid::parse_str(raw)
+        .map(NewsletterId::from)
+        .map_err(|_| SubscribeError::NewsletterUnavailable.into())
+}
+
+/// Subscribes to the Newsletter `{id}`.
 #[tracing::instrument(name = "Subscribe request", skip_all)]
 pub async fn subscribe<S: SubscriptionServicePort>(
+    id: web::Path<String>,
     request: web::Json<SubscribeRequestDto>,
     subscription_service: web::Data<S>,
 ) -> Result<ApiSuccess<SubscriptionResponseDto>, ApiError> {
-    let domain_req = request.try_into_domain()?;
+    let newsletter_id = newsletter_id(&id)?;
+    let domain_req = request.try_into_domain(newsletter_id)?;
     let subscription = subscription_service.subscribe(&domain_req).await?;
 
     Ok(ApiSuccess::new(
@@ -62,6 +78,7 @@ mod tests {
     #[derive(Debug, Clone)]
     enum StubService {
         Subscribes,
+        NewsletterUnavailable,
         Duplicate,
         TooManyConfirmationRequests,
         Fails,
@@ -70,10 +87,11 @@ mod tests {
     impl SubscriptionServicePort for StubService {
         async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
             match self {
-                StubService::Subscribes => Ok(Subscription::pending(Subscriber::new(
-                    req.name().clone(),
-                    req.email().clone(),
-                ))),
+                StubService::Subscribes => Ok(Subscription::pending(
+                    Subscriber::new(req.name().clone(), req.email().clone()),
+                    *req.newsletter_id(),
+                )),
+                StubService::NewsletterUnavailable => Err(SubscribeError::NewsletterUnavailable),
                 StubService::Duplicate => Err(SubscribeError::Duplicate {
                     email: req.email().clone(),
                 }),
@@ -92,33 +110,81 @@ mod tests {
         }
     }
 
-    /// POSTs `body` to the subscribe route backed by `service`; returns the status and body.
-    async fn post_subscribe(service: StubService, body: &'static str) -> (u16, String) {
+    const NEWSLETTER_ID: &str = "6f1c3d1e-8a4b-4c55-9a0e-3b1f2c4d5e6f";
+
+    fn subscribe_request(uri: &str, body: &str) -> test::TestRequest {
+        test::TestRequest::post()
+            .uri(uri)
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(body.to_string())
+    }
+
+    /// POSTs `body` to `uri` against `service`; returns the status and body.
+    async fn post(service: StubService, uri: &str, body: &str) -> (u16, String) {
         let app = test::init_service(App::new().service(ApiV1::scope(
             web::Data::new(service),
             web::Data::new(UnusedAccessService),
         )))
         .await;
-        let request = test::TestRequest::post()
-            .uri("/api/v1/subscriptions")
-            .insert_header(("Content-Type", "application/json"))
-            .set_payload(body)
-            .to_request();
-        let response = test::call_service(&app, request).await;
+        let response = test::call_service(&app, subscribe_request(uri, body).to_request()).await;
         let status = response.status().as_u16();
         let body = test::read_body(response).await;
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// POSTs `body` to the subscribe route of [NEWSLETTER_ID] backed by `service`.
+    async fn post_subscribe(service: StubService, body: &str) -> (u16, String) {
+        post(
+            service,
+            &format!("/api/v1/newsletters/{NEWSLETTER_ID}/subscriptions"),
+            body,
+        )
+        .await
+    }
+
     const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula@example.com"}"#;
 
     #[actix_web::test]
-    async fn a_valid_request_returns_the_pending_subscription() {
+    async fn a_valid_request_returns_the_pending_subscription_to_the_newsletter() {
         let (status, body) = post_subscribe(StubService::Subscribes, VALID_BODY).await;
 
         assert_eq!(status, 200);
         assert!(body.contains(r#""status":"pending""#), "{body}");
         assert!(body.contains(r#""email":"ursula@example.com""#), "{body}");
+        assert!(
+            body.contains(&format!(r#""newsletter_id":"{NEWSLETTER_ID}""#)),
+            "{body}"
+        );
+    }
+
+    /// Draft, Deleted and unknown Newsletters look the same to the public.
+    #[actix_web::test]
+    async fn subscribing_to_an_unavailable_newsletter_returns_404() {
+        let (status, body) = post_subscribe(StubService::NewsletterUnavailable, VALID_BODY).await;
+
+        assert_eq!(status, 404);
+        assert!(body.contains("newsletter not found"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn a_malformed_newsletter_id_returns_404() {
+        for id in ["not-a-uuid", "123", "6f1c3d1e-8a4b-4c55-9a0e"] {
+            let (status, body) = post(
+                StubService::Subscribes,
+                &format!("/api/v1/newsletters/{id}/subscriptions"),
+                VALID_BODY,
+            )
+            .await;
+
+            assert_eq!(status, 404, "{id}");
+            assert!(body.contains("newsletter not found"), "{id} -> {body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn the_old_subscribe_route_is_gone() {
+        let (status, _) = post(StubService::Subscribes, "/api/v1/subscriptions", VALID_BODY).await;
+        assert_eq!(status, 404);
     }
 
     #[actix_web::test]
@@ -134,11 +200,11 @@ mod tests {
             web::Data::new(UnusedAccessService),
         )))
         .await;
-        let request = test::TestRequest::post()
-            .uri("/api/v1/subscriptions")
-            .insert_header(("Content-Type", "application/json"))
-            .set_payload(VALID_BODY)
-            .to_request();
+        let request = subscribe_request(
+            &format!("/api/v1/newsletters/{NEWSLETTER_ID}/subscriptions"),
+            VALID_BODY,
+        )
+        .to_request();
 
         let response = test::call_service(&app, request).await;
 

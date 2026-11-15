@@ -1,11 +1,15 @@
-use crate::domain::newsletter::entities::id::{SubscriberId, SubscriptionId};
+use crate::domain::newsletter::entities::id::{NewsletterId, SubscriberId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
-use crate::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
+use crate::domain::newsletter::ports::subscription_datastore::{
+    NewsletterSummary, SubscriptionDatastorePort,
+};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::email::EmailAddress;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::infra::database::postgres_client::PostgresClient;
@@ -21,6 +25,12 @@ use uuid::Uuid;
 /// Writes happen in one transaction. A Subscriber has one row however many Subscriptions they
 /// have had, and a Subscription has one token per Confirmation Request: the newest token's
 /// `created_at` is when its latest Confirmation Request went out.
+///
+/// Every write takes its locks in one order: first the Subscription's `newsletters` row
+/// `FOR SHARE` (see [`SubscriptionDatastore::lock_newsletter`]), then the Subscriber's
+/// `subscribers` row `FOR UPDATE`. Newsletter writes lock `newsletters` rows `FOR NO KEY UPDATE`
+/// first and never touch `subscribers` or `subscriptions`, so no two transactions wait on each
+/// other in opposite orders.
 #[derive(Debug, Clone)]
 pub struct SubscriptionDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -36,9 +46,53 @@ impl SubscriptionDatastore {
         Self { client }
     }
 
+    /// Locks the Newsletter `id`'s row `FOR SHARE` until `tx` ends, and returns its status, or
+    /// `None` if there is no such Newsletter. It is the first lock every write takes.
+    ///
+    /// `FOR SHARE` conflicts with the `FOR NO KEY UPDATE` that every Newsletter write (Publish,
+    /// Delete, Restore) takes, so a Subscribe or Confirm write and a change of the Newsletter's
+    /// status run one after the other: the status read here holds until `tx` commits. It does not
+    /// conflict with other `FOR SHARE` locks, so Subscribes to one Newsletter do not wait on each
+    /// other here. A purged Newsletter is Deleted.
+    #[tracing::instrument(
+        name = "Lock a newsletter row in the database",
+        skip_all,
+        fields(newsletter_id = %id.as_uuid())
+    )]
+    async fn lock_newsletter(
+        tx: &mut Transaction<'_, Postgres>,
+        id: &NewsletterId,
+    ) -> Result<Option<NewsletterStatus>, anyhow::Error> {
+        let status = sqlx::query_scalar!(
+            r#"SELECT status FROM newsletters WHERE id = $1 FOR SHARE"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock newsletter {}", id.as_uuid()))?;
+
+        status.as_deref().map(newsletter_status).transpose()
+    }
+
+    /// Locks the Subscription's Newsletter (see [`SubscriptionDatastore::lock_newsletter`]) and
+    /// refuses unless it is Published.
+    async fn lock_published_newsletter(
+        tx: &mut Transaction<'_, Postgres>,
+        subscription: &Subscription,
+    ) -> Result<(), SubscribeError> {
+        match Self::lock_newsletter(tx, subscription.newsletter_id()).await? {
+            Some(NewsletterStatus::Published) => Ok(()),
+            status => {
+                tracing::debug!(?status, "the newsletter is not published");
+                Err(SubscribeError::NewsletterUnavailable)
+            }
+        }
+    }
+
     /// Locks a Subscriber's row until `tx` ends. Every write that depends on a Subscription's
-    /// status takes this lock first (Subscribe writes and Confirm), so those writes for one
-    /// Subscriber run one at a time. A Subscriber with no row yet has nothing to lock.
+    /// status takes this lock (Subscribe writes and Confirm), right after the Newsletter's, so
+    /// those writes for one Subscriber run one at a time. A Subscriber with no row yet has nothing
+    /// to lock.
     #[tracing::instrument(
         name = "Lock a subscriber row in the database",
         skip_all,
@@ -62,9 +116,10 @@ impl SubscriptionDatastore {
     }
 
     /// Locks a returning Subscriber's row until `tx` ends, so concurrent Subscribes for them run
-    /// one at a time, then reads their latest Subscription's id and status and how many
-    /// Confirmation Requests they have been sent. A new Subscriber has no row to lock; a
-    /// concurrent insert of them fails on the unique email instead.
+    /// one at a time, then reads their latest Subscription to the Newsletter `newsletter_id` (its
+    /// id and status) and how many Confirmation Requests they have been sent, to any Newsletter.
+    /// A new Subscriber has no row to lock; a concurrent insert of them fails on the unique email
+    /// instead.
     #[tracing::instrument(
         name = "Lock and read a subscriber row in the database",
         skip_all,
@@ -75,15 +130,17 @@ impl SubscriptionDatastore {
     async fn lock_and_read(
         tx: &mut Transaction<'_, Postgres>,
         subscriber: &Subscriber,
+        newsletter_id: &NewsletterId,
     ) -> Result<(Option<(Uuid, String)>, usize), anyhow::Error> {
         Self::lock_subscriber(tx, subscriber).await?;
 
         let latest = sqlx::query!(
             r#"SELECT id, status FROM subscriptions
-            WHERE subscriber_id = $1
+            WHERE subscriber_id = $1 AND newsletter_id = $2
             ORDER BY subscribed_at DESC, id DESC
             LIMIT 1"#,
             subscriber.id().as_uuid(),
+            newsletter_id.as_uuid(),
         )
         .fetch_optional(&mut **tx)
         .await
@@ -115,7 +172,8 @@ impl SubscriptionDatastore {
         ))
     }
 
-    /// Inserts a new Subscriber, or gives a returning one (same id) the name they gave this time.
+    /// Inserts a new Subscriber. A returning one (same id) is left as stored: their Subscriber Name
+    /// stays the first one they gave.
     #[tracing::instrument(
         name = "Save a new subscriber in the database",
         skip_all,
@@ -129,7 +187,7 @@ impl SubscriptionDatastore {
     ) -> Result<(), SubscribeError> {
         sqlx::query!(
             r#"INSERT INTO subscribers(id, name, email) VALUES ($1, $2, $3)
-            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = now()"#,
+            ON CONFLICT (id) DO NOTHING"#,
             subscriber.id().as_uuid(),
             subscriber.name().as_ref(),
             subscriber.email().as_ref(),
@@ -187,6 +245,35 @@ impl SubscriptionDatastore {
 }
 
 impl SubscriptionDatastorePort for SubscriptionDatastore {
+    #[tracing::instrument(
+        name = "Find a newsletter for subscribing in the database",
+        skip_all,
+        fields(newsletter_id = %id.as_uuid())
+    )]
+    async fn find_newsletter(
+        &self,
+        id: &NewsletterId,
+    ) -> Result<Option<NewsletterSummary>, anyhow::Error> {
+        let row = sqlx::query!(
+            r#"SELECT id, name, status FROM newsletters WHERE id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to look up newsletter {}", id.as_uuid()))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("newsletter {} is stored with invalid data", row.id);
+        Ok(Some(NewsletterSummary {
+            id: NewsletterId::from(row.id),
+            name: NewsletterName::new(&row.name).with_context(context)?,
+            status: newsletter_status(&row.status)?,
+        }))
+    }
+
     #[tracing::instrument(name = "Fetching a subscriber by email", skip_all)]
     async fn find_subscriber(
         &self,
@@ -222,6 +309,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
     async fn find_latest_subscription(
         &self,
         subscriber: &Subscriber,
+        newsletter_id: &NewsletterId,
     ) -> Result<Option<Subscription>, SubscribeError> {
         let row = sqlx::query!(
             r#"SELECT s.id, s.status, s.subscribed_at,
@@ -230,17 +318,19 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                     s.subscribed_at
                 ) AS "confirmation_requested_at!"
             FROM subscriptions s
-            WHERE s.subscriber_id = $1
+            WHERE s.subscriber_id = $1 AND s.newsletter_id = $2
             ORDER BY s.subscribed_at DESC, s.id DESC
             LIMIT 1"#,
             subscriber.id().as_uuid(),
+            newsletter_id.as_uuid(),
         )
         .fetch_optional(self.client.pool())
         .await
         .with_context(|| {
             format!(
-                "failed to look up the latest subscription of subscriber {}",
-                subscriber.id().as_uuid()
+                "failed to look up the latest subscription of subscriber {} to newsletter {}",
+                subscriber.id().as_uuid(),
+                newsletter_id.as_uuid()
             )
         })?;
 
@@ -251,6 +341,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Ok(Some(Subscription::restore(
             SubscriptionId::from(row.id),
             subscriber.clone(),
+            *newsletter_id,
             SubscriptionStatus::try_from(row.status.as_str())
                 .with_context(|| format!("subscription {} is stored with invalid data", row.id))?,
             row.subscribed_at,
@@ -312,7 +403,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
-        let (latest, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        // The first lock: see the lock order on [SubscriptionDatastore].
+        Self::lock_published_newsletter(&mut tx, subscription).await?;
+        let (latest, sent) =
+            Self::lock_and_read(&mut tx, subscriber, subscription.newsletter_id()).await?;
         let latest_id = latest.map(|(id, _)| id);
         if latest_id != expected_latest.map(SubscriptionId::as_uuid) || sent != expected_requests {
             tracing::debug!(sent, expected_requests, "subscriber changed concurrently");
@@ -324,15 +418,22 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         Self::save_subscriber(&mut tx, subscriber).await?;
 
         sqlx::query!(
-            r#"INSERT INTO subscriptions(id, subscriber_id, status, subscribed_at) VALUES ($1, $2, $3, $4)"#,
+            r#"INSERT INTO subscriptions(id, subscriber_id, newsletter_id, status, subscribed_at)
+            VALUES ($1, $2, $3, $4, $5)"#,
             subscription.id().as_uuid(),
             subscriber.id().as_uuid(),
+            subscription.newsletter_id().as_uuid(),
             subscription.status().as_str(),
             subscription.subscribed_at(),
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("failed to save subscription {}", subscription.id().as_uuid()))?;
+        .with_context(|| {
+            format!(
+                "failed to save subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
 
         Self::save_token(&mut tx, subscription, token).await?;
 
@@ -366,7 +467,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
-        let (latest, sent) = Self::lock_and_read(&mut tx, subscriber).await?;
+        // The first lock: see the lock order on [SubscriptionDatastore].
+        Self::lock_published_newsletter(&mut tx, subscription).await?;
+        let (latest, sent) =
+            Self::lock_and_read(&mut tx, subscriber, subscription.newsletter_id()).await?;
         let pending = SubscriptionStatus::Pending.as_str();
         if latest.as_ref().map(|(id, status)| (*id, status.as_str()))
             != Some((subscription.id().as_uuid(), pending))
@@ -378,7 +482,6 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             });
         }
 
-        Self::save_subscriber(&mut tx, subscriber).await?;
         Self::save_token(&mut tx, subscription, token).await?;
 
         tx.commit()
@@ -394,7 +497,8 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         token: &ConfirmationToken,
     ) -> Result<Option<Subscription>, ConfirmError> {
         let row = sqlx::query!(
-            r#"SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email,
+            r#"SELECT s.id, s.newsletter_id, s.status, s.subscribed_at,
+                b.id AS subscriber_id, b.name, b.email,
                 (SELECT max(l.created_at) FROM subscription_tokens l WHERE l.subscription_id = s.id)
                     AS "confirmation_requested_at!"
             FROM subscription_tokens t
@@ -420,6 +524,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         let subscription = Subscription::restore(
             SubscriptionId::from(row.id),
             subscriber,
+            NewsletterId::from(row.newsletter_id),
             SubscriptionStatus::try_from(row.status.as_str()).with_context(context)?,
             row.subscribed_at,
             row.confirmation_requested_at,
@@ -446,6 +551,25 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .await
             .context("failed to start a transaction")?;
 
+        // The first lock: see the lock order on [SubscriptionDatastore]. A Deleted Newsletter's
+        // Subscriptions stay as they are.
+        let newsletter_id = subscription.newsletter_id();
+        match Self::lock_newsletter(&mut tx, newsletter_id).await? {
+            Some(NewsletterStatus::Deleted) => {
+                tracing::debug!("the newsletter is deleted");
+                return Err(ConfirmError::NewsletterDeleted);
+            }
+            Some(_) => {}
+            None => {
+                return Err(anyhow!(
+                    "subscription {} is to newsletter {}, which does not exist",
+                    subscription.id().as_uuid(),
+                    newsletter_id.as_uuid()
+                )
+                .into());
+            }
+        }
+
         // Wait for any Subscribe write in progress for this Subscriber, so a resend that checked
         // the Subscription was Pending finishes before it becomes Confirmed, never after.
         Self::lock_subscriber(&mut tx, subscription.subscriber()).await?;
@@ -470,6 +594,15 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
         Ok(())
     }
+}
+
+/// The domain status of a stored `newsletters.status`. `purged` is a storage detail: a Permanently
+/// Deleted Newsletter, which is still Deleted.
+fn newsletter_status(stored: &str) -> Result<NewsletterStatus, anyhow::Error> {
+    if stored == "purged" {
+        return Ok(NewsletterStatus::Deleted);
+    }
+    NewsletterStatus::try_from(stored).context("a newsletter is stored with an invalid status")
 }
 
 fn is_unique_constraint_violation(err: &sqlx::Error) -> bool {

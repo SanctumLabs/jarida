@@ -1,11 +1,23 @@
-use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::email::EmailAddress;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use chrono::{DateTime, Utc};
+
+/// What Subscribe and Confirm need to know about a Newsletter: whether it accepts them, and what
+/// to call it in the Confirmation Request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsletterSummary {
+    pub id: NewsletterId,
+    pub name: NewsletterName,
+    /// A Permanently Deleted Newsletter is [NewsletterStatus::Deleted].
+    pub status: NewsletterStatus,
+}
 
 /// `SubscriptionDatastorePort` represents a store of Subscriptions and their Subscribers.
 ///
@@ -16,22 +28,35 @@ use chrono::{DateTime, Utc};
 /// Confirmation Requests ever sent to a Subscriber only grows. The writes below take that number
 /// as the caller last read it (`expected_requests`): the caller decided from what it read that
 /// the write is allowed, so the writes MUST check, atomically with writing, that it is unchanged.
-/// They check the latest Subscription the caller read the same way, because the caller reads the
-/// latest Subscription and the count in separate steps: a concurrent Subscribe can commit between
-/// them, so the count alone can match a state the caller never saw.
+/// They check the latest Subscription to the Newsletter the caller read the same way, because the
+/// caller reads the latest Subscription and the count in separate steps: a concurrent Subscribe
+/// can commit between them, so the count alone can match a state the caller never saw.
 /// Concurrent writes for one Subscriber are serialised.
+///
+/// The caller also read the Newsletter, but it can be Deleted before the write. So every write
+/// re-checks the Newsletter's status atomically with writing, and a write and a change of the
+/// Newsletter's status are serialised: once a Delete has committed, no Subscribe write for that
+/// Newsletter succeeds.
 pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
+    /// Asynchronously find the Newsletter `id`, whatever its status, if it exists.
+    fn find_newsletter(
+        &self,
+        id: &NewsletterId,
+    ) -> impl Future<Output = Result<Option<NewsletterSummary>, anyhow::Error>> + Send;
+
     /// Asynchronously find the Subscriber with `email`, if any.
     fn find_subscriber(
         &self,
         email: &EmailAddress,
     ) -> impl Future<Output = Result<Option<Subscriber>, SubscribeError>> + Send;
 
-    /// Asynchronously find `subscriber`'s most recent [Subscription] by Subscribed At, if any. Its
-    /// `confirmation_requested_at` is when its newest Confirmation Token was issued.
+    /// Asynchronously find `subscriber`'s most recent [Subscription] to the Newsletter
+    /// `newsletter_id` by Subscribed At, if any. Its `confirmation_requested_at` is when its newest
+    /// Confirmation Token was issued.
     fn find_latest_subscription(
         &self,
         subscriber: &Subscriber,
+        newsletter_id: &NewsletterId,
     ) -> impl Future<Output = Result<Option<Subscription>, SubscribeError>> + Send;
 
     /// Asynchronously find when every Confirmation Request ever sent to `subscriber` was sent,
@@ -42,15 +67,19 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Vec<DateTime<Utc>>, SubscribeError>> + Send;
 
     /// Asynchronously persist a new [Subscription] and the [ConfirmationToken] of its first
-    /// Confirmation Request, all or nothing. Its Subscriber is stored too: inserted when new, or
-    /// given the Subscription's Subscriber Name when they already exist.
+    /// Confirmation Request, all or nothing. Its Subscriber is inserted when new; an existing
+    /// Subscriber is left as stored, so their Subscriber Name stays the first one they gave.
     ///
     /// # Errors
     ///
+    /// - MUST return [SubscribeError::NewsletterUnavailable] if the Subscription's Newsletter is
+    ///   not Published when written.
     /// - MUST return [SubscribeError::ChangedConcurrently] if a different Subscriber with the same
-    ///   Email Address already exists, if the Subscriber's latest Subscription by Subscribed At is
-    ///   not `expected_latest` (`None`: they have none), or if the Subscriber has been sent other
-    ///   than `expected_requests` Confirmation Requests. Nothing is persisted in any of these cases.
+    ///   Email Address already exists, if the Subscriber's latest Subscription to the Newsletter by
+    ///   Subscribed At is not `expected_latest` (`None`: they have none), or if the Subscriber has
+    ///   been sent other than `expected_requests` Confirmation Requests, to any Newsletter.
+    ///
+    /// Nothing is persisted in any of these cases.
     fn insert_subscription(
         &self,
         subscription: &Subscription,
@@ -61,14 +90,17 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
 
     /// Asynchronously record another Confirmation Request for an existing Pending [Subscription]:
     /// store `token` as its newest Confirmation Token, issued at the Subscription's
-    /// `confirmation_requested_at`, and store its Subscriber's current Subscriber Name. Earlier
-    /// tokens keep identifying the Subscription.
+    /// `confirmation_requested_at`. Earlier tokens keep identifying the Subscription.
     ///
     /// # Errors
     ///
+    /// - MUST return [SubscribeError::NewsletterUnavailable] if the Subscription's Newsletter is
+    ///   not Published when written.
     /// - MUST return [SubscribeError::ChangedConcurrently] if `subscription` is no longer its
-    ///   Subscriber's latest Subscription, is no longer Pending, or if the Subscriber has been
-    ///   sent other than `expected_requests` Confirmation Requests. Nothing is persisted then.
+    ///   Subscriber's latest Subscription to the Newsletter, is no longer Pending, or if the
+    ///   Subscriber has been sent other than `expected_requests` Confirmation Requests.
+    ///
+    /// Nothing is persisted in any of these cases.
     fn renew_confirmation_request(
         &self,
         subscription: &Subscription,
@@ -87,6 +119,11 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     ///
     /// MUST be serialized with the Subscribe writes for the same Subscriber, so a Confirmation
     /// Request is never recorded for a Subscription after it became Confirmed.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [ConfirmError::NewsletterDeleted], and store nothing, if the Subscription's
+    ///   Newsletter is Deleted when written.
     fn update_subscription_status(
         &self,
         subscription: &Subscription,

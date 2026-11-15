@@ -24,6 +24,11 @@ pub enum ConfirmError {
     #[error("no subscription has this confirmation token")]
     UnknownToken,
 
+    /// The Subscription's Newsletter is Deleted. The Subscription stays Pending; if the Newsletter
+    /// is Restored, the same token Confirms it while its Confirmation Window is open.
+    #[error("this newsletter is no longer available")]
+    NewsletterDeleted,
+
     /// The Subscription was given this Confirmation Token, but it is Expired.
     #[error(transparent)]
     Expired(#[from] SubscriptionExpired),

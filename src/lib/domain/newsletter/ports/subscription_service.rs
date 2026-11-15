@@ -7,16 +7,19 @@ use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, S
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
 pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
-    /// Subscribe, sending a Confirmation Request for a Pending [Subscription] and returning it. A
-    /// new Email Address makes a new Subscriber; a known one reuses its Subscriber, whose
-    /// Subscriber Name becomes the one in the request. A Subscriber whose latest Subscription is
-    /// Pending and not Expired gets that Subscription back with a new Confirmation Token and a
-    /// restarted Confirmation Window; otherwise a new Pending Subscription is created.
+    /// Subscribe to the request's Newsletter, sending a Confirmation Request for a Pending
+    /// [Subscription] and returning it. A new Email Address makes a new Subscriber; a known one
+    /// reuses its Subscriber, whose Subscriber Name stays the one they first gave. A Subscriber
+    /// whose latest Subscription to the Newsletter is Pending and not Expired gets that
+    /// Subscription back with a new Confirmation Token and a restarted Confirmation Window;
+    /// otherwise a new Pending Subscription is created.
     ///
     /// # Errors
     ///
+    /// - [SubscribeError::NewsletterUnavailable] if the Newsletter is a Draft, Deleted, or does
+    ///   not exist.
     /// - [SubscribeError::Duplicate] if the Subscriber with the Email Address already has a
-    ///   Confirmed Subscription.
+    ///   Confirmed Subscription to the Newsletter.
     /// - [SubscribeError::TooManyConfirmationRequests] if the Subscriber has been sent as many
     ///   Confirmation Requests as the Confirmation Request Limit allows.
     fn subscribe(
@@ -30,6 +33,8 @@ pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - [ConfirmError::UnknownToken] if no Subscription was given the Confirmation Token.
+    /// - [ConfirmError::NewsletterDeleted] if the Subscription's Newsletter is Deleted. The
+    ///   Subscription stays as it is.
     /// - [ConfirmError::Expired] if the Subscription is Expired.
     fn confirm(
         &self,

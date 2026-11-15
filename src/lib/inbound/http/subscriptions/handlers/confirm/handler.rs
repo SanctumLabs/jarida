@@ -19,11 +19,12 @@ impl From<ParseConfirmHttpRequestError> for ApiError {
 /// not exist, and there are no credentials the client could present to change that (a 401 would
 /// also oblige us to send a `WWW-Authenticate` challenge). An Expired Subscription is a 410: the
 /// token is known, but what it confirmed is gone for good, and Subscribing again is the way on.
+/// A Deleted Newsletter is a 410 too: the Newsletter is gone, though a Restore would bring it back.
 impl From<ConfirmError> for ApiError {
     fn from(e: ConfirmError) -> Self {
         match e {
             ConfirmError::UnknownToken => Self::NotFound(e.to_string()),
-            ConfirmError::Expired(_) => Self::Gone(e.to_string()),
+            ConfirmError::NewsletterDeleted | ConfirmError::Expired(_) => Self::Gone(e.to_string()),
             ConfirmError::Unknown(cause) => cause.into(),
         }
     }
@@ -44,6 +45,7 @@ pub async fn confirm<S: SubscriptionServicePort>(
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::newsletter::entities::id::NewsletterId;
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::{Subscription, SubscriptionExpired};
     use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
@@ -65,6 +67,7 @@ mod tests {
     enum StubService {
         Confirms,
         UnknownToken,
+        NewsletterDeleted,
         Expired,
         Fails,
     }
@@ -77,16 +80,20 @@ mod tests {
         async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
             match self {
                 StubService::Confirms => {
-                    let mut subscription = Subscription::pending(Subscriber::new(
-                        SubscriberName::new("le guin").unwrap(),
-                        EmailAddress::new("ursula@example.com").unwrap(),
-                    ));
+                    let mut subscription = Subscription::pending(
+                        Subscriber::new(
+                            SubscriberName::new("le guin").unwrap(),
+                            EmailAddress::new("ursula@example.com").unwrap(),
+                        ),
+                        NewsletterId::new(),
+                    );
                     subscription
                         .confirm(&Utc::now(), &ConfirmationWindow::from_hours(24).unwrap())
                         .unwrap();
                     Ok(subscription)
                 }
                 StubService::UnknownToken => Err(ConfirmError::UnknownToken),
+                StubService::NewsletterDeleted => Err(ConfirmError::NewsletterDeleted),
                 StubService::Expired => Err(SubscriptionExpired {
                     expired_at: Utc::now(),
                 }
@@ -135,6 +142,17 @@ mod tests {
 
         assert_eq!(status, 410);
         assert!(body.contains("expired"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn confirming_for_a_deleted_newsletter_returns_410_with_the_reason() {
+        let (status, body) = get_confirm(StubService::NewsletterDeleted, VALID_QUERY).await;
+
+        assert_eq!(status, 410);
+        assert!(
+            body.contains("this newsletter is no longer available"),
+            "{body}"
+        );
     }
 
     #[actix_web::test]

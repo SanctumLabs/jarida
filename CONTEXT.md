@@ -103,17 +103,17 @@ The message sent to a Subscriber's Email Address each time they Subscribe, carry
 _Avoid_: welcome email, verification email, invite
 
 **Confirmation Request Limit**:
-How many Confirmation Requests a Subscriber can be sent within a rolling period, however many times they Subscribe and whatever Subscriber Name they give. Subscribing past it is refused until enough earlier requests leave the period. It is configurable; the default is 3 an hour.
+How many Confirmation Requests a Subscriber can be sent within a rolling period, however many times they Subscribe, to whichever Newsletters, and whatever Subscriber Name they give. Subscribing past it is refused until enough earlier requests leave the period. It is configurable; the default is 3 an hour.
 _Avoid_: rate limit, throttle, quota
 
 ### Actions and outcomes
 
 **Subscribe**:
-To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request for a Pending Subscription: the Subscriber's Current one if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address.
+To ask to receive one Published Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request, naming the Newsletter, for a Pending Subscription to it: the Subscriber's Current one to that Newsletter if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address. A Draft or Deleted Newsletter cannot be Subscribed to.
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:
-To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed.
+To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed, and nor can a Subscription to a Deleted Newsletter until it is Restored.
 _Avoid_: verify, activate, validate
 
 **Unknown Token**:

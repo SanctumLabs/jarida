@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, status FROM subscriptions\n            WHERE subscriber_id = $1\n            ORDER BY subscribed_at DESC, id DESC\n            LIMIT 1",
+  "query": "SELECT id, status FROM subscriptions\n            WHERE subscriber_id = $1 AND newsletter_id = $2\n            ORDER BY subscribed_at DESC, id DESC\n            LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -28,6 +28,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -36,5 +37,5 @@
       false
     ]
   },
-  "hash": "1bcefa53fa258a3ef8a80570ae86ba27bbb2f6b29610134947e2f85280dd736a"
+  "hash": "577ca220a2622b282383b014d7322776a1a06ad7b36133a6b65cdfe0ce86a7b7"
 }

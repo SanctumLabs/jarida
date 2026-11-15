@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id, s.status, s.subscribed_at,\n                COALESCE(\n                    (SELECT max(t.created_at) FROM subscription_tokens t WHERE t.subscription_id = s.id),\n                    s.subscribed_at\n                ) AS \"confirmation_requested_at!\"\n            FROM subscriptions s\n            WHERE s.subscriber_id = $1\n            ORDER BY s.subscribed_at DESC, s.id DESC\n            LIMIT 1",
+  "query": "SELECT s.id, s.status, s.subscribed_at,\n                COALESCE(\n                    (SELECT max(t.created_at) FROM subscription_tokens t WHERE t.subscription_id = s.id),\n                    s.subscribed_at\n                ) AS \"confirmation_requested_at!\"\n            FROM subscriptions s\n            WHERE s.subscriber_id = $1 AND s.newsletter_id = $2\n            ORDER BY s.subscribed_at DESC, s.id DESC\n            LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -45,6 +45,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -55,5 +56,5 @@
       null
     ]
   },
-  "hash": "bc125833f6d63f6e075830b5f1d3213c6bb851cf5eaa2031c3b1f8d4d11f20ad"
+  "hash": "62a0e7967fe74b7f99dbcd4549ad92e8b56baf18efe7cfb653b9cfd0c655f81d"
 }

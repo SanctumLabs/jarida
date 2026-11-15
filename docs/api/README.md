@@ -19,8 +19,19 @@ A `204` has no body.
 
 | Method | Path | Body | Answers |
 |---|---|---|---|
-| `POST` | `/api/v1/subscriptions` | `{name, email}` | `200`, `400`, `409`, `429` |
+| `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `200`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/v1/subscriptions/confirm?token=<token>` | | `200`, `400`, `404`, `410` |
+
+- **Subscribing** is to one Newsletter, by its id. Only a Published Newsletter accepts it: a Draft,
+  a Deleted or an unknown Newsletter, and a malformed id, all get `404 newsletter not found`. A
+  Subscriber who already has a Confirmed Subscription to that Newsletter gets `409`. The Subscriber
+  Name is the one given the first time an email address subscribed, to any Newsletter; subscribing
+  again never changes it. At most 3 Confirmation Requests an hour go to one email address, across
+  all Newsletters (`subscriptions.confirmation_requests_per_period`), then `429` with `Retry-After`.
+- **Confirming** answers `404` for an unknown token, and `410` for an Expired Subscription or a
+  Deleted Newsletter (`this newsletter is no longer available`). The Subscription stays Pending in
+  both cases; if the Newsletter is Restored, the same link works again within the Confirmation
+  Window.
 
 ## Authentication
 

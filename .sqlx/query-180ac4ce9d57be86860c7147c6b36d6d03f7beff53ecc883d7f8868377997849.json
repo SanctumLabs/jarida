@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id, s.status, s.subscribed_at, b.id AS subscriber_id, b.name, b.email,\n                (SELECT max(l.created_at) FROM subscription_tokens l WHERE l.subscription_id = s.id)\n                    AS \"confirmation_requested_at!\"\n            FROM subscription_tokens t\n            JOIN subscriptions s ON s.id = t.subscription_id\n            JOIN subscribers b ON b.id = s.subscriber_id\n            WHERE t.token = $1",
+  "query": "SELECT s.id, s.newsletter_id, s.status, s.subscribed_at,\n                b.id AS subscriber_id, b.name, b.email,\n                (SELECT max(l.created_at) FROM subscription_tokens l WHERE l.subscription_id = s.id)\n                    AS \"confirmation_requested_at!\"\n            FROM subscription_tokens t\n            JOIN subscriptions s ON s.id = t.subscription_id\n            JOIN subscribers b ON b.id = s.subscriber_id\n            WHERE t.token = $1",
   "describe": {
     "columns": [
       {
@@ -16,6 +16,17 @@
       },
       {
         "ordinal": 1,
+        "name": "newsletter_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "subscriptions",
+            "name": "newsletter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "subscribed_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "subscriber_id",
         "type_info": "Uuid",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "email",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "confirmation_requested_at!",
         "type_info": "Timestamptz",
         "origin": "Expression"
@@ -88,8 +99,9 @@
       false,
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "5c5980cf38eb531c542369cc2c79c3cbff1953d751faaa1234c22541ed00ac33"
+  "hash": "180ac4ce9d57be86860c7147c6b36d6d03f7beff53ecc883d7f8868377997849"
 }

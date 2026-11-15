@@ -23,7 +23,7 @@ headers:
 method: POST
 name: Create Subscription
 sortPriority: -1792394466653.0
-url: ${[ BASE_URL ]}/api/v1/subscriptions
+url: ${[ BASE_URL ]}/api/v1/newsletters/${[ NEWSLETTER_ID ]}/subscriptions
 urlParameters: []
 settingSendCookies:
   enabled: false

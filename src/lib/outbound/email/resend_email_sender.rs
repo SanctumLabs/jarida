@@ -3,12 +3,15 @@ use crate::domain::access::values::InviteToken;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
 use crate::outbound::datastore::tokens::digest;
-use crate::outbound::email::{INVITE_SUBJECT, confirmation_link, invite_link};
+use crate::outbound::email::{
+    INVITE_SUBJECT, confirmation_link, confirmation_subject, escape_html, invite_link,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -107,6 +110,7 @@ impl EmailSenderPort for ResendEmailSender {
     async fn send_confirmation_request(
         &self,
         subscriber: &Subscriber,
+        newsletter: &NewsletterName,
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
         tracing::debug!(
@@ -116,18 +120,20 @@ impl EmailSenderPort for ResendEmailSender {
         let link = confirmation_link(&self.app_base_url, token);
         let html = format!(
             "<p>Hello {name},</p>\
-             <p>Please confirm your subscription to the newsletter by opening \
+             <p>Please confirm your subscription to {newsletter} by opening \
              <a href=\"{link}\">this link</a>.</p>",
-            name = subscriber.name(),
+            name = escape_html(subscriber.name().as_ref()),
+            newsletter = escape_html(newsletter.as_ref()),
         );
         let text = format!(
-            "Hello {name},\n\nPlease confirm your subscription to the newsletter by opening {link}",
+            "Hello {name},\n\nPlease confirm your subscription to {newsletter} by opening {link}",
             name = subscriber.name(),
         );
+        let subject = confirmation_subject(newsletter);
         let body = SendEmailRequest {
             from: &self.sender,
             to: [subscriber.email().as_ref()],
-            subject: "Confirm your subscription",
+            subject: &subject,
             html: &html,
             text: &text,
         };
@@ -182,6 +188,7 @@ mod tests {
     use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
     use crate::domain::newsletter::values::email::EmailAddress;
+    use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::infra::clients::http::auth::Auth;
     use crate::infra::clients::http::breaker::CircuitBreakerPolicy;
@@ -231,8 +238,12 @@ mod tests {
         )
     }
 
+    fn weekly_rust() -> NewsletterName {
+        NewsletterName::new("Weekly Rust & Friends").unwrap()
+    }
+
     #[tokio::test]
-    async fn sends_the_confirmation_link_to_the_subscriber() {
+    async fn sends_the_confirmation_link_to_the_subscriber_naming_the_newsletter() {
         let server = MockServer::start().await;
         let token = ConfirmationToken::generate();
         let link = format!("http://127.0.0.1:8900/api/v1/subscriptions/confirm?token={token}");
@@ -242,6 +253,7 @@ mod tests {
             .and(body_partial_json(serde_json::json!({
                 "from": "Jarida <newsletter@example.com>",
                 "to": ["ursula@example.com"],
+                "subject": "Confirm your subscription to Weekly Rust & Friends",
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
             .expect(1)
@@ -250,7 +262,7 @@ mod tests {
 
         assert_ok!(
             sender(&server, Duration::from_secs(5))
-                .send_confirmation_request(&ursula(), &token)
+                .send_confirmation_request(&ursula(), &weekly_rust(), &token)
                 .await
         );
 
@@ -259,6 +271,11 @@ mod tests {
         for part in ["html", "text"] {
             assert!(body[part].as_str().unwrap().contains(&link), "{body}");
         }
+        let text = body["text"].as_str().unwrap();
+        assert!(text.contains("Weekly Rust & Friends"), "{body}");
+        // The HTML part escapes the name, so an `&` in it stays text.
+        let html = body["html"].as_str().unwrap();
+        assert!(html.contains("Weekly Rust &amp; Friends"), "{body}");
     }
 
     #[tokio::test]
@@ -271,7 +288,11 @@ mod tests {
 
         assert_err!(
             sender(&server, Duration::from_secs(5))
-                .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+                .send_confirmation_request(
+                    &ursula(),
+                    &weekly_rust(),
+                    &ConfirmationToken::generate()
+                )
                 .await
         );
     }
@@ -286,7 +307,11 @@ mod tests {
 
         assert_err!(
             sender(&server, Duration::from_millis(100))
-                .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+                .send_confirmation_request(
+                    &ursula(),
+                    &weekly_rust(),
+                    &ConfirmationToken::generate()
+                )
                 .await
         );
     }
@@ -305,7 +330,11 @@ mod tests {
         let token = ConfirmationToken::generate();
 
         for _ in 0..2 {
-            assert_ok!(sender.send_confirmation_request(&subscriber, &token).await);
+            assert_ok!(
+                sender
+                    .send_confirmation_request(&subscriber, &weekly_rust(), &token)
+                    .await
+            );
         }
 
         let keys = idempotency_keys(&server.received_requests().await.unwrap());
@@ -331,7 +360,11 @@ mod tests {
 
         assert_ok!(
             sender(&server, Duration::from_millis(100))
-                .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+                .send_confirmation_request(
+                    &ursula(),
+                    &weekly_rust(),
+                    &ConfirmationToken::generate()
+                )
                 .await
         );
 
@@ -345,7 +378,7 @@ mod tests {
 
     async fn send_error(sender: &ResendEmailSender) -> anyhow::Error {
         sender
-            .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+            .send_confirmation_request(&ursula(), &weekly_rust(), &ConfirmationToken::generate())
             .await
             .unwrap_err()
     }
@@ -475,7 +508,7 @@ mod tests {
         // The sender ignores the body, and failing here would make the user subscribe again
         // and receive a second email under a fresh idempotency key.
         sender
-            .send_confirmation_request(&ursula(), &ConfirmationToken::generate())
+            .send_confirmation_request(&ursula(), &weekly_rust(), &ConfirmationToken::generate())
             .await
             .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
