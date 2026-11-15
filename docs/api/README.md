@@ -175,13 +175,16 @@ image goes straight to object storage, in three steps:
    { "status_code": 201, "data": {
        "object_key": "newsletters/<id>/icon/<uuid>",
        "url": "https://...", "method": "PUT",
-       "headers": { "content-type": "image/png" },
+       "headers": { "content-type": "image/png", "content-length": "2048", "if-none-match": "*" },
        "expires_at": "2026-11-14T12:15:00Z" } }
    ```
 
 2. **Upload.** Make the request as given: `PUT` the image bytes to `url` with exactly the returned
-   `headers`, and no bearer token. Send the declared content type and no more than the declared
-   size.
+   `headers`, and no bearer token. The signature covers `Content-Type`, `Content-Length` and
+   `If-None-Match`, so declare the file's exact size in bytes and send exactly that many bytes,
+   with exactly the declared content type; the store refuses anything else with `403`. The signed
+   `If-None-Match: *` makes each upload URL work exactly once: once an object is stored under the
+   key, a second `PUT` gets `412`. To upload again, start a new upload.
 3. **Confirm.** `POST .../images/{kind}` with `{"object_key": "<the returned key>"}`. The server
    checks the stored object (its size and its magic bytes, not just the declared type), makes it
    the Newsletter's image and deletes the one it replaces. An object that is missing or is not a
