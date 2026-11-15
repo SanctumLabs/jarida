@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::actor::Actor;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 
 /// What happened. Names are dotted `<resource>.<event>` strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +19,15 @@ pub enum AuditAction {
     SessionStarted,
     SessionEnded,
     SessionRevoked,
+    NewsletterCreated,
+    NewsletterUpdated,
+    NewsletterPublished,
+    NewsletterDeleted,
+    NewsletterRestored,
+    NewsletterPurged,
+    NewsletterImageUploadStarted,
+    NewsletterImageChanged,
+    NewsletterImageRemoved,
 }
 
 impl AuditAction {
@@ -34,6 +43,15 @@ impl AuditAction {
             AuditAction::SessionStarted => "session.started",
             AuditAction::SessionEnded => "session.ended",
             AuditAction::SessionRevoked => "session.revoked",
+            AuditAction::NewsletterCreated => "newsletter.created",
+            AuditAction::NewsletterUpdated => "newsletter.updated",
+            AuditAction::NewsletterPublished => "newsletter.published",
+            AuditAction::NewsletterDeleted => "newsletter.deleted",
+            AuditAction::NewsletterRestored => "newsletter.restored",
+            AuditAction::NewsletterPurged => "newsletter.purged",
+            AuditAction::NewsletterImageUploadStarted => "newsletter.image_upload_started",
+            AuditAction::NewsletterImageChanged => "newsletter.image_changed",
+            AuditAction::NewsletterImageRemoved => "newsletter.image_removed",
         }
     }
 }
@@ -49,6 +67,13 @@ impl Resource {
     pub fn account(id: &AccountId) -> Self {
         Self {
             kind: "account",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn newsletter(id: &NewsletterId) -> Self {
+        Self {
+            kind: "newsletter",
             id: id.as_uuid().to_string(),
         }
     }
@@ -139,6 +164,24 @@ mod tests {
             (AuditAction::SessionStarted, "session.started"),
             (AuditAction::SessionEnded, "session.ended"),
             (AuditAction::SessionRevoked, "session.revoked"),
+            (AuditAction::NewsletterCreated, "newsletter.created"),
+            (AuditAction::NewsletterUpdated, "newsletter.updated"),
+            (AuditAction::NewsletterPublished, "newsletter.published"),
+            (AuditAction::NewsletterDeleted, "newsletter.deleted"),
+            (AuditAction::NewsletterRestored, "newsletter.restored"),
+            (AuditAction::NewsletterPurged, "newsletter.purged"),
+            (
+                AuditAction::NewsletterImageUploadStarted,
+                "newsletter.image_upload_started",
+            ),
+            (
+                AuditAction::NewsletterImageChanged,
+                "newsletter.image_changed",
+            ),
+            (
+                AuditAction::NewsletterImageRemoved,
+                "newsletter.image_removed",
+            ),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);
@@ -165,5 +208,13 @@ mod tests {
         let resource = Resource::session(&uuid);
         assert_eq!(resource.kind(), "session");
         assert_eq!(resource.id(), uuid.to_string());
+    }
+
+    #[test]
+    fn newsletter_resource_uses_the_uuid() {
+        let id = NewsletterId::new();
+        let resource = Resource::newsletter(&id);
+        assert_eq!(resource.kind(), "newsletter");
+        assert_eq!(resource.id(), id.as_uuid().to_string());
     }
 }
