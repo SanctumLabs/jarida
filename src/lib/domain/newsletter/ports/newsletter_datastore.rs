@@ -1,0 +1,102 @@
+use crate::domain::audit::AuditEvent;
+use crate::domain::newsletter::entities::id::NewsletterId;
+use crate::domain::newsletter::entities::newsletter::Newsletter;
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::slug::Slug;
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SaveNewsletterError {
+    /// Another Newsletter that is not Permanently Deleted has the Newsletter Name.
+    #[error("a newsletter with this name already exists")]
+    NameTaken,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum UpdateNewsletterStoreError {
+    /// Another Newsletter that is not Permanently Deleted has the Newsletter Name.
+    #[error("a newsletter with this name already exists")]
+    NameTaken,
+
+    /// The Newsletter is no longer in the status the caller read: a concurrent write changed it.
+    #[error("the newsletter changed while it was being updated")]
+    StatusChanged,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+/// `NewsletterDatastorePort` represents a store of Newsletters.
+///
+/// External modules must conform to this contract – the domain is not concerned with the
+/// implementation details or underlying technology of any external code.
+///
+/// Every write takes the [AuditEvent] of the change, which the datastore MUST persist first, in
+/// the same transaction as the write.
+///
+/// A Deleted Newsletter whose Restore Window has passed is Permanently Deleted, and the datastore
+/// is told so by the `purgeable_before` of a write: every Deleted Newsletter with `deleted_at <
+/// purgeable_before` is. It frees its Newsletter Name and Slug by being purged, which the write
+/// does when the name or Slug collides, under a lock so concurrent writes cannot both claim them.
+/// A purged Newsletter is never returned by any read below, and never appears in the domain.
+pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
+    /// Asynchronously store a new Newsletter and return the Slug it was stored under.
+    ///
+    /// Under a lock, it MUST first purge every Permanently Deleted Newsletter whose name key
+    /// ([NewsletterName::key](crate::domain::newsletter::values::newsletter_name::NewsletterName::key))
+    /// or Slug collides, writing a `newsletter.purged` Audit Event for each with the same actor as
+    /// `event`, before `event` itself. Then it stores the Newsletter under the first free of the
+    /// Newsletter's Slug, then that Slug with `-2`, `-3`, and so on.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [SaveNewsletterError::NameTaken] if another Newsletter that is not purged has
+    ///   the same name key. Nothing is persisted then.
+    fn insert(
+        &self,
+        newsletter: &Newsletter,
+        purgeable_before: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<Slug, SaveNewsletterError>> + Send;
+
+    /// Asynchronously store the current state of an existing Newsletter, which the caller changed
+    /// from the state it read with status `read_status`. Purges as [Self::insert] does when the
+    /// name collides.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [UpdateNewsletterStoreError::StatusChanged] unless the stored status equals
+    ///   `read_status`, atomically with writing. Nothing is persisted then.
+    /// - MUST return [UpdateNewsletterStoreError::NameTaken] if another Newsletter that is not
+    ///   purged has the same name key, once collisions are purged.
+    fn update(
+        &self,
+        newsletter: &Newsletter,
+        read_status: NewsletterStatus,
+        purgeable_before: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), UpdateNewsletterStoreError>> + Send;
+
+    /// Asynchronously find a Newsletter that is not purged, in any status.
+    fn find(
+        &self,
+        id: &NewsletterId,
+    ) -> impl Future<Output = Result<Option<Newsletter>, anyhow::Error>> + Send;
+
+    /// Asynchronously list the Published Newsletters on `page`, the most recently Published
+    /// first.
+    fn list_published(
+        &self,
+        page: Page,
+    ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
+
+    /// Asynchronously list every Newsletter that is not purged, in any status, newest first.
+    fn list_for_admins(
+        &self,
+    ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
+}

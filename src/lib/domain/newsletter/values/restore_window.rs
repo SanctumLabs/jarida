@@ -24,6 +24,12 @@ impl RestoreWindow {
             .checked_add_signed(self.0)
             .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
+
+    /// The moment before which a deletion is old enough that its window has closed at `now`.
+    pub fn purgeable_before(&self, now: &DateTime<Utc>) -> DateTime<Utc> {
+        now.checked_sub_signed(self.0)
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
 }
 
 #[cfg(test)]
@@ -49,8 +55,17 @@ mod tests {
     }
 
     #[test]
+    fn deletions_older_than_the_window_are_purgeable() {
+        let window = assert_ok!(RestoreWindow::from_days(30));
+        let now = Utc::now();
+
+        assert_eq!(window.purgeable_before(&now), now - TimeDelta::days(30));
+    }
+
+    #[test]
     fn the_longest_window_never_overflows() {
         let window = assert_ok!(RestoreWindow::from_days(u32::MAX));
         let _ = window.closes_at(&chrono::DateTime::<Utc>::MAX_UTC);
+        let _ = window.purgeable_before(&chrono::DateTime::<Utc>::MIN_UTC);
     }
 }
