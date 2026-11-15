@@ -741,8 +741,10 @@ mod tests {
         assert!(email_sender.sent_confirmation_requests().is_empty());
     }
 
-    /// The datastore re-checks the Newsletter under its lock: a Newsletter deleted between the
-    /// service's read and the write is refused there.
+    /// Subscribing again, while Pending, to a Newsletter that has since been Deleted is refused
+    /// before anything is stored or sent. The service's own read of the Newsletter sees it
+    /// Deleted here; the datastore's re-check under its lock, for a Delete that lands between that
+    /// read and the write, is pinned by the Postgres integration tests.
     #[tokio::test]
     async fn a_resend_for_a_deleted_newsletter_is_unavailable_and_sends_nothing() {
         let (service, datastore, email_sender, newsletter) = setup_with_newsletter();

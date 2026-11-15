@@ -9,17 +9,30 @@ const MAX_CHARACTERS: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NewsletterName(SafeString);
 
+/// Why a raw string is not a [`NewsletterName`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("newsletter name {0}")]
-pub struct NewsletterNameError(#[from] SafeStringError);
+pub enum NewsletterNameError {
+    #[error("newsletter name {0}")]
+    Invalid(#[from] SafeStringError),
+
+    /// The name is placed in email subjects, where a line break would start a new header.
+    #[error(
+        "newsletter name must not contain control characters such as line breaks or tabs, \
+         because it is used in email subjects"
+    )]
+    ControlCharacter,
+}
 
 impl NewsletterName {
-    /// Surrounding whitespace is dropped; what remains must be 1 to 100 characters.
+    /// Surrounding whitespace is dropped; what remains must be 1 to 100 characters, follow the
+    /// [`SafeString`] character rules, and contain no control character (`char::is_control`),
+    /// line breaks included. Unlike a Description, the name goes into email subjects.
     pub fn new(raw: &str) -> Result<Self, NewsletterNameError> {
-        Ok(Self(SafeString::parse_up_to(
-            raw.trim().to_string(),
-            MAX_CHARACTERS,
-        )?))
+        let name = SafeString::parse_up_to(raw.trim().to_string(), MAX_CHARACTERS)?;
+        if name.as_ref().chars().any(char::is_control) {
+            return Err(NewsletterNameError::ControlCharacter);
+        }
+        Ok(Self(name))
     }
 
     /// The lowercased name, which is what uniqueness is decided on.
@@ -61,7 +74,7 @@ mod tests {
     fn a_101_character_name_is_refused() {
         assert_err_eq!(
             NewsletterName::new(&"a".repeat(101)),
-            NewsletterNameError(SafeStringError::TooLong { max: 100 })
+            NewsletterNameError::Invalid(SafeStringError::TooLong { max: 100 })
         );
     }
 
@@ -69,8 +82,38 @@ mod tests {
     fn a_blank_name_is_refused() {
         assert_err_eq!(
             NewsletterName::new("   "),
-            NewsletterNameError(SafeStringError::Empty)
+            NewsletterNameError::Invalid(SafeStringError::Empty)
         );
+    }
+
+    /// The name goes into email subjects, where a line break could start a new header.
+    #[test]
+    fn a_name_with_a_control_character_is_refused() {
+        for raw in [
+            "Weekly\nRust",
+            "Weekly\r\nRust",
+            "Weekly\tRust",
+            "Weekly\u{7}Rust",
+            "Weekly\u{85}Rust",
+        ] {
+            let refused = NewsletterName::new(raw);
+
+            assert_err_eq!(
+                refused.clone(),
+                NewsletterNameError::ControlCharacter,
+                "{raw:?}"
+            );
+            assert!(
+                refused.unwrap_err().to_string().contains("email subject"),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn surrounding_line_breaks_are_trimmed_away() {
+        let name = assert_ok!(NewsletterName::new("\nWeekly Rust\r\n"));
+        assert_eq!(name.as_ref(), "Weekly Rust");
     }
 
     #[test]

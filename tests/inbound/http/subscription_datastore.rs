@@ -2,7 +2,7 @@
 //! `jarida_app`. Rows are read back through the owner pool.
 
 use crate::conf::test_db::{TestDb, spawn_db};
-use crate::conf::test_newsletters::TestNewsletters;
+use crate::conf::test_newsletters::{TestNewsletters, published_newsletter};
 use claims::{assert_err, assert_matches, assert_ok};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::entities::subscriber::Subscriber;
@@ -18,7 +18,10 @@ use jarida_lib::domain::shared::ids::NewsletterId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::subscription_datastore::SubscriptionDatastore;
+use sqlx::{Postgres, Transaction};
 use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
 const UNMATCHED_CHANGES: &str =
@@ -274,8 +277,159 @@ async fn subscribing_to_a_draft_or_unknown_newsletter_is_unavailable() {
     assert_eq!(subscription_count(&db).await, 0);
 }
 
+/// How long a test waits for a backend to block on a row lock before failing.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits until some backend is waiting on a lock while running a query containing `fragment`,
+/// polling `pg_stat_activity` as the owner. Fails after [LOCK_WAIT_TIMEOUT], or if `task` finished
+/// first: it was never blocked.
+async fn wait_until_blocked<T>(db: &TestDb, fragment: &str, task: &tokio::task::JoinHandle<T>) {
+    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%'",
+        )
+        .bind(fragment)
+        .fetch_one(&db.pool())
+        .await
+        .expect("Failed to read pg_stat_activity.");
+        if blocked > 0 {
+            return;
+        }
+        assert!(
+            !task.is_finished(),
+            "the task finished without waiting on a lock in `{fragment}`"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "no backend waited on a lock in `{fragment}` within {LOCK_WAIT_TIMEOUT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Starts deleting `newsletter` on the owner pool the way the newsletter datastore does (its row
+/// locked `FOR NO KEY UPDATE`, then updated, with its Audit Event first) and leaves the
+/// transaction open.
+async fn begin_delete(db: &TestDb, newsletter: &Newsletter) -> Transaction<'static, Postgres> {
+    let by = newsletter.created_by().as_uuid();
+    let id = newsletter.id().as_uuid();
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT set_config('jarida.actor', 'account:' || $1::text, true)")
+        .bind(by)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to tag the transaction with its actor.");
+    sqlx::query(
+        "INSERT INTO audit_events \
+            (id, occurred_at, actor_kind, actor_account_id, action, resource_type, resource_id) \
+         VALUES ($1, now(), 'account', $2, 'newsletter.deleted', 'newsletter', $3::text)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(by)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("Failed to record the audit event.");
+    sqlx::query("SELECT id FROM newsletters WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to lock the newsletter.");
+    sqlx::query(
+        "UPDATE newsletters \
+         SET status = 'deleted', deleted_at = now(), deleted_by = $2, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(by)
+    .execute(&mut *tx)
+    .await
+    .expect("Failed to delete the newsletter.");
+    tx
+}
+
+/// The adapter's lock on the Newsletter row: the query a blocked write waits in. It leaves out the
+/// lock strength, so a weaker lock fails these tests by not waiting, not by not matching.
+const SHARE_LOCK_QUERY: &str = "FROM newsletters WHERE id = $1 FOR";
+
+/// A Subscribe write waits for an uncommitted Delete of its Newsletter, then sees it Deleted. A
+/// weaker lock (`FOR KEY SHARE`, or none) would not wait and would store a Pending Subscription.
+#[tokio::test]
+async fn a_subscribe_waits_for_an_in_flight_delete_and_is_then_unavailable() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let deleting = begin_delete(&db, &newsletter).await;
+
+    let subscription = Subscription::pending(ursula(), *newsletter.id());
+    let subscribing = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .insert_subscription(&subscription, &ConfirmationToken::generate(), None, 0)
+                .await
+        }
+    });
+    wait_until_blocked(&db, SHARE_LOCK_QUERY, &subscribing).await;
+
+    deleting
+        .commit()
+        .await
+        .expect("Failed to commit the delete.");
+
+    assert_matches!(
+        subscribing.await.expect("the subscribe task panicked"),
+        Err(SubscribeError::NewsletterUnavailable)
+    );
+    assert_eq!(subscription_count(&db).await, 0);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// A Confirm write waits for an uncommitted Delete of its Newsletter, then is refused and leaves
+/// the Subscription Pending.
+#[tokio::test]
+async fn a_confirm_waits_for_an_in_flight_delete_and_is_then_refused() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let deleting = begin_delete(&db, &newsletter).await;
+
+    subscription
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+    let confirming = tokio::spawn({
+        let store = store.clone();
+        let subscription = subscription.clone();
+        async move { store.update_subscription_status(&subscription).await }
+    });
+    wait_until_blocked(&db, SHARE_LOCK_QUERY, &confirming).await;
+
+    deleting
+        .commit()
+        .await
+        .expect("Failed to commit the delete.");
+
+    assert_matches!(
+        confirming.await.expect("the confirm task panicked"),
+        Err(ConfirmError::NewsletterDeleted)
+    );
+    assert_eq!(status_of(&db, &subscription).await, "pending");
+    assert_no_unmatched_changes(&db).await;
+}
+
 /// A Subscribe write holds the Newsletter's row `FOR SHARE` until it commits, and a Delete
-/// takes it `FOR NO KEY UPDATE`, so the Delete waits.
+/// takes it `FOR NO KEY UPDATE`, so the Delete waits. The share lock is taken by hand here: this
+/// pins the Delete's side, and the two tests above pin the adapter's.
 #[tokio::test]
 async fn a_delete_waits_for_an_in_flight_subscribe() {
     let db = spawn_db().await;
@@ -298,12 +452,7 @@ async fn a_delete_waits_for_an_in_flight_subscribe() {
         let newsletters = newsletters.clone();
         async move { newsletters.delete(&mut newsletter).await }
     });
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !deleting.is_finished(),
-        "the delete finished while a Subscribe write held the newsletter's lock"
-    );
+    wait_until_blocked(&db, "FOR NO KEY UPDATE", &deleting).await;
     assert_eq!(
         count(
             &db,
@@ -327,6 +476,18 @@ async fn a_delete_waits_for_an_in_flight_subscribe() {
         .await,
         1
     );
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// The shared helper stores its Owner and Newsletter with their Audit Events.
+#[tokio::test]
+async fn the_shared_published_newsletter_helper_leaves_no_unmatched_changes() {
+    let db = spawn_db().await;
+
+    published_newsletter(&db, "Weekly Rust").await;
+
+    assert!(count(&db, "SELECT count(*) FROM change_records").await > 0);
+    assert_no_unmatched_changes(&db).await;
 }
 
 #[tokio::test]

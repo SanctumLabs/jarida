@@ -25,7 +25,7 @@ _Avoid_: email (on its own), contact, login
 ### Newsletters
 
 **Newsletter Name**:
-What a Newsletter is called: 1 to 100 characters. Unique among Newsletters that are not Permanently Deleted, ignoring letter case.
+What a Newsletter is called: 1 to 100 characters, with no line breaks or other control characters, because it appears in email subjects. Unique among Newsletters that are not Permanently Deleted, ignoring letter case.
 _Avoid_: title, label
 
 **Slug**:
