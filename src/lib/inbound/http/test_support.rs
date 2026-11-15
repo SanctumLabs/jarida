@@ -239,16 +239,48 @@ impl NewsletterServicePort for UnusedNewsletterService {
     }
 }
 
-/// The public reads of Newsletters for the handler tests.
+/// How a [`StubNewsletterService`] answers every admin operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NewsletterOutcome {
+    Succeeds,
+    Forbidden,
+    NotFound,
+    NameTaken,
+    Deleted,
+    AlreadyDeleted,
+    NotDeleted,
+    PermanentlyDeleted,
+    TooLarge,
+    Empty,
+    NotPending,
+    /// The uploaded image is not acceptable, for this reason.
+    Invalid(String),
+    /// An unexpected failure, whose cause must not reach the client.
+    Fails,
+}
+
+/// The cause of [`NewsletterOutcome::Fails`], which no response may contain.
+pub(crate) const STUB_CAUSE: &str = "connection refused";
+
+/// The Newsletter service for the handler tests.
 ///
 /// It holds `newsletters` in any status: `list_published` and `get_published` answer only the
 /// Published ones, as the real service does, and record the [`Page`] asked for in `pages`. With
 /// `fails` set, both fail. Images are served from [`StubNewsletterService::CDN`].
+///
+/// The admin operations answer with `admin`: on `Succeeds`, the Newsletter in `newsletters` they
+/// are asked about (or the first one, for `create`), and `upload` for `start_image_upload`;
+/// otherwise the error `admin` names, or `Unknown` where it does not apply. `list_for_admins` and
+/// `get_for_admins` return Newsletters in any status, as the real service does until a purge
+/// removes the Permanently Deleted ones. Each admin call is recorded in `calls`.
 #[derive(Debug, Clone)]
 pub(crate) struct StubNewsletterService {
     pub newsletters: Vec<Newsletter>,
     pub fails: bool,
+    pub admin: NewsletterOutcome,
+    pub upload: ImageUpload,
     pub pages: std::sync::Arc<std::sync::Mutex<Vec<Page>>>,
+    pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     restore_window: RestoreWindow,
 }
 
@@ -259,7 +291,16 @@ impl StubNewsletterService {
         Self {
             newsletters,
             fails: false,
+            admin: NewsletterOutcome::Succeeds,
+            upload: ImageUpload {
+                object_key: ObjectKey::new("newsletters/n/icon/u".to_string()).unwrap(),
+                url: "https://storage.test/upload".to_string(),
+                method: "PUT".to_string(),
+                headers: vec![("content-type".to_string(), "image/png".to_string())],
+                expires_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            },
             pages: Default::default(),
+            calls: Default::default(),
             restore_window: RestoreWindow::from_days(30).unwrap(),
         }
     }
@@ -271,13 +312,237 @@ impl StubNewsletterService {
         }
     }
 
+    /// A service whose admin operations answer with `outcome`, holding `newsletters`.
+    pub fn admin(outcome: NewsletterOutcome, newsletters: Vec<Newsletter>) -> Self {
+        Self {
+            admin: outcome,
+            ..Self::new(newsletters)
+        }
+    }
+
     pub fn pages(&self) -> Vec<Page> {
         self.pages.lock().unwrap().clone()
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    fn unexpected(&self, operation: &str) -> anyhow::Error {
+        if self.admin == NewsletterOutcome::Fails {
+            anyhow::anyhow!(STUB_CAUSE)
+        } else {
+            anyhow::anyhow!("unexpected outcome for {operation}")
+        }
+    }
+
+    fn found(&self, id: Option<&NewsletterId>) -> Newsletter {
+        self.newsletters
+            .iter()
+            .find(|n| id.is_none_or(|id| n.id() == id))
+            .cloned()
+            .expect("the stub holds the newsletter the test asks about")
     }
 }
 
 impl NewsletterServicePort for StubNewsletterService {
-    unimplemented_newsletter_admin_operations!();
+    async fn create(
+        &self,
+        _: &AuthenticatedAccount,
+        req: CreateNewsletter,
+    ) -> Result<Newsletter, CreateNewsletterError> {
+        self.record(format!(
+            "create {} | {}",
+            req.name,
+            req.description.as_ref()
+        ));
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.found(None)),
+            NewsletterOutcome::Forbidden => Err(CreateNewsletterError::Forbidden),
+            NewsletterOutcome::NameTaken => Err(CreateNewsletterError::NameTaken),
+            _ => Err(self.unexpected("create").into()),
+        }
+    }
+
+    async fn update(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+        req: UpdateNewsletter,
+    ) -> Result<Newsletter, UpdateNewsletterError> {
+        self.record(format!(
+            "update {} {:?} {:?}",
+            id.as_uuid(),
+            req.name.as_ref().map(|n| n.to_string()),
+            req.description.as_ref().map(|d| d.as_ref().to_string())
+        ));
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
+            NewsletterOutcome::Forbidden => Err(UpdateNewsletterError::Forbidden),
+            NewsletterOutcome::NotFound => Err(UpdateNewsletterError::NotFound),
+            NewsletterOutcome::NameTaken => Err(UpdateNewsletterError::NameTaken),
+            NewsletterOutcome::Deleted => Err(UpdateNewsletterError::Deleted),
+            _ => Err(self.unexpected("update").into()),
+        }
+    }
+
+    async fn publish(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, PublishNewsletterError> {
+        self.record(format!("publish {}", id.as_uuid()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => {
+                let mut newsletter = self.found(Some(id));
+                newsletter
+                    .publish(AccountId::new(), chrono::Utc::now())
+                    .ok();
+                Ok(newsletter)
+            }
+            NewsletterOutcome::Forbidden => Err(PublishNewsletterError::Forbidden),
+            NewsletterOutcome::NotFound => Err(PublishNewsletterError::NotFound),
+            NewsletterOutcome::Deleted => Err(PublishNewsletterError::Deleted),
+            _ => Err(self.unexpected("publish").into()),
+        }
+    }
+
+    async fn delete(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, DeleteNewsletterError> {
+        self.record(format!("delete {}", id.as_uuid()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => {
+                let mut newsletter = self.found(Some(id));
+                newsletter.delete(AccountId::new(), chrono::Utc::now()).ok();
+                Ok(newsletter)
+            }
+            NewsletterOutcome::Forbidden => Err(DeleteNewsletterError::Forbidden),
+            NewsletterOutcome::NotFound => Err(DeleteNewsletterError::NotFound),
+            NewsletterOutcome::AlreadyDeleted => Err(DeleteNewsletterError::AlreadyDeleted),
+            _ => Err(self.unexpected("delete").into()),
+        }
+    }
+
+    async fn restore(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, RestoreNewsletterError> {
+        self.record(format!("restore {}", id.as_uuid()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
+            NewsletterOutcome::Forbidden => Err(RestoreNewsletterError::Forbidden),
+            NewsletterOutcome::NotFound => Err(RestoreNewsletterError::NotFound),
+            NewsletterOutcome::NotDeleted => Err(RestoreNewsletterError::NotDeleted),
+            NewsletterOutcome::PermanentlyDeleted => {
+                Err(RestoreNewsletterError::PermanentlyDeleted)
+            }
+            _ => Err(self.unexpected("restore").into()),
+        }
+    }
+
+    async fn start_image_upload(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        content_type: ImageContentType,
+        size_bytes: u64,
+    ) -> Result<ImageUpload, ImageUploadError> {
+        self.record(format!(
+            "start_image_upload {} {} {} {size_bytes}",
+            id.as_uuid(),
+            kind.as_str(),
+            content_type.as_str()
+        ));
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.upload.clone()),
+            NewsletterOutcome::Forbidden => Err(ImageUploadError::Forbidden),
+            NewsletterOutcome::NotFound => Err(ImageUploadError::NotFound),
+            NewsletterOutcome::Deleted => Err(ImageUploadError::Deleted),
+            NewsletterOutcome::TooLarge => Err(ImageUploadError::TooLarge),
+            NewsletterOutcome::Empty => Err(ImageUploadError::Empty),
+            _ => Err(self.unexpected("start_image_upload").into()),
+        }
+    }
+
+    async fn confirm_image(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        key: ObjectKey,
+    ) -> Result<Newsletter, ConfirmImageError> {
+        self.record(format!(
+            "confirm_image {} {} {}",
+            id.as_uuid(),
+            kind.as_str(),
+            key.as_ref()
+        ));
+        match &self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
+            NewsletterOutcome::Forbidden => Err(ConfirmImageError::Forbidden),
+            NewsletterOutcome::NotFound => Err(ConfirmImageError::NotFound),
+            NewsletterOutcome::Deleted => Err(ConfirmImageError::Deleted),
+            NewsletterOutcome::NotPending => Err(ConfirmImageError::NotPending),
+            NewsletterOutcome::Invalid(reason) => Err(ConfirmImageError::Invalid(reason.clone())),
+            _ => Err(self.unexpected("confirm_image").into()),
+        }
+    }
+
+    async fn remove_image(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+    ) -> Result<Newsletter, RemoveImageError> {
+        self.record(format!("remove_image {} {}", id.as_uuid(), kind.as_str()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
+            NewsletterOutcome::Forbidden => Err(RemoveImageError::Forbidden),
+            NewsletterOutcome::NotFound => Err(RemoveImageError::NotFound),
+            NewsletterOutcome::Deleted => Err(RemoveImageError::Deleted),
+            _ => Err(self.unexpected("remove_image").into()),
+        }
+    }
+
+    async fn list_for_admins(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<Vec<Newsletter>, ListNewslettersError> {
+        self.record("list_for_admins".to_string());
+        match self.admin {
+            NewsletterOutcome::Succeeds => Ok(self.newsletters.clone()),
+            NewsletterOutcome::Forbidden => Err(ListNewslettersError::Forbidden),
+            _ => Err(self.unexpected("list_for_admins").into()),
+        }
+    }
+
+    async fn get_for_admins(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, GetNewsletterError> {
+        self.record(format!("get_for_admins {}", id.as_uuid()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => self
+                .newsletters
+                .iter()
+                .find(|n| n.id() == id)
+                .cloned()
+                .ok_or(GetNewsletterError::NotFound),
+            NewsletterOutcome::Forbidden => Err(GetNewsletterError::Forbidden),
+            NewsletterOutcome::NotFound => Err(GetNewsletterError::NotFound),
+            _ => Err(self.unexpected("get_for_admins").into()),
+        }
+    }
 
     fn image_url(&self, key: &ObjectKey) -> String {
         format!("{}/{}", Self::CDN, key.as_ref())
@@ -533,6 +798,44 @@ pub(crate) async fn send(
     (status, json)
 }
 
+/// Sends `request` to `/api/v1` backed by `service` for Newsletters and a caller that is an
+/// Owner; returns the status and the body as JSON (`Null` when the body is empty).
+pub(crate) async fn send_newsletters(
+    service: &StubNewsletterService,
+    request: actix_web::test::TestRequest,
+) -> (u16, serde_json::Value) {
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(UnusedSubscriptionService),
+        web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
+        web::Data::new(service.clone()),
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// `request` signed in as the caller of [`send_newsletters`], with a JSON `body` if given.
+pub(crate) fn signed_in(
+    request: actix_web::test::TestRequest,
+    body: Option<&str>,
+) -> actix_web::test::TestRequest {
+    let request = request.insert_header(("Authorization", StubAccessService::TOKEN));
+    match body {
+        Some(body) => request
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(body.to_string()),
+        None => request,
+    }
+}
+
 /// GETs `uri` from `/api/v1` backed by `service`; returns the status and the body as JSON (`Null`
 /// when the body is not JSON).
 pub(crate) async fn get_public(
@@ -586,5 +889,33 @@ pub(crate) fn newsletter_fixture(
         (status == NewsletterStatus::Deleted).then(stamp),
         icon.map(|k| ObjectKey::new(k.to_string()).unwrap()),
         banner.map(|k| ObjectKey::new(k.to_string()).unwrap()),
+    )
+}
+
+/// A Newsletter Deleted `days_ago` days ago, by someone, with the default 30 day Restore Window:
+/// restorable up to 29 days, Permanently Deleted from 30.
+pub(crate) fn deleted_fixture(name: &str, days_ago: i64) -> Newsletter {
+    use crate::domain::newsletter::entities::newsletter::Stamp;
+    use crate::domain::newsletter::values::description::Description;
+    use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+    use crate::domain::newsletter::values::slug::Slug;
+    use chrono::{TimeDelta, Utc};
+
+    let name = NewsletterName::new(name).unwrap();
+    let stamp = |at| Stamp {
+        at,
+        by: AccountId::new(),
+    };
+    Newsletter::restore_from_storage(
+        NewsletterId::new(),
+        name.clone(),
+        Slug::from_name(&name),
+        Description::new("Notes on writing").unwrap(),
+        AccountId::new(),
+        NewsletterStatus::Deleted,
+        None,
+        Some(stamp(Utc::now() - TimeDelta::days(days_ago))),
+        None,
+        None,
     )
 }

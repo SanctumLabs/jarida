@@ -140,13 +140,16 @@ pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
     /// The public URL of an image.
     fn image_url(&self, key: &ObjectKey) -> String;
 
-    /// Every Newsletter that is not Permanently Deleted, in any status, newest first.
+    /// Every Newsletter that is not purged, in any status, newest first. A Deleted Newsletter
+    /// whose Restore Window has passed is Permanently Deleted but is listed until something purges
+    /// it, so a caller checks [Newsletter::is_permanently_deleted].
     fn list_for_admins(
         &self,
         caller: &AuthenticatedAccount,
     ) -> impl Future<Output = Result<Vec<Newsletter>, ListNewslettersError>> + Send;
 
-    /// A Newsletter that is not Permanently Deleted, in any status.
+    /// A Newsletter that is not purged, in any status. As for [Self::list_for_admins], it may be
+    /// a Permanently Deleted one that has not been purged yet.
     ///
     /// # Errors
     ///
