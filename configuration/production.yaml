@@ -33,3 +33,11 @@ cors:
     - "https://example.com"
     - "https://admin.example.com"
   supports_credentials: true
+
+# Set the credentials with APP_STORAGE__ACCESS_KEY_ID and APP_STORAGE__SECRET_ACCESS_KEY, and the
+# public address images are served from (an absolute https URL with no fragment) with
+# APP_STORAGE__CDN_BASE_URL; never commit them. Startup fails when any is missing.
+# Set `endpoint` and `force_path_style: true` only for a non-AWS S3-compatible store.
+storage:
+  region: "us-east-1"
+  bucket: "jarida-media"

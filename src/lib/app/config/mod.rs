@@ -6,5 +6,6 @@ pub mod email_settings;
 pub mod environment;
 pub mod password_hashing_settings;
 pub mod settings;
+pub mod storage_settings;
 pub mod subscription_settings;
 mod telemetry_settings;

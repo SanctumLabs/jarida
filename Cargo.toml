@@ -42,10 +42,11 @@ argon2 = "0.6.0"
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs"] }
 clap = { version = "4.6.7", features = ["derive"] }
 rpassword = "7.5.5"
+aws-sdk-s3 = { version = "1.159.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 
 [dev-dependencies]
 #testcontainers = "0.28.0"
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "cockroach_db"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres", "cockroach_db", "minio"] }
 fake = "5.1.0"
 quickcheck = "1.1.0"
 quickcheck_macros = "1.2.0"

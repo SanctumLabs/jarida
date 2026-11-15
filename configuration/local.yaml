@@ -20,3 +20,12 @@ cors:
   allowed_origins:
     - "http://localhost:8000"
   supports_credentials: true
+
+# Development only: MinIO's default root credentials; never reuse them outside local development.
+storage:
+  endpoint: "http://127.0.0.1:9000"
+  force_path_style: true
+  access_key_id: "minioadmin"
+  secret_access_key: "minioadmin"
+  # The address a browser reaches MinIO at, so it is 127.0.0.1 in docker too.
+  cdn_base_url: "http://127.0.0.1:9000/jarida-media"

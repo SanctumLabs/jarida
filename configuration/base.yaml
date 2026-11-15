@@ -68,3 +68,12 @@ subscriptions:
   # At most this many Confirmation Requests per Subscriber in any rolling period of this length.
   confirmation_requests_per_period: 3
   confirmation_request_period_minutes: 60
+
+# S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
+# default: local.yaml and docker.yaml carry development values, every other environment sets
+# them, or startup fails.
+storage:
+  region: "us-east-1"
+  bucket: "jarida-media"
+  force_path_style: false
+  upload_expiry_minutes: 15
