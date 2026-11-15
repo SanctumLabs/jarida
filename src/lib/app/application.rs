@@ -2,6 +2,7 @@ use crate::app::config::email_settings::{EmailProvider, EmailSettings};
 use crate::app::config::settings::Settings;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
+use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
@@ -9,15 +10,20 @@ use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
+use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::access_datastore::AccessDatastore;
+use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
+use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
 use actix_web::{App, HttpServer, dev::Server, web};
+use chrono::TimeDelta;
+use secrecy::ExposeSecret;
 use std::net::TcpListener;
 use std::time::Duration;
 use tracing_actix_web::TracingLogger;
@@ -104,7 +110,10 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     ));
 
     let access_service = web::Data::new(
-        access_service(configuration, postgres_client).map_err(std::io::Error::other)?,
+        access_service(configuration, postgres_client.clone()).map_err(std::io::Error::other)?,
+    );
+    let newsletter_service = web::Data::new(
+        newsletter_service(configuration, postgres_client).map_err(std::io::Error::other)?,
     );
 
     // let openapi = ApiDoc::openapi();
@@ -120,6 +129,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
             .service(api::ApiV1::scope(
                 subscription_service.clone(),
                 access_service.clone(),
+                newsletter_service.clone(),
             ))
             .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
@@ -130,6 +140,52 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     .run();
 
     Ok(server)
+}
+
+/// The Newsletter service: Newsletters stored through `postgres`, their images in the bucket
+/// `storage` describes, and a Restore Window of `newsletters.restore_window_days`.
+///
+/// Building it does not reach the store: a bucket that cannot be reached fails the first image
+/// operation, not startup.
+///
+/// # Errors
+/// Returns an error if `newsletters.restore_window_days` is 0, `storage.cdn_base_url` is not an
+/// absolute `http` or `https` URL without a query or fragment, `storage.access_key_id` or
+/// `storage.secret_access_key` is empty, or `storage.upload_expiry_minutes` is 0 or too long to
+/// count.
+pub fn newsletter_service(
+    configuration: &Settings,
+    postgres: PostgresClient,
+) -> anyhow::Result<
+    NewsletterService<NewsletterDatastore, ObjectStorageNewsletterImages<S3ObjectStorage>>,
+> {
+    let storage = &configuration.storage;
+    let restore_window = configuration.newsletters.restore_window()?;
+    let cdn_base_url = storage.validated_cdn_base_url()?;
+    if storage.access_key_id.expose_secret().is_empty() {
+        anyhow::bail!("storage.access_key_id must not be empty");
+    }
+    if storage.secret_access_key.expose_secret().is_empty() {
+        anyhow::bail!("storage.secret_access_key must not be empty");
+    }
+    if storage.upload_expiry_minutes == 0 {
+        anyhow::bail!("storage.upload_expiry_minutes must be at least 1");
+    }
+    let upload_expiry = TimeDelta::try_minutes(i64::from(storage.upload_expiry_minutes))
+        .ok_or_else(|| anyhow::anyhow!("storage.upload_expiry_minutes is too long"))?;
+    let object_storage = S3ObjectStorage::new(S3Config {
+        endpoint: storage.endpoint.clone(),
+        region: storage.region.clone(),
+        bucket: storage.bucket.clone(),
+        force_path_style: storage.force_path_style,
+        access_key_id: storage.access_key_id.clone(),
+        secret_access_key: storage.secret_access_key.clone(),
+    });
+    Ok(NewsletterService::new(
+        NewsletterDatastore::new(postgres),
+        ObjectStorageNewsletterImages::new(object_storage, cdn_base_url, upload_expiry),
+        restore_window,
+    ))
 }
 
 /// The access service the server and the command line share: Accounts, Sessions and Invites
@@ -205,6 +261,48 @@ fn email_sender(
                 app_base_url.to_string(),
                 invite_url.to_string(),
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newsletter_service;
+    use crate::app::config::settings::{Settings, get_configuration};
+    use crate::infra::database::postgres_client::PostgresClient;
+
+    type Change = fn(&mut Settings);
+
+    fn build(change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        let mut configuration = get_configuration().expect("the committed configuration loads");
+        change(&mut configuration);
+        let postgres = PostgresClient::new(&configuration.database)?;
+        newsletter_service(&configuration, postgres).map(|_| ())
+    }
+
+    #[actix_web::test]
+    async fn the_newsletter_service_builds_from_the_committed_settings() {
+        build(|_| {}).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn the_newsletter_service_refuses_settings_that_would_fail_later() {
+        let cases: [(&str, Change); 5] = [
+            ("restore_window_days", |c| {
+                c.newsletters.restore_window_days = 0
+            }),
+            ("cdn_base_url", |c| c.storage.cdn_base_url = "cdn".into()),
+            ("access_key_id", |c| c.storage.access_key_id = "".into()),
+            ("secret_access_key", |c| {
+                c.storage.secret_access_key = "".into()
+            }),
+            ("upload_expiry_minutes", |c| {
+                c.storage.upload_expiry_minutes = 0
+            }),
+        ];
+        for (setting, change) in cases {
+            let error = build(change).unwrap_err();
+            assert!(error.to_string().contains(setting), "{setting}: {error}");
         }
     }
 }

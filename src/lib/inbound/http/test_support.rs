@@ -17,10 +17,24 @@ use crate::domain::access::ports::dto::login_request::{
 };
 use crate::domain::access::values::RefreshToken;
 use crate::domain::access::values::{AccountStatus, Role};
+use crate::domain::newsletter::entities::id::NewsletterId;
+use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
+use crate::domain::newsletter::ports::dto::newsletter::{
+    ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
+    GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+};
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
+use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
+use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::domain::newsletter::values::image_content_type::ImageContentType;
+use crate::domain::newsletter::values::image_kind::ImageKind;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::object_key::ObjectKey;
+use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 
@@ -106,6 +120,195 @@ impl SubscriptionServicePort for UnusedSubscriptionService {
 
     async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
         unimplemented!("this test never confirms")
+    }
+}
+
+/// The admin operations of [`NewsletterServicePort`], each `unimplemented!()`, for the services
+/// of tests that only read Newsletters publicly.
+macro_rules! unimplemented_newsletter_admin_operations {
+    () => {
+        async fn create(
+            &self,
+            _: &AuthenticatedAccount,
+            _: CreateNewsletter,
+        ) -> Result<Newsletter, CreateNewsletterError> {
+            unimplemented!("this test never creates a newsletter")
+        }
+
+        async fn update(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+            _: UpdateNewsletter,
+        ) -> Result<Newsletter, UpdateNewsletterError> {
+            unimplemented!("this test never updates a newsletter")
+        }
+
+        async fn publish(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, PublishNewsletterError> {
+            unimplemented!("this test never publishes a newsletter")
+        }
+
+        async fn delete(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, DeleteNewsletterError> {
+            unimplemented!("this test never deletes a newsletter")
+        }
+
+        async fn restore(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, RestoreNewsletterError> {
+            unimplemented!("this test never restores a newsletter")
+        }
+
+        async fn start_image_upload(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+            _: ImageKind,
+            _: ImageContentType,
+            _: u64,
+        ) -> Result<ImageUpload, ImageUploadError> {
+            unimplemented!("this test never starts an image upload")
+        }
+
+        async fn confirm_image(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+            _: ImageKind,
+            _: ObjectKey,
+        ) -> Result<Newsletter, ConfirmImageError> {
+            unimplemented!("this test never confirms an image")
+        }
+
+        async fn remove_image(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+            _: ImageKind,
+        ) -> Result<Newsletter, RemoveImageError> {
+            unimplemented!("this test never removes an image")
+        }
+
+        async fn list_for_admins(
+            &self,
+            _: &AuthenticatedAccount,
+        ) -> Result<Vec<Newsletter>, ListNewslettersError> {
+            unimplemented!("this test never lists newsletters for admins")
+        }
+
+        async fn get_for_admins(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, GetNewsletterError> {
+            unimplemented!("this test never gets a newsletter for admins")
+        }
+    };
+}
+
+/// A [`NewsletterServicePort`] for tests of other resources: every method is `unimplemented!()`.
+#[derive(Debug, Clone)]
+pub(crate) struct UnusedNewsletterService;
+
+impl NewsletterServicePort for UnusedNewsletterService {
+    unimplemented_newsletter_admin_operations!();
+
+    fn image_url(&self, _: &ObjectKey) -> String {
+        unimplemented!("this test never builds an image URL")
+    }
+
+    async fn list_published(&self, _: Page) -> Result<Vec<Newsletter>, anyhow::Error> {
+        unimplemented!("this test never lists newsletters")
+    }
+
+    async fn get_published(&self, _: &NewsletterId) -> Result<Option<Newsletter>, anyhow::Error> {
+        unimplemented!("this test never gets a newsletter")
+    }
+
+    fn restore_window(&self) -> &RestoreWindow {
+        unimplemented!("this test never reads the restore window")
+    }
+}
+
+/// The public reads of Newsletters for the handler tests.
+///
+/// It holds `newsletters` in any status: `list_published` and `get_published` answer only the
+/// Published ones, as the real service does, and record the [`Page`] asked for in `pages`. With
+/// `fails` set, both fail. Images are served from [`StubNewsletterService::CDN`].
+#[derive(Debug, Clone)]
+pub(crate) struct StubNewsletterService {
+    pub newsletters: Vec<Newsletter>,
+    pub fails: bool,
+    pub pages: std::sync::Arc<std::sync::Mutex<Vec<Page>>>,
+    restore_window: RestoreWindow,
+}
+
+impl StubNewsletterService {
+    pub const CDN: &'static str = "https://cdn.test/media";
+
+    pub fn new(newsletters: Vec<Newsletter>) -> Self {
+        Self {
+            newsletters,
+            fails: false,
+            pages: Default::default(),
+            restore_window: RestoreWindow::from_days(30).unwrap(),
+        }
+    }
+
+    pub fn failing() -> Self {
+        Self {
+            fails: true,
+            ..Self::new(Vec::new())
+        }
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.pages.lock().unwrap().clone()
+    }
+}
+
+impl NewsletterServicePort for StubNewsletterService {
+    unimplemented_newsletter_admin_operations!();
+
+    fn image_url(&self, key: &ObjectKey) -> String {
+        format!("{}/{}", Self::CDN, key.as_ref())
+    }
+
+    async fn list_published(&self, page: Page) -> Result<Vec<Newsletter>, anyhow::Error> {
+        self.pages.lock().unwrap().push(page);
+        if self.fails {
+            return Err(anyhow::anyhow!("connection refused"));
+        }
+        Ok(self
+            .newsletters
+            .iter()
+            .filter(|n| n.status() == NewsletterStatus::Published)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_published(&self, id: &NewsletterId) -> Result<Option<Newsletter>, anyhow::Error> {
+        if self.fails {
+            return Err(anyhow::anyhow!("connection refused"));
+        }
+        Ok(self
+            .newsletters
+            .iter()
+            .find(|n| n.id() == id && n.status() == NewsletterStatus::Published)
+            .cloned())
+    }
+
+    fn restore_window(&self) -> &RestoreWindow {
+        &self.restore_window
     }
 }
 
@@ -320,6 +523,7 @@ pub(crate) async fn send(
     let app = test::init_service(App::new().service(ApiV1::scope(
         web::Data::new(UnusedSubscriptionService),
         web::Data::new(service.clone()),
+        web::Data::new(UnusedNewsletterService),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -327,4 +531,60 @@ pub(crate) async fn send(
     let body = test::read_body(response).await;
     let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     (status, json)
+}
+
+/// GETs `uri` from `/api/v1` backed by `service`; returns the status and the body as JSON (`Null`
+/// when the body is not JSON).
+pub(crate) async fn get_public(
+    service: &StubNewsletterService,
+    uri: &str,
+) -> (u16, serde_json::Value) {
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(UnusedSubscriptionService),
+        web::Data::new(UnusedAccessService),
+        web::Data::new(service.clone()),
+    )))
+    .await;
+    let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// A Newsletter in `status`, with the Icon and Banner keys given, for the handler tests.
+pub(crate) fn newsletter_fixture(
+    name: &str,
+    status: NewsletterStatus,
+    icon: Option<&str>,
+    banner: Option<&str>,
+) -> Newsletter {
+    use crate::domain::newsletter::entities::newsletter::Stamp;
+    use crate::domain::newsletter::values::description::Description;
+    use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+    use crate::domain::newsletter::values::slug::Slug;
+    use chrono::Utc;
+
+    let name = NewsletterName::new(name).unwrap();
+    let stamp = || Stamp {
+        at: Utc::now(),
+        by: AccountId::new(),
+    };
+    Newsletter::restore_from_storage(
+        NewsletterId::new(),
+        name.clone(),
+        Slug::from_name(&name),
+        Description::new("Notes on writing").unwrap(),
+        AccountId::new(),
+        status,
+        (status != NewsletterStatus::Draft).then(stamp),
+        (status == NewsletterStatus::Deleted).then(stamp),
+        icon.map(|k| ObjectKey::new(k.to_string()).unwrap()),
+        banner.map(|k| ObjectKey::new(k.to_string()).unwrap()),
+    )
 }

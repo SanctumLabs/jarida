@@ -1,6 +1,6 @@
-use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::newsletters::handlers::subscribe::subscribe_request_dto::{
     ParseSubscribeHttpRequestError, SubscribeRequestDto,
 };
@@ -9,7 +9,6 @@ use crate::inbound::http::responses::api_success::ApiSuccess;
 use crate::inbound::http::subscriptions::handlers::dto::subscription_dto::SubscriptionResponseDto;
 use actix_web::http::StatusCode;
 use actix_web::web;
-use uuid::Uuid;
 
 impl From<ParseSubscribeHttpRequestError> for ApiError {
     fn from(e: ParseSubscribeHttpRequestError) -> Self {
@@ -32,14 +31,6 @@ impl From<SubscribeError> for ApiError {
             SubscribeError::Unknown(cause) => cause.into(),
         }
     }
-}
-
-/// The Newsletter Id in a path. A malformed one names no Newsletter, so it is a `404`, worded as
-/// for an unavailable one.
-fn newsletter_id(raw: &str) -> Result<NewsletterId, ApiError> {
-    Uuid::parse_str(raw)
-        .map(NewsletterId::from)
-        .map_err(|_| SubscribeError::NewsletterUnavailable.into())
 }
 
 /// Subscribes to the Newsletter `{id}`.
@@ -69,7 +60,7 @@ mod tests {
     };
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
     use crate::inbound::http::api::ApiV1;
-    use crate::inbound::http::test_support::UnusedAccessService;
+    use crate::inbound::http::test_support::{UnusedAccessService, UnusedNewsletterService};
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::{TimeDelta, Utc};
@@ -124,6 +115,7 @@ mod tests {
         let app = test::init_service(App::new().service(ApiV1::scope(
             web::Data::new(service),
             web::Data::new(UnusedAccessService),
+            web::Data::new(UnusedNewsletterService),
         )))
         .await;
         let response = test::call_service(&app, subscribe_request(uri, body).to_request()).await;
@@ -145,7 +137,7 @@ mod tests {
     const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula@example.com"}"#;
 
     #[actix_web::test]
-    async fn a_valid_request_returns_the_pending_subscription_to_the_newsletter() {
+    async fn subscribing_by_id_returns_the_pending_subscription() {
         let (status, body) = post_subscribe(StubService::Subscribes, VALID_BODY).await;
 
         assert_eq!(status, 200);
@@ -159,7 +151,7 @@ mod tests {
 
     /// Draft, Deleted and unknown Newsletters look the same to the public.
     #[actix_web::test]
-    async fn subscribing_to_an_unavailable_newsletter_returns_404() {
+    async fn subscribing_to_an_unavailable_newsletter_is_404() {
         let (status, body) = post_subscribe(StubService::NewsletterUnavailable, VALID_BODY).await;
 
         assert_eq!(status, 404);
@@ -167,7 +159,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn a_malformed_newsletter_id_returns_404() {
+    async fn a_malformed_newsletter_id_is_404() {
         for id in ["not-a-uuid", "123", "6f1c3d1e-8a4b-4c55-9a0e"] {
             let (status, body) = post(
                 StubService::Subscribes,
@@ -198,6 +190,7 @@ mod tests {
         let app = test::init_service(App::new().service(ApiV1::scope(
             web::Data::new(StubService::TooManyConfirmationRequests),
             web::Data::new(UnusedAccessService),
+            web::Data::new(UnusedNewsletterService),
         )))
         .await;
         let request = subscribe_request(

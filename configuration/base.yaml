@@ -69,6 +69,10 @@ subscriptions:
   confirmation_requests_per_period: 3
   confirmation_request_period_minutes: 60
 
+newsletters:
+  # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.
+  restore_window_days: 30
+
 # S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
 # default: local.yaml and docker.yaml carry development values, every other environment sets
 # them, or startup fails.

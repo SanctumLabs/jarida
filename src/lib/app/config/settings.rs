@@ -4,6 +4,7 @@ use crate::app::config::cors_settings::CorsSettings;
 use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::email_settings::EmailSettings;
 use crate::app::config::environment::Environment;
+use crate::app::config::newsletter_settings::NewsletterSettings;
 use crate::app::config::password_hashing_settings::PasswordHashingSettings;
 use crate::app::config::storage_settings::StorageSettings;
 use crate::app::config::subscription_settings::SubscriptionSettings;
@@ -22,6 +23,7 @@ pub struct Settings {
     pub database: DatabaseSettings,
     pub cors: CorsSettings,
     pub email: EmailSettings,
+    pub newsletters: NewsletterSettings,
     pub storage: StorageSettings,
     pub subscriptions: SubscriptionSettings,
     pub telemetry: TelemetrySettings,
@@ -85,6 +87,15 @@ mod tests {
         configuration_files(&directory(), environment)
             .build()?
             .try_deserialize()
+    }
+
+    #[test]
+    fn every_environment_gives_newsletters_a_thirty_day_restore_window() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let settings = load(environment).unwrap();
+            assert_eq!(settings.newsletters.restore_window_days, 30);
+            assert!(settings.newsletters.restore_window().is_ok());
+        }
     }
 
     #[test]

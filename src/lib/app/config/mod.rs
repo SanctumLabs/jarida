@@ -4,6 +4,7 @@ pub mod cors_settings;
 pub mod database_settings;
 pub mod email_settings;
 pub mod environment;
+pub mod newsletter_settings;
 pub mod password_hashing_settings;
 pub mod settings;
 pub mod storage_settings;
