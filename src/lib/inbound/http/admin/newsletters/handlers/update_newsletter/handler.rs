@@ -85,6 +85,20 @@ mod tests {
         );
     }
 
+    /// An empty PATCH is not a bad request: the service answers it with the unchanged Newsletter.
+    #[actix_web::test]
+    async fn an_empty_patch_returns_200_and_passes_no_fields() {
+        let draft = newsletter_fixture("Drafty", NewsletterStatus::Draft, None, None);
+        let id = draft.id().as_uuid();
+        let service = StubNewsletterService::new(vec![draft]);
+
+        let (status, body) = send_newsletters(&service, patch(&id.to_string(), "{}")).await;
+
+        assert_eq!(status, 200);
+        assert_eq!(body["data"]["name"], "Drafty");
+        assert_eq!(service.calls(), [format!("update {id} None None")]);
+    }
+
     #[actix_web::test]
     async fn a_taken_name_or_a_deleted_newsletter_is_409() {
         for outcome in [NewsletterOutcome::NameTaken, NewsletterOutcome::Deleted] {

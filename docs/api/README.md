@@ -154,6 +154,9 @@ publishing a Deleted one).
 - **Name and description.** The name is 1 to 100 characters and unique, ignoring letter case,
   among Newsletters that are not Permanently Deleted; the description is 1 to 2000 characters. The
   slug comes from the name when the Newsletter is created and never changes.
+- **Editing** with `PATCH` replaces each field present. A field equal to the stored value is no
+  change, and a `PATCH` that changes nothing, `{}` included, answers `200` with the unchanged
+  Newsletter and records no Audit Event. A Deleted Newsletter answers `409` either way.
 - **Deleting** keeps the Newsletter for the Restore Window (`newsletters.restore_window_days`, 30
   days). While it lasts, `restore` brings the Newsletter back, and Confirming a Subscription to it
   answers `410`. At or after its end the Newsletter is Permanently Deleted: `restore` answers `410`

@@ -93,6 +93,16 @@ fn event(
     )
 }
 
+/// An Audit Event about one of the Newsletter's images, with the detail `kind`.
+fn image_event(
+    caller: &AuthenticatedAccount,
+    action: AuditAction,
+    newsletter: &Newsletter,
+    kind: ImageKind,
+) -> AuditEvent {
+    event(caller, action, newsletter).with_detail("kind", kind.as_str())
+}
+
 /// Whether `key` has the shape of an upload for this Newsletter and kind:
 /// `newsletters/<newsletter id>/<icon|banner>/<uuid>`.
 fn is_upload_key(id: &NewsletterId, kind: ImageKind, key: &ObjectKey) -> bool {
@@ -173,17 +183,39 @@ where
                 .await?
                 .ok_or(UpdateNewsletterError::NotFound)?;
             let read_status = newsletter.status();
-            if let Some(name) = req.name.clone() {
+            // A Deleted Newsletter is refused even when the request would change nothing.
+            if read_status == NewsletterStatus::Deleted {
+                return Err(UpdateNewsletterError::Deleted);
+            }
+            let old_name = newsletter.name().clone();
+            let mut changed = Vec::new();
+            if let Some(name) = req.name.clone().filter(|name| *name != old_name) {
                 newsletter
                     .rename(name)
                     .map_err(|_| UpdateNewsletterError::Deleted)?;
+                changed.push("name");
             }
-            if let Some(description) = req.description.clone() {
+            if let Some(description) = req
+                .description
+                .clone()
+                .filter(|description| description != newsletter.description())
+            {
                 newsletter
                     .describe(description)
                     .map_err(|_| UpdateNewsletterError::Deleted)?;
+                changed.push("description");
             }
-            let audit = event(caller, AuditAction::NewsletterUpdated, &newsletter);
+            // Nothing changed, so there is nothing to write or to audit.
+            if changed.is_empty() {
+                return Ok(newsletter);
+            }
+            let mut audit = event(caller, AuditAction::NewsletterUpdated, &newsletter)
+                .with_detail("fields", changed.join(","));
+            if changed.contains(&"name") {
+                audit = audit
+                    .with_detail("old_name", old_name.as_ref())
+                    .with_detail("new_name", newsletter.name().as_ref());
+            }
             let purgeable_before = self.purgeable_before(&Utc::now());
             match self
                 .datastore
@@ -377,10 +409,11 @@ where
             .images
             .issue_upload(id, kind, content_type, size)
             .await?;
-        let audit = event(
+        let audit = image_event(
             caller,
             AuditAction::NewsletterImageUploadStarted,
             &newsletter,
+            kind,
         );
         self.datastore
             .start_image_upload(id, kind, &upload.object_key, upload.expires_at, &audit)
@@ -448,7 +481,12 @@ where
             newsletter
                 .set_image(kind, Some(key.clone()))
                 .map_err(|_| ConfirmImageError::Deleted)?;
-            let audit = event(caller, AuditAction::NewsletterImageChanged, &newsletter);
+            let audit = image_event(
+                caller,
+                AuditAction::NewsletterImageChanged,
+                &newsletter,
+                kind,
+            );
             match self
                 .datastore
                 .confirm_image(&newsletter, kind, &key, size_bytes, content_type, &audit)
@@ -494,7 +532,12 @@ where
             if had.is_none() {
                 return Ok(newsletter);
             }
-            let audit = event(caller, AuditAction::NewsletterImageRemoved, &newsletter);
+            let audit = image_event(
+                caller,
+                AuditAction::NewsletterImageRemoved,
+                &newsletter,
+                kind,
+            );
             match self.datastore.remove_image(&newsletter, kind, &audit).await {
                 Ok(removed) => {
                     if let Some(removed) = removed {
@@ -1331,6 +1374,150 @@ mod tests {
         assert_eq!(renamed.name().as_ref(), "Weekly Rust");
     }
 
+    /// The details of the last Audit Event recorded, as `(key, value)` pairs in key order.
+    fn last_details(f: &Fixture) -> Vec<(String, String)> {
+        f.datastore
+            .audit()
+            .last()
+            .expect("no audit event was recorded")
+            .details()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn details(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_rename_records_the_changed_field_and_the_old_and_new_name() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        f.service
+            .update(&f.admin, newsletter.id(), rename("Fortnightly Rust"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            last_details(&f),
+            details(&[
+                ("fields", "name"),
+                ("new_name", "Fortnightly Rust"),
+                ("old_name", "Weekly Rust"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_description_edit_records_only_that_field() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        f.service
+            .update(
+                &f.admin,
+                newsletter.id(),
+                UpdateNewsletter {
+                    // The same name is not a change.
+                    name: Some(name("Weekly Rust")),
+                    description: Some(Description::new("Rust news, weekly").unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(last_details(&f), details(&[("fields", "description")]));
+    }
+
+    #[tokio::test]
+    async fn renaming_and_describing_records_both_fields() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        f.service
+            .update(
+                &f.admin,
+                newsletter.id(),
+                UpdateNewsletter {
+                    name: Some(name("weekly rust")),
+                    description: Some(Description::new("Rust news, weekly").unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            last_details(&f),
+            details(&[
+                ("fields", "name,description"),
+                ("new_name", "weekly rust"),
+                ("old_name", "Weekly Rust"),
+            ])
+        );
+    }
+
+    /// An empty PATCH, or one that repeats what is stored, writes nothing and records no Audit
+    /// Event, so a no-op cannot be mistaken for a change.
+    #[tokio::test]
+    async fn an_update_that_changes_nothing_writes_nothing() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let unchanged = [
+            UpdateNewsletter {
+                name: None,
+                description: None,
+            },
+            UpdateNewsletter {
+                name: Some(name("Weekly Rust")),
+                description: Some(newsletter.description().clone()),
+            },
+        ];
+
+        for req in unchanged {
+            let updated = f
+                .service
+                .update(&f.admin, newsletter.id(), req)
+                .await
+                .unwrap();
+
+            assert_eq!(updated, newsletter);
+        }
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [AuditAction::NewsletterCreated]
+        );
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap(),
+            Some(newsletter)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_update_of_a_deleted_newsletter_is_still_deleted() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        f.service.delete(&f.admin, newsletter.id()).await.unwrap();
+
+        let result = f
+            .service
+            .update(
+                &f.admin,
+                newsletter.id(),
+                UpdateNewsletter {
+                    name: None,
+                    description: None,
+                },
+            )
+            .await;
+
+        assert_matches!(result, Err(UpdateNewsletterError::Deleted));
+    }
+
     #[tokio::test]
     async fn editing_a_deleted_newsletter_is_deleted() {
         let f = fixture();
@@ -1723,6 +1910,28 @@ mod tests {
                 AuditAction::NewsletterImageChanged,
             ]
         );
+        for event in &f.datastore.audit()[1..] {
+            assert_eq!(
+                event.details().get("kind").map(String::as_str),
+                Some("icon"),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_banner_event_records_its_kind() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        assert_eq!(last_details(&f), details(&[("kind", "banner")]));
+
+        f.service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Banner, key)
+            .await
+            .unwrap();
+
+        assert_eq!(last_details(&f), details(&[("kind", "banner")]));
     }
 
     #[tokio::test]
@@ -2012,6 +2221,7 @@ mod tests {
             f.datastore.audit_actions().last(),
             Some(&AuditAction::NewsletterImageRemoved)
         );
+        assert_eq!(last_details(&f), details(&[("kind", "icon")]));
     }
 
     #[tokio::test]
