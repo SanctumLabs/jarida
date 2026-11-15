@@ -99,7 +99,7 @@ fn is_upload_key(id: &NewsletterId, kind: ImageKind, key: &ObjectKey) -> bool {
     let prefix = format!("newsletters/{}/{}/", id.as_uuid(), kind.as_str());
     key.as_ref().strip_prefix(&prefix).is_some_and(|rest| {
         // Exactly one canonical UUID: no further path, no `..`, no other spelling of a UUID.
-        uuid::Uuid::parse_str(rest).is_ok_and(|uuid| uuid.hyphenated().to_string() == rest)
+        uuid::Uuid::parse_str(rest).is_ok_and(|parsed| ObjectKey::upload(id, kind, parsed) == *key)
     })
 }
 
@@ -1032,12 +1032,7 @@ mod tests {
                 .unwrap()
                 .issued
                 .push((*newsletter, kind, content_type, size));
-            let object_key = ObjectKey::new(format!(
-                "newsletters/{}/{}/{}",
-                newsletter.as_uuid(),
-                kind.as_str(),
-                uuid::Uuid::new_v4()
-            ))?;
+            let object_key = ObjectKey::upload(newsletter, kind, uuid::Uuid::new_v4());
             Ok(ImageUpload {
                 url: format!("https://storage.test/{}", object_key.as_ref()),
                 object_key,

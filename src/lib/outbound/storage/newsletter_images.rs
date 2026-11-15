@@ -41,12 +41,7 @@ impl<O: ObjectStorage> NewsletterImagesPort for ObjectStorageNewsletterImages<O>
         content_type: ImageContentType,
         size: ImageSize,
     ) -> Result<ImageUpload, anyhow::Error> {
-        let object_key = ObjectKey::new(format!(
-            "newsletters/{}/{}/{}",
-            newsletter.as_uuid(),
-            kind.as_str(),
-            uuid::Uuid::new_v4().hyphenated()
-        ))?;
+        let object_key = ObjectKey::upload(newsletter, kind, uuid::Uuid::new_v4());
         let expires_in = self
             .upload_expiry
             .to_std()
