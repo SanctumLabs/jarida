@@ -2,10 +2,14 @@ use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccou
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::{
-    CreateNewsletter, CreateNewsletterError, DeleteNewsletterError, GetNewsletterError,
-    ListNewslettersError, Page, PublishNewsletterError, RestoreNewsletterError, UpdateNewsletter,
-    UpdateNewsletterError,
+    ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
+    GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
 };
+use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
+use crate::domain::newsletter::values::image_content_type::ImageContentType;
+use crate::domain::newsletter::values::image_kind::ImageKind;
+use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 
 /// The lifecycle of Newsletters, as consumed by inbound adapters.
@@ -80,6 +84,61 @@ pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> impl Future<Output = Result<Newsletter, RestoreNewsletterError>> + Send;
+
+    /// Start uploading the Icon or Banner of a Newsletter: issue a pre-signed upload for an image
+    /// of `content_type` and `size_bytes`, and record it as pending until it expires.
+    ///
+    /// # Errors
+    ///
+    /// - [ImageUploadError::NotFound] if there is no such Newsletter.
+    /// - [ImageUploadError::Deleted] if the Newsletter is Deleted.
+    /// - [ImageUploadError::TooLarge] if `size_bytes` is over what `kind` allows. No upload is
+    ///   issued then.
+    /// - [ImageUploadError::Empty] if `size_bytes` is zero.
+    fn start_image_upload(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        content_type: ImageContentType,
+        size_bytes: u64,
+    ) -> impl Future<Output = Result<ImageUpload, ImageUploadError>> + Send;
+
+    /// Make the uploaded object under `key` the Icon or Banner of a Newsletter, once it has been
+    /// inspected. The image it replaces is deleted from storage.
+    ///
+    /// # Errors
+    ///
+    /// - [ConfirmImageError::NotFound] if there is no such Newsletter.
+    /// - [ConfirmImageError::Deleted] if the Newsletter is Deleted.
+    /// - [ConfirmImageError::NotPending] if `key` is not an unexpired upload started for this
+    ///   image.
+    /// - [ConfirmImageError::Invalid] if nothing was uploaded, or what was is too large or not a
+    ///   PNG, JPEG or WebP image. The uploaded object is deleted then.
+    fn confirm_image(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        key: ObjectKey,
+    ) -> impl Future<Output = Result<Newsletter, ConfirmImageError>> + Send;
+
+    /// Clear the Icon or Banner of a Newsletter, and delete it from storage. Removing an image
+    /// the Newsletter does not have changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [RemoveImageError::NotFound] if there is no such Newsletter.
+    /// - [RemoveImageError::Deleted] if the Newsletter is Deleted.
+    fn remove_image(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+    ) -> impl Future<Output = Result<Newsletter, RemoveImageError>> + Send;
+
+    /// The public URL of an image.
+    fn image_url(&self, key: &ObjectKey) -> String;
 
     /// Every Newsletter that is not Permanently Deleted, in any status, newest first.
     fn list_for_admins(

@@ -2,7 +2,10 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::newsletter::values::image_content_type::ImageContentType;
+use crate::domain::newsletter::values::image_kind::ImageKind;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::slug::Slug;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -25,6 +28,20 @@ pub enum UpdateNewsletterStoreError {
 
     /// The Newsletter is no longer in the status the caller read: a concurrent write changed it.
     #[error("the newsletter changed while it was being updated")]
+    StatusChanged,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum ConfirmImageStoreError {
+    /// The key is not a `pending` upload of that kind for that Newsletter, or it has expired.
+    #[error("the upload is not pending")]
+    NotPending,
+
+    /// The Newsletter is Deleted: it was not when the caller read it.
+    #[error("the newsletter changed while its image was being changed")]
     StatusChanged,
 
     #[error(transparent)]
@@ -99,4 +116,52 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     fn list_for_admins(
         &self,
     ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
+
+    /// Asynchronously record that an upload of `kind` for the Newsletter was issued under `key`:
+    /// it is `pending` until `expires_at`.
+    fn start_image_upload(
+        &self,
+        id: &NewsletterId,
+        kind: ImageKind,
+        key: &ObjectKey,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+
+    /// Asynchronously make the pending upload under `key` the `current` image of `kind` of the
+    /// Newsletter, which the caller read and gave that image. The previous `current` image
+    /// becomes `replaced`, and its key is returned.
+    ///
+    /// # Errors
+    ///
+    /// Under the Newsletter's row lock, atomically with writing:
+    ///
+    /// - MUST return [ConfirmImageStoreError::NotPending] unless `key` is a `pending` upload of
+    ///   `kind` for this Newsletter that has not expired.
+    /// - MUST return [ConfirmImageStoreError::StatusChanged] if the Newsletter is Deleted.
+    ///
+    /// Nothing is persisted then.
+    fn confirm_image(
+        &self,
+        newsletter: &Newsletter,
+        kind: ImageKind,
+        key: &ObjectKey,
+        size_bytes: u64,
+        content_type: ImageContentType,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<Option<ObjectKey>, ConfirmImageStoreError>> + Send;
+
+    /// Asynchronously clear the image of `kind` of the Newsletter, which the caller read and
+    /// cleared. The `current` image becomes `replaced`, and its key is returned.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [ConfirmImageStoreError::StatusChanged] if the Newsletter is Deleted, under
+    ///   its row lock.
+    fn remove_image(
+        &self,
+        newsletter: &Newsletter,
+        kind: ImageKind,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<Option<ObjectKey>, ConfirmImageStoreError>> + Send;
 }

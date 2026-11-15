@@ -8,15 +8,23 @@ use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Publication, RestoreRefused};
 use crate::domain::newsletter::ports::dto::newsletter::{
-    CreateNewsletter, CreateNewsletterError, DeleteNewsletterError, GetNewsletterError,
-    ListNewslettersError, Page, PublishNewsletterError, RestoreNewsletterError, UpdateNewsletter,
-    UpdateNewsletterError,
+    ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
+    GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::newsletter_datastore::{
-    NewsletterDatastorePort, SaveNewsletterError, UpdateNewsletterStoreError,
+    ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
+    UpdateNewsletterStoreError,
+};
+use crate::domain::newsletter::ports::newsletter_images::{
+    ImageInspection, ImageUpload, NewsletterImagesPort,
 };
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
+use crate::domain::newsletter::values::image_content_type::ImageContentType;
+use crate::domain::newsletter::values::image_kind::ImageKind;
+use crate::domain::newsletter::values::image_size::{ImageSize, ImageSizeError};
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::newsletter::values::slug::Slug;
 use chrono::{DateTime, Utc};
@@ -28,22 +36,38 @@ const ATTEMPTS: usize = 2;
 /// Canonical implementation of the [NewsletterServicePort] port, through which the Newsletter
 /// lifecycle is consumed.
 #[derive(Debug, Clone)]
-pub struct NewsletterService<D>
+pub struct NewsletterService<D, I>
 where
     D: NewsletterDatastorePort,
+    I: NewsletterImagesPort,
 {
     datastore: D,
+    images: I,
     restore_window: RestoreWindow,
 }
 
-impl<D> NewsletterService<D>
+impl<D, I> NewsletterService<D, I>
 where
     D: NewsletterDatastorePort,
+    I: NewsletterImagesPort,
 {
-    pub fn new(datastore: D, restore_window: RestoreWindow) -> Self {
+    pub fn new(datastore: D, images: I, restore_window: RestoreWindow) -> Self {
         Self {
             datastore,
+            images,
             restore_window,
+        }
+    }
+
+    /// Delete an object that no longer belongs to any Newsletter. The change that made it
+    /// unreachable is already committed, so a failure is only logged: the object is orphaned.
+    async fn discard(&self, key: &ObjectKey) {
+        if let Err(e) = self.images.delete(key).await {
+            tracing::warn!(
+                error = ?e,
+                object_key = key.as_ref(),
+                "could not delete an image that is no longer used"
+            );
         }
     }
 
@@ -69,13 +93,28 @@ fn event(
     )
 }
 
+/// Whether `key` has the shape of an upload for this Newsletter and kind:
+/// `newsletters/<newsletter id>/<icon|banner>/<uuid>`.
+fn is_upload_key(id: &NewsletterId, kind: ImageKind, key: &ObjectKey) -> bool {
+    key.as_ref()
+        .starts_with(&format!("newsletters/{}/{}/", id.as_uuid(), kind.as_str()))
+}
+
+fn size_limit(kind: ImageKind) -> &'static str {
+    match kind {
+        ImageKind::Icon => "1 MiB",
+        ImageKind::Banner => "5 MiB",
+    }
+}
+
 fn changed_concurrently() -> anyhow::Error {
     anyhow::anyhow!("the newsletter kept changing while it was being updated")
 }
 
-impl<D> NewsletterServicePort for NewsletterService<D>
+impl<D, I> NewsletterServicePort for NewsletterService<D, I>
 where
     D: NewsletterDatastorePort,
+    I: NewsletterImagesPort,
 {
     #[tracing::instrument(name = "Create newsletter", skip_all)]
     async fn create(
@@ -306,6 +345,176 @@ where
         Err(changed_concurrently().into())
     }
 
+    #[tracing::instrument(name = "Start newsletter image upload", skip_all)]
+    async fn start_image_upload(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        content_type: ImageContentType,
+        size_bytes: u64,
+    ) -> Result<ImageUpload, ImageUploadError> {
+        if !may_manage_newsletters(caller) {
+            return Err(ImageUploadError::Forbidden);
+        }
+        let mut newsletter = self
+            .datastore
+            .find(id)
+            .await?
+            .ok_or(ImageUploadError::NotFound)?;
+        // A Deleted Newsletter takes no images; the check is the entity's.
+        newsletter
+            .set_image(kind, None)
+            .map_err(|_| ImageUploadError::Deleted)?;
+        let size = ImageSize::new(kind, size_bytes).map_err(|e| match e {
+            ImageSizeError::Empty => ImageUploadError::Empty,
+            ImageSizeError::TooLarge { .. } => ImageUploadError::TooLarge,
+        })?;
+        let upload = self
+            .images
+            .issue_upload(id, kind, content_type, size)
+            .await?;
+        let audit = event(
+            caller,
+            AuditAction::NewsletterImageUploadStarted,
+            &newsletter,
+        );
+        self.datastore
+            .start_image_upload(id, kind, &upload.object_key, upload.expires_at, &audit)
+            .await?;
+        Ok(upload)
+    }
+
+    #[tracing::instrument(name = "Confirm newsletter image", skip_all)]
+    async fn confirm_image(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+        key: ObjectKey,
+    ) -> Result<Newsletter, ConfirmImageError> {
+        if !may_manage_newsletters(caller) {
+            return Err(ConfirmImageError::Forbidden);
+        }
+        // What the uploaded object turned out to be, looked at once however often we retry.
+        let mut inspected = None;
+        for _ in 0..ATTEMPTS {
+            let mut newsletter = self
+                .datastore
+                .find(id)
+                .await?
+                .ok_or(ConfirmImageError::NotFound)?;
+            // Fail on a Deleted Newsletter before looking at, let alone deleting, anything.
+            newsletter
+                .set_image(kind, None)
+                .map_err(|_| ConfirmImageError::Deleted)?;
+            let (content_type, size_bytes) = match inspected {
+                Some(found) => found,
+                None => {
+                    // Only an object under this Newsletter's own keys for this kind can be a
+                    // pending upload; anything else is never inspected, so never deleted.
+                    if !is_upload_key(id, kind, &key) {
+                        return Err(ConfirmImageError::NotPending);
+                    }
+                    let found = match self.images.inspect(&key, kind).await? {
+                        ImageInspection::Valid {
+                            content_type,
+                            size_bytes,
+                        } => (content_type, size_bytes),
+                        ImageInspection::Missing => {
+                            return Err(ConfirmImageError::Invalid("upload not found".to_string()));
+                        }
+                        ImageInspection::TooLarge => {
+                            self.discard(&key).await;
+                            return Err(ConfirmImageError::Invalid(format!(
+                                "image is larger than {}",
+                                size_limit(kind)
+                            )));
+                        }
+                        ImageInspection::NotAnImage => {
+                            self.discard(&key).await;
+                            return Err(ConfirmImageError::Invalid(
+                                "file is not a PNG, JPEG or WebP image".to_string(),
+                            ));
+                        }
+                    };
+                    inspected = Some(found);
+                    found
+                }
+            };
+            newsletter
+                .set_image(kind, Some(key.clone()))
+                .map_err(|_| ConfirmImageError::Deleted)?;
+            let audit = event(caller, AuditAction::NewsletterImageChanged, &newsletter);
+            match self
+                .datastore
+                .confirm_image(&newsletter, kind, &key, size_bytes, content_type, &audit)
+                .await
+            {
+                Ok(replaced) => {
+                    if let Some(replaced) = replaced {
+                        self.discard(&replaced).await;
+                    }
+                    return Ok(newsletter);
+                }
+                Err(ConfirmImageStoreError::NotPending) => {
+                    return Err(ConfirmImageError::NotPending);
+                }
+                Err(ConfirmImageStoreError::StatusChanged) => {
+                    tracing::debug!("the newsletter changed while confirming; looking again");
+                }
+                Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(changed_concurrently().into())
+    }
+
+    #[tracing::instrument(name = "Remove newsletter image", skip_all)]
+    async fn remove_image(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+        kind: ImageKind,
+    ) -> Result<Newsletter, RemoveImageError> {
+        if !may_manage_newsletters(caller) {
+            return Err(RemoveImageError::Forbidden);
+        }
+        for _ in 0..ATTEMPTS {
+            let mut newsletter = self
+                .datastore
+                .find(id)
+                .await?
+                .ok_or(RemoveImageError::NotFound)?;
+            let had = newsletter
+                .set_image(kind, None)
+                .map_err(|_| RemoveImageError::Deleted)?;
+            if had.is_none() {
+                return Ok(newsletter);
+            }
+            let audit = event(caller, AuditAction::NewsletterImageRemoved, &newsletter);
+            match self.datastore.remove_image(&newsletter, kind, &audit).await {
+                Ok(removed) => {
+                    if let Some(removed) = removed {
+                        self.discard(&removed).await;
+                    }
+                    return Ok(newsletter);
+                }
+                Err(ConfirmImageStoreError::StatusChanged) => {
+                    tracing::debug!("the newsletter changed while removing; looking again");
+                }
+                Err(ConfirmImageStoreError::NotPending) => {
+                    return Err(anyhow::anyhow!("removing an image found a pending upload").into());
+                }
+                Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(changed_concurrently().into())
+    }
+
+    fn image_url(&self, key: &ObjectKey) -> String {
+        self.images.public_url(key)
+    }
+
     #[tracing::instrument(name = "List newsletters for admins", skip_all)]
     async fn list_for_admins(
         &self,
@@ -362,22 +571,32 @@ mod tests {
     use crate::domain::newsletter::entities::id::NewsletterId;
     use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
     use crate::domain::newsletter::ports::dto::newsletter::{
-        CreateNewsletter, CreateNewsletterError, DeleteNewsletterError, GetNewsletterError, Page,
-        PublishNewsletterError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+        ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
+        GetNewsletterError, ImageUploadError, Page, PublishNewsletterError, RemoveImageError,
+        RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
     };
     use crate::domain::newsletter::ports::newsletter_datastore::{
-        NewsletterDatastorePort, SaveNewsletterError, UpdateNewsletterStoreError,
+        ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
+        UpdateNewsletterStoreError,
+    };
+    use crate::domain::newsletter::ports::newsletter_images::{
+        ImageInspection, ImageUpload, NewsletterImagesPort,
     };
     use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
     use crate::domain::newsletter::values::description::Description;
+    use crate::domain::newsletter::values::image_content_type::ImageContentType;
+    use crate::domain::newsletter::values::image_kind::ImageKind;
+    use crate::domain::newsletter::values::image_size::ImageSize;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::newsletter::values::object_key::ObjectKey;
     use crate::domain::newsletter::values::restore_window::RestoreWindow;
     use crate::domain::newsletter::values::slug::Slug;
     use crate::domain::shared::ids::AccountId;
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_matches, assert_none};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
@@ -386,11 +605,27 @@ mod tests {
         purged: bool,
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum ImageStatus {
+        Pending { expires_at: DateTime<Utc> },
+        Current,
+        Replaced,
+    }
+
+    #[derive(Debug, Clone)]
+    struct StoredImage {
+        newsletter: NewsletterId,
+        kind: ImageKind,
+        key: ObjectKey,
+        status: ImageStatus,
+    }
+
     #[derive(Debug, Default)]
     struct State {
         newsletters: Vec<Stored>,
+        images: Vec<StoredImage>,
         audit: Vec<AuditEvent>,
-        /// A competing write that lands just before the next `update` checks the stored status.
+        /// A competing write that lands just before the next write checks the stored Newsletter.
         before_next_update: Option<Newsletter>,
     }
 
@@ -422,6 +657,16 @@ mod tests {
             self.audit().iter().map(AuditEvent::action).collect()
         }
 
+        fn image_statuses(&self, key: &ObjectKey) -> Vec<ImageStatus> {
+            let state = self.state.lock().unwrap();
+            state
+                .images
+                .iter()
+                .filter(|i| &i.key == key)
+                .map(|i| i.status.clone())
+                .collect()
+        }
+
         fn is_purged(&self, id: &NewsletterId) -> bool {
             let state = self.state.lock().unwrap();
             state
@@ -439,6 +684,57 @@ mod tests {
     }
 
     impl State {
+        /// Commit the competing write, if any, as a concurrent transaction would have.
+        fn apply_competing_write(&mut self) {
+            if let Some(competing) = self.before_next_update.take() {
+                let slot = self
+                    .newsletters
+                    .iter_mut()
+                    .find(|s| s.newsletter.id() == competing.id())
+                    .expect("the competing write is for a stored newsletter");
+                slot.newsletter = competing;
+            }
+        }
+
+        fn stored_is_deleted(&self, id: &NewsletterId) -> bool {
+            self.live()
+                .find(|n| n.id() == id)
+                .is_none_or(|n| n.status() == NewsletterStatus::Deleted)
+        }
+
+        /// Make `key` the current image of `kind`, returning the key it replaced.
+        fn set_current(
+            &mut self,
+            newsletter: &Newsletter,
+            kind: ImageKind,
+            key: Option<&ObjectKey>,
+        ) -> Option<ObjectKey> {
+            let mut replaced = None;
+            for image in &mut self.images {
+                if &image.newsletter == newsletter.id()
+                    && image.kind == kind
+                    && image.status == ImageStatus::Current
+                {
+                    image.status = ImageStatus::Replaced;
+                    replaced = Some(image.key.clone());
+                }
+            }
+            if let Some(key) = key {
+                for image in &mut self.images {
+                    if &image.key == key {
+                        image.status = ImageStatus::Current;
+                    }
+                }
+            }
+            let slot = self
+                .newsletters
+                .iter_mut()
+                .find(|s| s.newsletter.id() == newsletter.id())
+                .expect("checked by the caller");
+            slot.newsletter = newsletter.clone();
+            replaced
+        }
+
         fn live(&self) -> impl Iterator<Item = &Newsletter> {
             self.newsletters
                 .iter()
@@ -536,14 +832,7 @@ mod tests {
             event: &AuditEvent,
         ) -> Result<(), UpdateNewsletterStoreError> {
             let mut state = self.state.lock().unwrap();
-            if let Some(competing) = state.before_next_update.take() {
-                let slot = state
-                    .newsletters
-                    .iter_mut()
-                    .find(|s| s.newsletter.id() == competing.id())
-                    .expect("the competing write is for a stored newsletter");
-                slot.newsletter = competing;
-            }
+            state.apply_competing_write();
             let stored_status = state
                 .live()
                 .find(|n| n.id() == newsletter.id())
@@ -573,6 +862,69 @@ mod tests {
             Ok(state.live().find(|n| n.id() == id).cloned())
         }
 
+        async fn start_image_upload(
+            &self,
+            id: &NewsletterId,
+            kind: ImageKind,
+            key: &ObjectKey,
+            expires_at: DateTime<Utc>,
+            event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.images.push(StoredImage {
+                newsletter: *id,
+                kind,
+                key: key.clone(),
+                status: ImageStatus::Pending { expires_at },
+            });
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn confirm_image(
+            &self,
+            newsletter: &Newsletter,
+            kind: ImageKind,
+            key: &ObjectKey,
+            _size_bytes: u64,
+            _content_type: ImageContentType,
+            event: &AuditEvent,
+        ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
+            let mut state = self.state.lock().unwrap();
+            state.apply_competing_write();
+            let pending = state.images.iter().any(|i| {
+                &i.newsletter == newsletter.id()
+                    && i.kind == kind
+                    && &i.key == key
+                    && matches!(i.status, ImageStatus::Pending { expires_at } if expires_at > Utc::now())
+            });
+            if !pending {
+                return Err(ConfirmImageStoreError::NotPending);
+            }
+            if state.stored_is_deleted(newsletter.id()) {
+                return Err(ConfirmImageStoreError::StatusChanged);
+            }
+            let replaced = state.set_current(newsletter, kind, Some(key));
+            state.audit.push(event.clone());
+            Ok(replaced)
+        }
+
+        async fn remove_image(
+            &self,
+            newsletter: &Newsletter,
+            kind: ImageKind,
+            event: &AuditEvent,
+        ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
+            let mut state = self.state.lock().unwrap();
+            state.apply_competing_write();
+            if state.stored_is_deleted(newsletter.id()) {
+                return Err(ConfirmImageStoreError::StatusChanged);
+            }
+            let removed = state.set_current(newsletter, kind, None);
+            state.audit.push(event.clone());
+            Ok(removed)
+        }
+
         async fn list_published(&self, page: Page) -> Result<Vec<Newsletter>, anyhow::Error> {
             let state = self.state.lock().unwrap();
             let mut published: Vec<Newsletter> = state
@@ -596,13 +948,152 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct ImagesState {
+        objects: HashMap<ObjectKey, Vec<u8>>,
+        issued: Vec<(NewsletterId, ImageKind, ImageContentType, ImageSize)>,
+        deleted: Vec<ObjectKey>,
+        fail_deletes: bool,
+    }
+
+    /// In-memory adapter for [NewsletterImagesPort]: "uploading" is [Self::put].
+    #[derive(Debug, Clone)]
+    struct InMemoryNewsletterImages {
+        state: Arc<Mutex<ImagesState>>,
+        expires_in: TimeDelta,
+    }
+
+    impl Default for InMemoryNewsletterImages {
+        fn default() -> Self {
+            Self {
+                state: Arc::default(),
+                expires_in: TimeDelta::minutes(15),
+            }
+        }
+    }
+
+    impl InMemoryNewsletterImages {
+        /// Uploads it issues are already past their expiry.
+        fn expired() -> Self {
+            Self {
+                expires_in: TimeDelta::minutes(-1),
+                ..Self::default()
+            }
+        }
+
+        /// Upload `bytes` under `key`, as a client would with the issued request.
+        fn put(&self, key: &ObjectKey, bytes: Vec<u8>) {
+            self.state
+                .lock()
+                .unwrap()
+                .objects
+                .insert(key.clone(), bytes);
+        }
+
+        fn fail_deletes(&self) {
+            self.state.lock().unwrap().fail_deletes = true;
+        }
+
+        fn issued_count(&self) -> usize {
+            self.state.lock().unwrap().issued.len()
+        }
+
+        fn issued(&self) -> Vec<(NewsletterId, ImageKind, ImageContentType, ImageSize)> {
+            self.state.lock().unwrap().issued.clone()
+        }
+
+        fn deleted(&self) -> Vec<ObjectKey> {
+            self.state.lock().unwrap().deleted.clone()
+        }
+
+        fn has(&self, key: &ObjectKey) -> bool {
+            self.state.lock().unwrap().objects.contains_key(key)
+        }
+    }
+
+    impl NewsletterImagesPort for InMemoryNewsletterImages {
+        async fn issue_upload(
+            &self,
+            newsletter: &NewsletterId,
+            kind: ImageKind,
+            content_type: ImageContentType,
+            size: ImageSize,
+        ) -> Result<ImageUpload, anyhow::Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .issued
+                .push((*newsletter, kind, content_type, size));
+            let object_key = ObjectKey::new(format!(
+                "newsletters/{}/{}/{}",
+                newsletter.as_uuid(),
+                kind.as_str(),
+                uuid::Uuid::new_v4()
+            ))?;
+            Ok(ImageUpload {
+                url: format!("https://storage.test/{}", object_key.as_ref()),
+                object_key,
+                method: "PUT".to_string(),
+                headers: vec![
+                    (
+                        "Content-Type".to_string(),
+                        content_type.as_str().to_string(),
+                    ),
+                    ("Content-Length".to_string(), size.bytes().to_string()),
+                ],
+                expires_at: Utc::now() + self.expires_in,
+            })
+        }
+
+        async fn inspect(
+            &self,
+            key: &ObjectKey,
+            kind: ImageKind,
+        ) -> Result<ImageInspection, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            let Some(bytes) = state.objects.get(key) else {
+                return Ok(ImageInspection::Missing);
+            };
+            let size_bytes = bytes.len() as u64;
+            if size_bytes > kind.max_bytes() {
+                return Ok(ImageInspection::TooLarge);
+            }
+            Ok(match ImageContentType::from_magic_bytes(bytes) {
+                Some(content_type) => ImageInspection::Valid {
+                    content_type,
+                    size_bytes,
+                },
+                None => ImageInspection::NotAnImage,
+            })
+        }
+
+        async fn delete(&self, key: &ObjectKey) -> Result<(), anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            if state.fail_deletes {
+                anyhow::bail!("storage is down");
+            }
+            state.objects.remove(key);
+            state.deleted.push(key.clone());
+            Ok(())
+        }
+
+        fn public_url(&self, key: &ObjectKey) -> String {
+            format!("https://cdn.test/{}", key.as_ref())
+        }
+    }
+
     struct Fixture {
-        service: NewsletterService<InMemoryNewsletterDatastore>,
+        service: NewsletterService<InMemoryNewsletterDatastore, InMemoryNewsletterImages>,
         datastore: InMemoryNewsletterDatastore,
+        images: InMemoryNewsletterImages,
         admin: AuthenticatedAccount,
     }
 
     fn fixture() -> Fixture {
+        fixture_with_images(InMemoryNewsletterImages::default())
+    }
+
+    fn fixture_with_images(images: InMemoryNewsletterImages) -> Fixture {
         let datastore = InMemoryNewsletterDatastore::default();
         let window = RestoreWindow::from_days(30).unwrap();
         let account = Account::restore(
@@ -612,8 +1103,9 @@ mod tests {
             AccountStatus::Active,
         );
         Fixture {
-            service: NewsletterService::new(datastore.clone(), window),
+            service: NewsletterService::new(datastore.clone(), images.clone(), window),
             datastore,
+            images,
             admin: AuthenticatedAccount {
                 account,
                 session_id: SessionId::new(),
@@ -1063,5 +1555,546 @@ mod tests {
                 .is_empty()
         );
         assert!(f.datastore.audit().is_empty());
+    }
+
+    const PNG_BYTES: [u8; 12] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+
+    /// Start an upload for `kind`, and put a PNG under the key it was issued.
+    async fn uploaded(f: &Fixture, newsletter: &Newsletter, kind: ImageKind) -> ObjectKey {
+        let upload = f
+            .service
+            .start_image_upload(&f.admin, newsletter.id(), kind, ImageContentType::Png, 12)
+            .await
+            .unwrap();
+        f.images.put(&upload.object_key, PNG_BYTES.to_vec());
+        upload.object_key
+    }
+
+    #[tokio::test]
+    async fn starting_an_upload_records_it_pending_with_an_audit_event() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        let upload = f
+            .service
+            .start_image_upload(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                2_048,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            upload
+                .object_key
+                .as_ref()
+                .starts_with(&format!("newsletters/{}/icon/", newsletter.id().as_uuid()))
+        );
+        assert_eq!(upload.method, "PUT");
+        let issued = f.images.issued();
+        assert_eq!(issued.len(), 1);
+        assert_eq!(
+            (issued[0].0, issued[0].1, issued[0].2, issued[0].3.bytes()),
+            (
+                *newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                2_048
+            )
+        );
+        assert_eq!(
+            f.datastore.image_statuses(&upload.object_key),
+            [ImageStatus::Pending {
+                expires_at: upload.expires_at
+            }]
+        );
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [
+                AuditAction::NewsletterCreated,
+                AuditAction::NewsletterImageUploadStarted
+            ]
+        );
+        // The Newsletter itself has no image until the upload is confirmed.
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_none!(stored.icon());
+    }
+
+    #[tokio::test]
+    async fn an_icon_declared_over_one_mebibyte_is_too_large() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        let result = f
+            .service
+            .start_image_upload(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                1_048_577,
+            )
+            .await;
+
+        assert_matches!(result, Err(ImageUploadError::TooLarge));
+        assert_eq!(f.images.issued_count(), 0);
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [AuditAction::NewsletterCreated]
+        );
+
+        // The same size is fine for a Banner, and an empty image is refused for either.
+        assert!(
+            f.service
+                .start_image_upload(
+                    &f.admin,
+                    newsletter.id(),
+                    ImageKind::Banner,
+                    ImageContentType::Png,
+                    1_048_577,
+                )
+                .await
+                .is_ok()
+        );
+        assert_matches!(
+            f.service
+                .start_image_upload(
+                    &f.admin,
+                    newsletter.id(),
+                    ImageKind::Banner,
+                    ImageContentType::Png,
+                    0,
+                )
+                .await,
+            Err(ImageUploadError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_a_valid_upload_makes_it_current_and_deletes_the_previous_object() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let first = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        let confirmed = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, first.clone())
+            .await
+            .unwrap();
+        assert_eq!(confirmed.icon(), Some(&first));
+        assert!(f.images.deleted().is_empty());
+        let second = uploaded(&f, &newsletter, ImageKind::Icon).await;
+
+        let confirmed = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, second.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(confirmed.icon(), Some(&second));
+        assert_eq!(f.images.deleted(), std::slice::from_ref(&first));
+        assert!(!f.images.has(&first));
+        assert!(f.images.has(&second));
+        assert_eq!(f.datastore.image_statuses(&first), [ImageStatus::Replaced]);
+        assert_eq!(f.datastore.image_statuses(&second), [ImageStatus::Current]);
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_eq!(stored.icon(), Some(&second));
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [
+                AuditAction::NewsletterCreated,
+                AuditAction::NewsletterImageUploadStarted,
+                AuditAction::NewsletterImageChanged,
+                AuditAction::NewsletterImageUploadStarted,
+                AuditAction::NewsletterImageChanged,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_an_html_file_is_invalid_and_deletes_it() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let upload = f
+            .service
+            .start_image_upload(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                64,
+            )
+            .await
+            .unwrap();
+        // The client declared a PNG, but uploaded a web page.
+        f.images.put(
+            &upload.object_key,
+            b"<!doctype html><script>alert(1)</script>".to_vec(),
+        );
+
+        let result = f
+            .service
+            .confirm_image(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Icon,
+                upload.object_key.clone(),
+            )
+            .await;
+
+        assert_matches!(
+            result,
+            Err(ConfirmImageError::Invalid(reason))
+                if reason == "file is not a PNG, JPEG or WebP image"
+        );
+        assert_eq!(f.images.deleted(), std::slice::from_ref(&upload.object_key));
+        assert!(!f.images.has(&upload.object_key));
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_none!(stored.icon());
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [
+                AuditAction::NewsletterCreated,
+                AuditAction::NewsletterImageUploadStarted
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_an_oversized_upload_is_invalid_and_deletes_it() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        let mut bytes = PNG_BYTES.to_vec();
+        bytes.resize(1_048_577, 0);
+        f.images.put(&key, bytes);
+
+        let result = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await;
+
+        assert_matches!(
+            result,
+            Err(ConfirmImageError::Invalid(reason)) if reason == "image is larger than 1 MiB"
+        );
+        assert_eq!(f.images.deleted(), [key]);
+    }
+
+    #[tokio::test]
+    async fn confirming_when_nothing_was_uploaded_is_invalid() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let upload = f
+            .service
+            .start_image_upload(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Banner,
+                ImageContentType::Png,
+                64,
+            )
+            .await
+            .unwrap();
+
+        let result = f
+            .service
+            .confirm_image(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Banner,
+                upload.object_key,
+            )
+            .await;
+
+        assert_matches!(
+            result,
+            Err(ConfirmImageError::Invalid(reason)) if reason == "upload not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_an_unknown_key_is_not_pending() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        // A valid image under a key of this Newsletter that no upload was started for.
+        let stray = ObjectKey::new(format!(
+            "newsletters/{}/icon/{}",
+            newsletter.id().as_uuid(),
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        f.images.put(&stray, PNG_BYTES.to_vec());
+        // And a key that is not this Newsletter's at all.
+        let foreign = ObjectKey::new("somewhere/else".to_string()).unwrap();
+        f.images.put(&foreign, PNG_BYTES.to_vec());
+
+        for key in [stray, foreign] {
+            let result = f
+                .service
+                .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+                .await;
+
+            assert_matches!(result, Err(ConfirmImageError::NotPending));
+            // It is not ours to delete.
+            assert!(f.images.has(&key));
+        }
+        assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_for_the_icon_cannot_be_confirmed_as_the_banner() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+
+        let result = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Banner, key.clone())
+            .await;
+
+        assert_matches!(result, Err(ConfirmImageError::NotPending));
+        assert!(f.images.has(&key));
+    }
+
+    #[tokio::test]
+    async fn confirming_an_expired_upload_is_not_pending() {
+        let f = fixture_with_images(InMemoryNewsletterImages::expired());
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+
+        let result = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await;
+
+        assert_matches!(result, Err(ConfirmImageError::NotPending));
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_none!(stored.icon());
+    }
+
+    #[tokio::test]
+    async fn an_upload_cannot_be_confirmed_twice() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        f.service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await
+            .unwrap();
+
+        let result = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await;
+
+        assert_matches!(result, Err(ConfirmImageError::NotPending));
+        // The current image is not deleted by the second attempt.
+        assert!(f.images.has(&key));
+        assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_of_the_replaced_object_still_succeeds() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let first = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        f.service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Banner, first.clone())
+            .await
+            .unwrap();
+        let second = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        f.images.fail_deletes();
+
+        let confirmed = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Banner, second.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(confirmed.banner(), Some(&second));
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_eq!(stored.banner(), Some(&second));
+        // The orphan stays behind, and the key was still reported as replaced.
+        assert!(f.images.has(&first));
+        assert_eq!(f.datastore.image_statuses(&first), [ImageStatus::Replaced]);
+    }
+
+    #[tokio::test]
+    async fn removing_an_image_clears_it_and_deletes_the_object() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        f.service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await
+            .unwrap();
+
+        let removed = f
+            .service
+            .remove_image(&f.admin, newsletter.id(), ImageKind::Icon)
+            .await
+            .unwrap();
+
+        assert_none!(removed.icon());
+        let stored = f
+            .service
+            .get_for_admins(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        assert_none!(stored.icon());
+        assert_eq!(f.images.deleted(), std::slice::from_ref(&key));
+        assert_eq!(f.datastore.image_statuses(&key), [ImageStatus::Replaced]);
+        assert_eq!(
+            f.datastore.audit_actions().last(),
+            Some(&AuditAction::NewsletterImageRemoved)
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_image_the_newsletter_does_not_have_changes_nothing() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+
+        let result = f
+            .service
+            .remove_image(&f.admin, newsletter.id(), ImageKind::Banner)
+            .await
+            .unwrap();
+
+        assert_none!(result.banner());
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [AuditAction::NewsletterCreated]
+        );
+        assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn images_of_a_deleted_newsletter_are_refused() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        let kept = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        f.service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Banner, kept.clone())
+            .await
+            .unwrap();
+        f.service.delete(&f.admin, newsletter.id()).await.unwrap();
+        let audited = f.datastore.audit().len();
+        let issued = f.images.issued_count();
+
+        assert_matches!(
+            f.service
+                .start_image_upload(
+                    &f.admin,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    64
+                )
+                .await,
+            Err(ImageUploadError::Deleted)
+        );
+        assert_matches!(
+            f.service
+                .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+                .await,
+            Err(ConfirmImageError::Deleted)
+        );
+        assert_matches!(
+            f.service
+                .remove_image(&f.admin, newsletter.id(), ImageKind::Banner)
+                .await,
+            Err(RemoveImageError::Deleted)
+        );
+
+        assert_eq!(f.datastore.audit().len(), audited);
+        assert_eq!(f.images.issued_count(), issued);
+        // Nothing was inspected or deleted on the way.
+        assert!(f.images.deleted().is_empty());
+        assert!(f.images.has(&key));
+        assert!(f.images.has(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_confirm_raced_by_a_delete_answers_deleted() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let key = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        let mut deleted = newsletter.clone();
+        deleted.delete(AccountId::new(), Utc::now()).unwrap();
+        f.datastore.before_next_update(deleted);
+
+        let result = f
+            .service
+            .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+            .await;
+
+        assert_matches!(result, Err(ConfirmImageError::Deleted));
+        assert_eq!(f.datastore.image_statuses(&key).len(), 1);
+        assert_ne!(f.datastore.image_statuses(&key), [ImageStatus::Current]);
+        // The upload was valid, so it is kept: the Newsletter may be restored and retried.
+        assert!(f.images.has(&key));
+    }
+
+    #[tokio::test]
+    async fn image_operations_on_an_unknown_newsletter_are_not_found() {
+        let f = fixture();
+        let id = NewsletterId::new();
+        let key = ObjectKey::new(format!("newsletters/{}/icon/x", id.as_uuid())).unwrap();
+        f.images.put(&key, b"<html>".to_vec());
+
+        assert_matches!(
+            f.service
+                .start_image_upload(&f.admin, &id, ImageKind::Icon, ImageContentType::Png, 64)
+                .await,
+            Err(ImageUploadError::NotFound)
+        );
+        assert_matches!(
+            f.service
+                .confirm_image(&f.admin, &id, ImageKind::Icon, key.clone())
+                .await,
+            Err(ConfirmImageError::NotFound)
+        );
+        assert_matches!(
+            f.service.remove_image(&f.admin, &id, ImageKind::Icon).await,
+            Err(RemoveImageError::NotFound)
+        );
+        assert!(f.images.deleted().is_empty());
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_service_reports_image_urls_through_the_port() {
+        let f = fixture();
+        let key = ObjectKey::new("newsletters/a/icon/b".to_string()).unwrap();
+
+        assert_eq!(
+            f.service.image_url(&key),
+            "https://cdn.test/newsletters/a/icon/b"
+        );
     }
 }

@@ -161,6 +161,66 @@ pub enum GetNewsletterError {
     Unknown(#[from] anyhow::Error),
 }
 
+#[derive(Debug, Error)]
+pub enum ImageUploadError {
+    #[error("the caller may not manage newsletters")]
+    Forbidden,
+
+    #[error("no such newsletter")]
+    NotFound,
+
+    #[error("the newsletter is deleted")]
+    Deleted,
+
+    /// The declared size is over what the kind of image allows.
+    #[error("the image is larger than its kind allows")]
+    TooLarge,
+
+    #[error("an image must not be empty")]
+    Empty,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum ConfirmImageError {
+    #[error("the caller may not manage newsletters")]
+    Forbidden,
+
+    #[error("no such newsletter")]
+    NotFound,
+
+    #[error("the newsletter is deleted")]
+    Deleted,
+
+    /// The key is not an unexpired upload that was started for this image.
+    #[error("the upload is not pending")]
+    NotPending,
+
+    /// What was uploaded is not an acceptable image; the reason is for the client.
+    #[error("{0}")]
+    Invalid(String),
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum RemoveImageError {
+    #[error("the caller may not manage newsletters")]
+    Forbidden,
+
+    #[error("no such newsletter")]
+    NotFound,
+
+    #[error("the newsletter is deleted")]
+    Deleted,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Page, PageError};
