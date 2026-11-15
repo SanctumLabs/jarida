@@ -301,6 +301,12 @@ async fn restoring_after_thirty_days_is_410_and_frees_the_name() {
     let again = create(&app, &token, "weekly rust").await;
     assert_ne!(again, id);
     assert_eq!(newsletter_status(&app, &id).await, "purged");
+    // Purged, it is hidden from reads, but Restore still answers that it is gone for good.
+    assert_eq!(admin_status(&app, &token, Method::GET, &id, "").await, 404);
+    assert_eq!(
+        admin_status(&app, &token, Method::POST, &id, "/restore").await,
+        410
+    );
 }
 
 #[tokio::test]

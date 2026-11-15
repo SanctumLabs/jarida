@@ -337,11 +337,14 @@ where
             return Err(RestoreNewsletterError::Forbidden);
         }
         for _ in 0..ATTEMPTS {
-            let mut newsletter = self
-                .datastore
-                .find(id)
-                .await?
-                .ok_or(RestoreNewsletterError::NotFound)?;
+            let Some(mut newsletter) = self.datastore.find(id).await? else {
+                // Reads hide a purged Newsletter, but it was Permanently Deleted, not never there.
+                return Err(if self.datastore.was_purged(id).await? {
+                    RestoreNewsletterError::PermanentlyDeleted
+                } else {
+                    RestoreNewsletterError::NotFound
+                });
+            };
             let read_status = newsletter.status();
             let now = Utc::now();
             newsletter
@@ -613,7 +616,7 @@ mod tests {
     use crate::domain::access::entities::id::SessionId;
     use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
     use crate::domain::access::values::{AccountStatus, Role};
-    use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+    use crate::domain::audit::{AuditAction, AuditEvent, Resource};
     use crate::domain::newsletter::entities::id::NewsletterId;
     use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
     use crate::domain::newsletter::ports::dto::newsletter::{
@@ -802,7 +805,7 @@ mod tests {
 
         fn purge_where(
             &mut self,
-            actor: &Actor,
+            claim: &AuditEvent,
             purgeable_before: DateTime<Utc>,
             collides: impl Fn(&Newsletter) -> bool,
         ) {
@@ -811,8 +814,9 @@ mod tests {
                 let n = &stored.newsletter;
                 if !stored.purged && is_purgeable(n, purgeable_before) && collides(n) {
                     stored.purged = true;
-                    audit.push(AuditEvent::now(
-                        actor.clone(),
+                    audit.push(AuditEvent::at(
+                        claim.occurred_at(),
+                        claim.actor().clone(),
                         AuditAction::NewsletterPurged,
                         Resource::newsletter(n.id()),
                     ));
@@ -834,15 +838,13 @@ mod tests {
                 return Err(SaveNewsletterError::NameTaken);
             }
             let key = newsletter.name().key();
-            state.purge_where(event.actor(), purgeable_before, |n| n.name().key() == key);
+            state.purge_where(event, purgeable_before, |n| n.name().key() == key);
 
             let mut slug = newsletter.slug().clone();
             let mut n = 1;
             loop {
                 let held = slug.clone();
-                state.purge_where(event.actor(), purgeable_before, |other| {
-                    other.slug() == &held
-                });
+                state.purge_where(event, purgeable_before, |other| other.slug() == &held);
                 if !state.live().any(|other| other.slug() == &slug) {
                     break;
                 }
@@ -890,7 +892,7 @@ mod tests {
                 return Err(UpdateNewsletterStoreError::NameTaken);
             }
             let key = newsletter.name().key();
-            state.purge_where(event.actor(), purgeable_before, |n| {
+            state.purge_where(event, purgeable_before, |n| {
                 n.id() != newsletter.id() && n.name().key() == key
             });
             let slot = state
@@ -906,6 +908,10 @@ mod tests {
         async fn find(&self, id: &NewsletterId) -> Result<Option<Newsletter>, anyhow::Error> {
             let state = self.state.lock().unwrap();
             Ok(state.live().find(|n| n.id() == id).cloned())
+        }
+
+        async fn was_purged(&self, id: &NewsletterId) -> Result<bool, anyhow::Error> {
+            Ok(self.is_purged(id))
         }
 
         async fn start_image_upload(
@@ -1590,6 +1596,24 @@ mod tests {
 
         assert_matches!(result, Err(RestoreNewsletterError::PermanentlyDeleted));
         assert!(f.datastore.audit().is_empty());
+    }
+
+    /// A purged Newsletter is hidden from every read, but Restore still says what happened to it.
+    #[tokio::test]
+    async fn restoring_a_purged_newsletter_is_permanently_deleted() {
+        let f = fixture();
+        let old = deleted_newsletter("Weekly Rust", Utc::now() - TimeDelta::days(31));
+        f.datastore.with_newsletter(old.clone());
+        created(&f, "Weekly Rust").await;
+        assert!(f.datastore.is_purged(old.id()));
+
+        let result = f.service.restore(&f.admin, old.id()).await;
+
+        assert_matches!(result, Err(RestoreNewsletterError::PermanentlyDeleted));
+        assert_matches!(
+            f.service.get_for_admins(&f.admin, old.id()).await,
+            Err(GetNewsletterError::NotFound)
+        );
     }
 
     #[tokio::test]

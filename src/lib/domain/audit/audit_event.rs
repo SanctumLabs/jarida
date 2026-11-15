@@ -118,8 +118,19 @@ pub struct AuditEvent {
 
 impl AuditEvent {
     pub fn now(actor: Actor, action: AuditAction, resource: Resource) -> Self {
+        Self::at(Utc::now(), actor, action, resource)
+    }
+
+    /// An event that occurred at `occurred_at`, such as one that is part of another event and
+    /// shares its time.
+    pub fn at(
+        occurred_at: DateTime<Utc>,
+        actor: Actor,
+        action: AuditAction,
+        resource: Resource,
+    ) -> Self {
         Self {
-            occurred_at: Utc::now(),
+            occurred_at,
             actor,
             action,
             resource,
@@ -215,6 +226,24 @@ mod tests {
         assert_eq!(event.resource().kind(), "account");
         assert_eq!(event.resource().id(), id.as_uuid().to_string());
         assert_eq!(event.action(), AuditAction::AccountInvited);
+    }
+
+    #[test]
+    fn an_event_at_a_time_keeps_that_time() {
+        let at = DateTime::parse_from_rfc3339("2026-11-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = AccountId::new();
+
+        let event = AuditEvent::at(
+            at,
+            cli(),
+            AuditAction::AccountRemoved,
+            Resource::account(&id),
+        );
+
+        assert_eq!(event.occurred_at(), at);
+        assert!(event.details().is_empty());
     }
 
     #[test]

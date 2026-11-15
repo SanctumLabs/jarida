@@ -1,4 +1,4 @@
-use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -185,7 +185,8 @@ impl NewsletterDatastore {
     }
 
     /// Frees the name and Slug of a Permanently Deleted Newsletter by setting its status to
-    /// `purged`, recording a `newsletter.purged` Audit Event for `actor` first.
+    /// `purged`, recording a `newsletter.purged` Audit Event first. The purge is part of the claim
+    /// that `claim` records, so it has the claim's actor and time.
     #[tracing::instrument(
         name = "Purge a newsletter in the database",
         skip_all,
@@ -194,10 +195,11 @@ impl NewsletterDatastore {
     async fn purge(
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
-        actor: &Actor,
+        claim: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let event = AuditEvent::now(
-            actor.clone(),
+        let event = AuditEvent::at(
+            claim.occurred_at(),
+            claim.actor().clone(),
             AuditAction::NewsletterPurged,
             Resource::newsletter(&NewsletterId::from(id)),
         );
@@ -247,7 +249,7 @@ impl NewsletterDatastore {
             return Err(InsertFailure::NameTaken);
         }
         for holder in holders.iter().filter(|h| h.name_key == name_key) {
-            Self::purge(&mut tx, holder.id, event.actor()).await?;
+            Self::purge(&mut tx, holder.id, event).await?;
         }
         holders.retain(|h| h.name_key != name_key);
 
@@ -259,7 +261,7 @@ impl NewsletterDatastore {
                 .filter(|h| h.slug == slug.as_ref())
                 .partition(|h| h.is_purgeable(purgeable_before));
             for holder in &purgeable {
-                Self::purge(&mut tx, holder.id, event.actor()).await?;
+                Self::purge(&mut tx, holder.id, event).await?;
             }
             if held.is_empty() {
                 break;
@@ -391,7 +393,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
             return Err(UpdateNewsletterStoreError::NameTaken);
         }
         for holder in &others {
-            Self::purge(&mut tx, holder.id, event.actor()).await?;
+            Self::purge(&mut tx, holder.id, event).await?;
         }
 
         audit::record(&mut tx, event).await?;
@@ -457,6 +459,22 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         .with_context(|| format!("failed to look up newsletter {}", id.as_uuid()))?
         .map(Newsletter::try_from)
         .transpose()
+    }
+
+    #[tracing::instrument(
+        name = "Check whether a newsletter was purged in the database",
+        skip_all
+    )]
+    async fn was_purged(&self, id: &NewsletterId) -> Result<bool, anyhow::Error> {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                SELECT 1 FROM newsletters WHERE id = $1 AND status = 'purged'
+            ) AS "purged!""#,
+            id.as_uuid(),
+        )
+        .fetch_one(self.client.pool())
+        .await
+        .with_context(|| format!("failed to look up newsletter {}", id.as_uuid()))
     }
 
     #[tracing::instrument(name = "List published newsletters in the database", skip_all)]

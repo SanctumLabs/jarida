@@ -473,7 +473,8 @@ async fn an_expired_deleted_newsletter_is_purged_when_its_name_is_claimed() {
     assert_eq!(deleted_at, expired.deleted().map(|d| d.at));
 
     let purges = sqlx::query(
-        "SELECT actor_account_id, resource_id FROM audit_events WHERE action = 'newsletter.purged'",
+        "SELECT actor_account_id, resource_id, occurred_at FROM audit_events \
+         WHERE action = 'newsletter.purged'",
     )
     .fetch_all(&db.pool())
     .await
@@ -487,6 +488,21 @@ async fn an_expired_deleted_newsletter_is_purged_when_its_name_is_claimed() {
         purges[0].get::<Option<Uuid>, _>("actor_account_id"),
         Some(other_admin.as_uuid())
     );
+    // The purge is part of the claim, so it happened no later than the claim did.
+    let created_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM audit_events WHERE action = 'newsletter.created' \
+         AND resource_id = $1",
+    )
+    .bind(claimer.id().as_uuid().to_string())
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    let purged_at: DateTime<Utc> = purges[0].get("occurred_at");
+    assert!(purged_at <= created_at, "{purged_at} > {created_at}");
+    // Reads hide it, but the store still knows it was purged.
+    assert_none!(store.find(expired.id()).await.unwrap());
+    assert!(store.was_purged(expired.id()).await.unwrap());
+    assert!(!store.was_purged(claimer.id()).await.unwrap());
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
