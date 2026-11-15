@@ -19,7 +19,7 @@ async fn subscribe_and_fetch_token(address: &str, newsletter: uuid::Uuid, pool: 
         .send()
         .await
         .expect("Failed to execute request.");
-    assert_eq!(subscribed.status().as_u16(), 200);
+    assert_eq!(subscribed.status().as_u16(), 202);
 
     sqlx::query_scalar(
         "SELECT t.token FROM subscription_tokens t \

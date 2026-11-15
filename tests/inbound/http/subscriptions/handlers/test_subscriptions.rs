@@ -63,7 +63,7 @@ async fn post_subscribe(address: &str, newsletter: Uuid, body: &'static str) -> 
 async fn subscribe_persists_a_pending_subscription_to_the_newsletter() {
     let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
 
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
 
     let saved: (String, String, String, Uuid) = sqlx::query_as(
         "SELECT b.email, b.name, s.status, s.newsletter_id \
@@ -105,7 +105,7 @@ async fn subscribe_returns_409_when_the_subscription_is_confirmed() {
     let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
 
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
         .fetch_one(&pool)
         .await
@@ -125,7 +125,7 @@ async fn subscribe_returns_409_when_the_subscription_is_confirmed() {
 async fn subscribing_again_after_expiry_reuses_the_subscriber_and_keeps_the_first_name() {
     let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let first_token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
         .fetch_one(&pool)
         .await
@@ -135,7 +135,7 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_and_keeps_the_firs
     expire_subscriptions(&pool).await;
 
     let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
-    assert_eq!(200, post_subscribe(&address, newsletter, renamed).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, renamed).await);
 
     // The first Subscriber Name wins.
     let subscribers: Vec<(String, String)> = sqlx::query_as("SELECT email, name FROM subscribers")
@@ -172,14 +172,46 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_and_keeps_the_firs
     );
 }
 
+/// Anyone can Subscribe with a victim's email address. The first Subscriber Name wins, so the
+/// response must not echo it, nor any id that names the Subscriber or the Subscription.
+#[tokio::test]
+async fn subscribing_with_someone_elses_email_reveals_nothing_stored() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
+    let pool = test_app.get_test_db().pool();
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+    let mallory = r#"{"name": "Mallory", "email": "ursula_le_guin@example.com"}"#;
+
+    let response = send_subscribe(&address, newsletter, mallory).await;
+
+    assert_eq!(response.status().as_u16(), 202);
+    let body = response.text().await.expect("Failed to read the body.");
+    let (subscription_id, subscriber_id): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, subscriber_id FROM subscriptions")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to fetch the subscription.");
+    for stored in [
+        "le guin".to_string(),
+        subscription_id.to_string(),
+        subscriber_id.to_string(),
+    ] {
+        assert!(!body.contains(&stored), "{stored} leaked: {body}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).expect("The body is not JSON.");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({ "newsletter_id": newsletter.to_string(), "status": "pending" })
+    );
+}
+
 #[tokio::test]
 async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
     let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
 
-    assert_eq!(200, post_subscribe(&address, newsletter, renamed).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, renamed).await);
 
     let tokens: Vec<(String, uuid::Uuid)> = sqlx::query_as(
         "SELECT token, subscription_id FROM subscription_tokens ORDER BY created_at",
@@ -210,7 +242,7 @@ async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
 async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
     let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     expire_subscriptions(&pool).await;
 
     // A double-clicked form: both requests see the Expired Subscription as the latest.
@@ -220,7 +252,7 @@ async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
     );
 
     // The loser re-reads and becomes a resend for the winner's new Pending Subscription.
-    assert_eq!((first, second), (200, 200));
+    assert_eq!((first, second), (202, 202));
     let subscriptions: i64 = sqlx::query_scalar("SELECT count(*) FROM subscriptions")
         .fetch_one(&pool)
         .await
@@ -242,7 +274,7 @@ async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_p
     let pool = test_app.get_test_db().pool();
     // The default limit is 3 Confirmation Requests an hour.
     for _ in 0..3 {
-        assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+        assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     }
 
     let refused = send_subscribe(&address, newsletter, VALID_BODY).await;
@@ -268,5 +300,5 @@ async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_p
         .execute(&pool)
         .await
         .expect("Failed to backdate the confirmation requests.");
-    assert_eq!(200, post_subscribe(&address, newsletter, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
 }

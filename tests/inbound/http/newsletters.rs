@@ -254,7 +254,7 @@ async fn a_draft_is_invisible_until_published_then_subscribable() {
     assert_eq!(list[0]["name"], "Weekly Rust");
     assert_eq!(list[0]["slug"], "weekly-rust");
     assert_eq!(public_status(&app, &id).await, 200);
-    assert_eq!(subscribe(&app, &id).await, 200);
+    assert_eq!(subscribe(&app, &id).await, 202);
     assert_eq!(confirm(&app, &confirmation_token(&app).await).await, 200);
 }
 
@@ -264,7 +264,7 @@ async fn a_deleted_newsletter_refuses_subscribe_and_confirm_until_restored() {
     let token = owner_token(&app).await;
     let id = create(&app, &token, "Weekly Rust").await;
     admin_status(&app, &token, Method::POST, &id, "/publish").await;
-    assert_eq!(subscribe(&app, &id).await, 200);
+    assert_eq!(subscribe(&app, &id).await, 202);
     let confirmation = confirmation_token(&app).await;
 
     assert_eq!(
@@ -351,7 +351,7 @@ async fn the_whole_flow_leaves_no_unmatched_changes() {
     let token = owner_token(&app).await;
     let id = create(&app, &token, "Weekly Rust").await;
     admin_status(&app, &token, Method::POST, &id, "/publish").await;
-    assert_eq!(subscribe(&app, &id).await, 200);
+    assert_eq!(subscribe(&app, &id).await, 202);
     assert_eq!(confirm(&app, &confirmation_token(&app).await).await, 200);
     upload_icon(&app, &token, &id).await;
     upload_icon(&app, &token, &id).await;

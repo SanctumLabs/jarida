@@ -19,10 +19,14 @@ A `204` has no body.
 
 | Method | Path | Body | Answers |
 |---|---|---|---|
-| `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `200`, `400`, `404`, `409`, `429` |
+| `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `202`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/v1/subscriptions/confirm?token=<token>` | | `200`, `400`, `404`, `410` |
 
-- **Subscribing** is to one Newsletter, by its id. Only a Published Newsletter accepts it: a Draft,
+- **Subscribing** answers `202 Accepted` with only
+  `{"newsletter_id": "<id>", "status": "pending"}`, for a new Subscription and for a resend of a
+  Pending one alike. The Subscription waits for its Subscriber to confirm it from the email, and the
+  response reveals nothing stored about the email address: not the Subscriber Name, nor any id.
+- Subscribing is to one Newsletter, by its id. Only a Published Newsletter accepts it: a Draft,
   a Deleted or an unknown Newsletter, and a malformed id, all get `404 newsletter not found`. A
   Subscriber who already has a Confirmed Subscription to that Newsletter gets `409`. The Subscriber
   Name is the one given the first time an email address subscribed, to any Newsletter; subscribing

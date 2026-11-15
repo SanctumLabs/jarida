@@ -4,9 +4,9 @@ use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::newsletters::handlers::subscribe::subscribe_request_dto::{
     ParseSubscribeHttpRequestError, SubscribeRequestDto,
 };
+use crate::inbound::http::newsletters::handlers::subscribe::subscribe_response_dto::SubscribeResponseDto;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
-use crate::inbound::http::subscriptions::handlers::dto::subscription_dto::SubscriptionResponseDto;
 use actix_web::http::StatusCode;
 use actix_web::web;
 
@@ -33,20 +33,21 @@ impl From<SubscribeError> for ApiError {
     }
 }
 
-/// Subscribes to the Newsletter `{id}`.
+/// Subscribes to the Newsletter `{id}`, and answers `202 Accepted`: the Subscription is Pending
+/// until its Subscriber confirms it from the email. A new Subscription and a resend answer alike.
 #[tracing::instrument(name = "Subscribe request", skip_all)]
 pub async fn subscribe<S: SubscriptionServicePort>(
     id: web::Path<String>,
     request: web::Json<SubscribeRequestDto>,
     subscription_service: web::Data<S>,
-) -> Result<ApiSuccess<SubscriptionResponseDto>, ApiError> {
+) -> Result<ApiSuccess<SubscribeResponseDto>, ApiError> {
     let newsletter_id = newsletter_id(&id)?;
     let domain_req = request.try_into_domain(newsletter_id)?;
     let subscription = subscription_service.subscribe(&domain_req).await?;
 
     Ok(ApiSuccess::new(
-        StatusCode::OK,
-        SubscriptionResponseDto::from(&subscription),
+        StatusCode::ACCEPTED,
+        SubscribeResponseDto::from(&subscription),
     ))
 }
 
@@ -59,6 +60,7 @@ mod tests {
         SubscribeError, SubscribeRequest,
     };
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+    use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{UnusedAccessService, UnusedNewsletterService};
     use actix_web::{App, test, web};
@@ -69,6 +71,8 @@ mod tests {
     #[derive(Debug, Clone)]
     enum StubService {
         Subscribes,
+        /// The email belongs to a Subscriber stored under another name: the first name wins.
+        SubscribesStoredSubscriber,
         NewsletterUnavailable,
         Duplicate,
         TooManyConfirmationRequests,
@@ -80,6 +84,13 @@ mod tests {
             match self {
                 StubService::Subscribes => Ok(Subscription::pending(
                     Subscriber::new(req.name().clone(), req.email().clone()),
+                    *req.newsletter_id(),
+                )),
+                StubService::SubscribesStoredSubscriber => Ok(Subscription::pending(
+                    Subscriber::new(
+                        SubscriberName::new(STORED_NAME).unwrap(),
+                        req.email().clone(),
+                    ),
                     *req.newsletter_id(),
                 )),
                 StubService::NewsletterUnavailable => Err(SubscribeError::NewsletterUnavailable),
@@ -102,6 +113,7 @@ mod tests {
     }
 
     const NEWSLETTER_ID: &str = "6f1c3d1e-8a4b-4c55-9a0e-3b1f2c4d5e6f";
+    const STORED_NAME: &str = "Victim Stored";
 
     fn subscribe_request(uri: &str, body: &str) -> test::TestRequest {
         test::TestRequest::post()
@@ -137,16 +149,42 @@ mod tests {
     const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula@example.com"}"#;
 
     #[actix_web::test]
-    async fn subscribing_by_id_returns_the_pending_subscription() {
+    async fn subscribing_by_id_answers_202_with_only_the_newsletter_and_status() {
         let (status, body) = post_subscribe(StubService::Subscribes, VALID_BODY).await;
 
-        assert_eq!(status, 200);
-        assert!(body.contains(r#""status":"pending""#), "{body}");
-        assert!(body.contains(r#""email":"ursula@example.com""#), "{body}");
-        assert!(
-            body.contains(&format!(r#""newsletter_id":"{NEWSLETTER_ID}""#)),
+        assert_eq!(status, 202);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["data"],
+            serde_json::json!({ "newsletter_id": NEWSLETTER_ID, "status": "pending" }),
             "{body}"
         );
+    }
+
+    /// Anyone can Subscribe with someone else's email address. The response must not tell them
+    /// the stored Subscriber Name, nor any id that names the Subscriber or the Subscription.
+    #[actix_web::test]
+    async fn subscribing_with_a_stored_email_reveals_neither_the_stored_name_nor_any_id() {
+        let (status, body) = post_subscribe(
+            StubService::SubscribesStoredSubscriber,
+            r#"{"name": "Mallory", "email": "victim@example.com"}"#,
+        )
+        .await;
+
+        assert_eq!(status, 202);
+        assert!(!body.contains(STORED_NAME), "{body}");
+        assert!(!body.contains("subscriber_id"), "{body}");
+        assert!(!body.contains(r#""id""#), "{body}");
+        assert!(!body.contains("subscribed_at"), "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let mut keys: Vec<&str> = json["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["newsletter_id", "status"], "{body}");
     }
 
     /// Draft, Deleted and unknown Newsletters look the same to the public.
