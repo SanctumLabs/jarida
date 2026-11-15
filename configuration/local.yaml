@@ -27,5 +27,5 @@ storage:
   force_path_style: true
   access_key_id: "minioadmin"
   secret_access_key: "minioadmin"
-  # The address a browser reaches MinIO at, so it is 127.0.0.1 in docker too.
+  # The address a browser on this machine reaches MinIO at.
   cdn_base_url: "http://127.0.0.1:9000/jarida-media"

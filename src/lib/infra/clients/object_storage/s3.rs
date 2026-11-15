@@ -130,10 +130,20 @@ impl ObjectStorage for S3ObjectStorage {
             .send()
             .await
         {
-            Ok(output) => Ok(Some(ObjectMeta {
-                size_bytes: u64::try_from(output.content_length().unwrap_or(0)).unwrap_or(0),
-                content_type: output.content_type().map(str::to_string),
-            })),
+            Ok(output) => {
+                let size_bytes = output
+                    .content_length()
+                    .and_then(|length| u64::try_from(length).ok())
+                    .ok_or_else(|| {
+                        ObjectStorageError::new(
+                            "the store reported a missing or negative object size",
+                        )
+                    })?;
+                Ok(Some(ObjectMeta {
+                    size_bytes,
+                    content_type: output.content_type().map(str::to_string),
+                }))
+            }
             Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(None),
             Err(e) => Err(failure("reading object metadata", &e)),
         }
@@ -157,7 +167,12 @@ impl ObjectStorage for S3ObjectStorage {
                 .body
                 .collect()
                 .await
-                .map(|data| data.into_bytes().to_vec())
+                .map(|data| {
+                    let mut body = data.into_bytes().to_vec();
+                    // A store that ignores `Range` sends the whole object.
+                    body.truncate(usize::try_from(bytes).unwrap_or(usize::MAX));
+                    body
+                })
                 .map_err(|e| failure("reading the object", &e)),
             // A range over an empty object is unsatisfiable; the prefix is empty.
             Err(e) if e.as_service_error().and_then(|s| s.code()) == Some("InvalidRange") => {

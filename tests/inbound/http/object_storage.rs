@@ -27,6 +27,15 @@ async fn a_presigned_put_with_its_headers_uploads() {
         .await
         .unwrap();
     assert_eq!(presigned.method, "PUT");
+    let url = reqwest::Url::parse(&presigned.url).unwrap();
+    let signed = url
+        .query_pairs()
+        .find(|(name, _)| name == "X-Amz-SignedHeaders")
+        .map(|(_, value)| value.into_owned())
+        .expect("the URL carries X-Amz-SignedHeaders");
+    let signed: Vec<&str> = signed.split(';').collect();
+    assert!(signed.contains(&"content-length"), "{signed:?}");
+    assert!(signed.contains(&"content-type"), "{signed:?}");
     let response = put(&presigned.url, &presigned.headers, body).await;
 
     assert!(response.status().is_success(), "{}", response.status());
@@ -62,6 +71,37 @@ async fn a_put_with_a_different_length_is_refused() {
         response.text().await
     );
     assert_none!(client.head("icons/liar").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_put_with_a_different_content_type_is_refused() {
+    let storage = spawn_storage().await;
+    let client = storage.client();
+
+    let presigned = client
+        .presign_put("icons/html", "image/png", 1_000, EXPIRY)
+        .await
+        .unwrap();
+    let headers: Vec<_> = presigned
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            if name.eq_ignore_ascii_case("content-type") {
+                (name.clone(), "text/html".to_string())
+            } else {
+                (name.clone(), value.clone())
+            }
+        })
+        .collect();
+    let response = put(&presigned.url, &headers, vec![7u8; 1_000]).await;
+
+    assert_eq!(
+        response.status().as_u16(),
+        403,
+        "{:?}",
+        response.text().await
+    );
+    assert_none!(client.head("icons/html").await.unwrap());
 }
 
 #[tokio::test]

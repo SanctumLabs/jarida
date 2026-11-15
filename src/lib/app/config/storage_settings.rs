@@ -38,6 +38,11 @@ impl StorageSettings {
         if !matches!(url.scheme(), "http" | "https") {
             bail!("{EXPECTED}, not {}", url.scheme());
         }
+        if url.query().is_some() {
+            bail!(
+                "storage.cdn_base_url must not have a query string: the object key is appended to it"
+            );
+        }
         if url.fragment().is_some() {
             bail!(
                 "storage.cdn_base_url must not have a fragment: the object key is appended to it"
@@ -72,6 +77,7 @@ mod tests {
             "/media",
             "ftp://cdn.example.com",
             "https://cdn.example.com/#x",
+            "https://cdn.example.com/media?v=1",
         ] {
             assert!(settings(bad).validated_cdn_base_url().is_err(), "{bad}");
         }

@@ -33,6 +33,9 @@ pub trait ObjectStorage: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<PresignedRequest, ObjectStorageError>> + Send;
 
     /// Returns the object's metadata, or `None` when the key does not exist.
+    ///
+    /// On AWS the credentials' IAM policy needs `s3:ListBucket`; without it a missing key comes
+    /// back as a 403 error rather than `None`.
     fn head(
         &self,
         key: &str,
