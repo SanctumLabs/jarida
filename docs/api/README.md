@@ -33,6 +33,26 @@ A `204` has no body.
   both cases; if the Newsletter is Restored, the same link works again within the Confirmation
   Window.
 
+## Newsletters
+
+A Newsletter is a publication people subscribe to. It is a Draft until an Admin publishes it, and
+only a Published Newsletter is public: a Draft, a Deleted or an unknown Newsletter, and a
+malformed id, all get `404`. These routes take no bearer token.
+
+| Method | Path | Answers |
+|---|---|---|
+| `GET` | `/api/v1/newsletters?page=&per_page=` | `200` Published Newsletters, `400` |
+| `GET` | `/api/v1/newsletters/{id}` | `200`, `404` |
+| `POST` | `/api/v1/newsletters/{id}/subscriptions` | see Subscriptions |
+
+A public Newsletter looks like this; `icon_url` and `banner_url` are `null` until an image is set,
+and otherwise `<storage.cdn_base_url>/<object key>`:
+
+```json
+{ "id": "6f1c...", "name": "Weekly Rust", "slug": "weekly-rust", "description": "Notes on the week",
+  "icon_url": null, "banner_url": null }
+```
+
 ## Authentication
 
 These routes take no bearer token.
@@ -77,7 +97,7 @@ Login and refresh answer with the tokens:
 
 Every route takes `Authorization: Bearer <access_token>`, and answers `401` without a valid one,
 or when the Account was removed or the Session ended. Only an Owner can manage Admins: an Admin
-gets `403` on every route but `/me`.
+gets `403` on every account route; the Newsletter routes below are open to both.
 
 | Method | Path | Body | Answers |
 |---|---|---|---|
@@ -106,12 +126,101 @@ An Account looks like this; `role` is `owner` or `admin`, `status` is `invited`,
   its Access Tokens and Refresh Tokens stop working. The last Active Owner cannot be removed
   (`409`).
 
+### Managing Newsletters
+
+Owners and Admins can use these routes (bearer token, as above); anyone else gets `403`. A `409`
+is a name already taken, or an operation the Newsletter's status does not allow (for example
+publishing a Deleted one).
+
+| Method | Path | Body | Answers |
+|---|---|---|---|
+| `GET` | `/api/v1/admin/newsletters` | | `200` Newsletters in any status |
+| `POST` | `/api/v1/admin/newsletters` | `{name, description}` | `201` Newsletter, `400`, `409` |
+| `GET` | `/api/v1/admin/newsletters/{id}` | | `200`, `404` |
+| `PATCH` | `/api/v1/admin/newsletters/{id}` | `{name?, description?}` | `200`, `400`, `404`, `409` |
+| `POST` | `/api/v1/admin/newsletters/{id}/publish` | | `200`, `404`, `409` |
+| `DELETE` | `/api/v1/admin/newsletters/{id}` | | `200`, `404`, `409` |
+| `POST` | `/api/v1/admin/newsletters/{id}/restore` | | `200`, `404`, `409`, `410` |
+| `POST` | `/api/v1/admin/newsletters/{id}/images/{kind}/uploads` | `{content_type, size_bytes}` | `201` upload request, `400`, `403`, `404`, `409` |
+| `POST` | `/api/v1/admin/newsletters/{id}/images/{kind}` | `{object_key}` | `200` Newsletter, `400`, `404`, `409` |
+| `DELETE` | `/api/v1/admin/newsletters/{id}/images/{kind}` | | `200` Newsletter, `404`, `409` |
+
+`{kind}` is `icon` or `banner`.
+
+- **Name and description.** The name is 1 to 100 characters and unique, ignoring letter case,
+  among Newsletters that are not Permanently Deleted; the description is 1 to 2000 characters. The
+  slug comes from the name when the Newsletter is created and never changes.
+- **Deleting** keeps the Newsletter for the Restore Window (`newsletters.restore_window_days`, 30
+  days). While it lasts, `restore` brings the Newsletter back, and Confirming a Subscription to it
+  answers `410`. At or after its end the Newsletter is Permanently Deleted: `restore` answers `410`
+  and its name is free to use again. The admin responses carry `status`, `restorable_until` and
+  `permanently_deleted`.
+
+### Newsletter images
+
+An Icon (up to 1 MiB) or a Banner (up to 5 MiB) is `image/png`, `image/jpeg` or `image/webp`. The
+image goes straight to object storage, in three steps:
+
+1. **Start.** `POST .../images/{kind}/uploads` with `{"content_type": "image/png", "size_bytes": 2048}`
+   answers `201` with a pre-signed request, valid for `storage.upload_expiry_minutes`:
+
+   ```json
+   { "status_code": 201, "data": {
+       "object_key": "newsletters/<id>/icon/<uuid>",
+       "url": "https://...", "method": "PUT",
+       "headers": { "content-type": "image/png" },
+       "expires_at": "2026-11-14T12:15:00Z" } }
+   ```
+
+2. **Upload.** Make the request as given: `PUT` the image bytes to `url` with exactly the returned
+   `headers`, and no bearer token. Send the declared content type and no more than the declared
+   size.
+3. **Confirm.** `POST .../images/{kind}` with `{"object_key": "<the returned key>"}`. The server
+   checks the stored object (its size and its magic bytes, not just the declared type), makes it
+   the Newsletter's image and deletes the one it replaces. An object that is missing or is not a
+   valid image gets `400`, and a key that was not issued for this Newsletter and kind also gets `400`. A Deleted Newsletter
+   gets `409`.
+
+`DELETE .../images/{kind}` removes the image.
+
 ## Monitoring
 
 | Method | Path | Answers |
 |---|---|---|
 | `GET` | `/health` | `200` while the server runs |
 | `GET` | `/liveness` | `200` while the database answers |
+
+## Configuration
+
+Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONMENT>.yaml`, then
+`APP_` environment variables, with `__` for nesting. The newsletter settings are:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. At least 1. |
+| `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as MinIO. |
+| `storage.region` | `us-east-1` | |
+| `storage.bucket` | `jarida-media` | Bucket the images are stored in. |
+| `storage.force_path_style` | `false` | `true` for MinIO and other stores addressed by path. |
+| `storage.access_key_id` | none | Required. |
+| `storage.secret_access_key` | none | Required. |
+| `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
+| `storage.upload_expiry_minutes` | `15` | How long a pre-signed upload stays valid. |
+
+`local.yaml` and `docker.yaml` point storage at the MinIO of `compose.yaml` with its development
+credentials. Production sets, and startup fails without:
+
+```sh
+APP_STORAGE__ACCESS_KEY_ID=...
+APP_STORAGE__SECRET_ACCESS_KEY=...
+APP_STORAGE__CDN_BASE_URL=https://cdn.example.com/media
+# only for a non-AWS store:
+APP_STORAGE__ENDPOINT=https://minio.internal:9000
+APP_STORAGE__FORCE_PATH_STYLE=true
+```
+
+The bucket must serve its objects publicly (or through a CDN) at `cdn_base_url`: the server
+never proxies images.
 
 ## Command line
 

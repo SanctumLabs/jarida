@@ -14,7 +14,7 @@ pub const BUCKET: &str = "jarida-test-media";
 
 /// A MinIO container with one empty bucket. Each `TestStorage` owns its own container, so tests
 /// are isolated; it stops when the last clone is dropped.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TestStorage {
     endpoint: String,
     _container: Arc<ContainerAsync<MinIO>>,
@@ -31,6 +31,12 @@ impl TestStorage {
             access_key_id: SecretString::from(ACCESS_KEY),
             secret_access_key: SecretString::from(SECRET_KEY),
         }
+    }
+
+    /// The bucket's URL: what `storage.cdn_base_url` is set to, so an object is at
+    /// `<public_base_url>/<key>`.
+    pub fn public_base_url(&self) -> String {
+        format!("{}/{BUCKET}", self.endpoint)
     }
 
     pub fn client(&self) -> S3ObjectStorage {

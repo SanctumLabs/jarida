@@ -5,6 +5,7 @@ mod database_roles;
 pub mod monitoring;
 mod newsletter_datastore;
 mod newsletter_images;
+mod newsletters;
 mod object_storage;
 mod subscription_datastore;
 mod subscriptions;
