@@ -4,6 +4,7 @@
 use crate::conf::test_db::{TestDb, spawn_db};
 use crate::conf::test_newsletters::{TestNewsletters, published_newsletter};
 use claims::{assert_err, assert_matches, assert_ok};
+use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::entities::subscriber::Subscriber;
 use jarida_lib::domain::newsletter::entities::subscription::Subscription;
@@ -18,7 +19,7 @@ use jarida_lib::domain::shared::ids::NewsletterId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::subscription_datastore::SubscriptionDatastore;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -62,10 +63,220 @@ async fn subscribe(
     let subscription = Subscription::pending(subscriber.clone(), *newsletter.id());
     assert_ok!(
         store
-            .insert_subscription(&subscription, &ConfirmationToken::generate(), None, sent)
+            .insert_subscription(
+                &subscription,
+                &ConfirmationToken::generate(),
+                None,
+                sent,
+                &requested(&subscription)
+            )
             .await
     );
     subscription
+}
+
+/// The Audit Event of the Subscribe that created `subscription`.
+fn requested(subscription: &Subscription) -> AuditEvent {
+    AuditEvent::now(
+        Actor::Subscriber(*subscription.subscriber().id()),
+        AuditAction::SubscriptionRequested,
+        Resource::subscription(subscription.id()),
+    )
+}
+
+/// The Audit Event of a Subscribe that sent `subscription` another Confirmation Request.
+fn resent(subscription: &Subscription) -> AuditEvent {
+    requested(subscription).with_detail("resend", "true")
+}
+
+/// The Audit Event of the Confirm of `subscription`.
+fn confirmed(subscription: &Subscription) -> AuditEvent {
+    AuditEvent::now(
+        Actor::Subscriber(*subscription.subscriber().id()),
+        AuditAction::SubscriptionConfirmed,
+        Resource::subscription(subscription.id()),
+    )
+}
+
+/// The Audit Events of `action`, oldest first: (actor kind, actor subscriber, resource type,
+/// resource id, details).
+async fn events_of(
+    db: &TestDb,
+    action: &str,
+) -> Vec<(String, Option<Uuid>, String, String, String)> {
+    sqlx::query(
+        "SELECT actor_kind, actor_subscriber_id, resource_type, resource_id, details::text AS details \
+         FROM audit_events WHERE action = $1 ORDER BY occurred_at, id",
+    )
+    .bind(action)
+    .fetch_all(&db.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.get("actor_kind"),
+            row.get("actor_subscriber_id"),
+            row.get("resource_type"),
+            row.get("resource_id"),
+            row.get("details"),
+        )
+    })
+    .collect()
+}
+
+/// A Subscribe stores the Subscription with its Audit Event, naming the Subscriber as the actor,
+/// and the Change Records of the Subscriber and the Subscription carry the same actor.
+#[tokio::test]
+async fn a_subscribe_writes_subscription_requested_by_the_subscriber() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+
+    let subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+
+    let subscriber_id = *subscription.subscriber().id();
+    assert_eq!(
+        events_of(&db, "subscription.requested").await,
+        vec![(
+            "subscriber".to_string(),
+            Some(subscriber_id.as_uuid()),
+            "subscription".to_string(),
+            subscription.id().as_uuid().to_string(),
+            "{}".to_string(),
+        )]
+    );
+    let actors: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT DISTINCT app_actor FROM change_records \
+         WHERE table_name IN ('subscribers', 'subscriptions')",
+    )
+    .fetch_all(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        actors,
+        vec![Some(format!("subscriber:{}", subscriber_id.as_uuid()))]
+    );
+}
+
+#[tokio::test]
+async fn a_resend_is_requested_with_resend_true() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+
+    subscription.request_confirmation_again();
+    assert_ok!(
+        store
+            .renew_confirmation_request(
+                &subscription,
+                &ConfirmationToken::generate(),
+                1,
+                &resent(&subscription)
+            )
+            .await
+    );
+
+    let events = events_of(&db, "subscription.requested").await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].4, "{}");
+    assert_eq!(events[1].0, "subscriber");
+    assert_eq!(events[1].3, subscription.id().as_uuid().to_string());
+    assert_eq!(events[1].4, r#"{"resend": "true"}"#);
+}
+
+#[tokio::test]
+async fn a_confirm_writes_subscription_confirmed() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+    subscription
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+
+    assert_ok!(
+        store
+            .update_subscription_status(&subscription, &confirmed(&subscription))
+            .await
+    );
+
+    assert_eq!(status_of(&db, &subscription).await, "confirmed");
+    assert_eq!(
+        events_of(&db, "subscription.confirmed").await,
+        vec![(
+            "subscriber".to_string(),
+            Some(subscription.subscriber().id().as_uuid()),
+            "subscription".to_string(),
+            subscription.id().as_uuid().to_string(),
+            "{}".to_string(),
+        )]
+    );
+}
+
+/// Personal data stays out of Change Records: a Subscriber's row is recorded without its name and
+/// email address.
+#[tokio::test]
+async fn subscriber_change_records_exclude_name_and_email() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+
+    let records: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT new_row FROM change_records WHERE table_name = 'subscribers'")
+            .fetch_all(&db.pool())
+            .await
+            .unwrap();
+
+    assert_eq!(records.len(), 1);
+    let row = records[0].as_object().unwrap();
+    assert_eq!(
+        row["id"],
+        subscription.subscriber().id().as_uuid().to_string()
+    );
+    assert!(!row.contains_key("name"), "{row:?}");
+    assert!(!row.contains_key("email"), "{row:?}");
+    let stored = serde_json::to_string(&records).unwrap();
+    assert!(!stored.contains("ursula@example.com") && !stored.contains("le guin"));
+}
+
+#[tokio::test]
+async fn subscribe_and_confirm_leave_no_unmatched_changes() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+    subscription.request_confirmation_again();
+    assert_ok!(
+        store
+            .renew_confirmation_request(
+                &subscription,
+                &ConfirmationToken::generate(),
+                1,
+                &resent(&subscription)
+            )
+            .await
+    );
+    subscription
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+    assert_ok!(
+        store
+            .update_subscription_status(&subscription, &confirmed(&subscription))
+            .await
+    );
+
+    // Subscriber insert, Subscription insert, Subscription update by Confirm.
+    assert!(count(&db, "SELECT count(*) FROM change_records WHERE table_name IN ('subscribers', 'subscriptions')").await >= 3);
+    assert_no_unmatched_changes(&db).await;
 }
 
 async fn status_of(db: &TestDb, subscription: &Subscription) -> String {
@@ -108,7 +319,8 @@ async fn an_insert_that_saw_a_stale_latest_subscription_is_refused() {
                 &winner,
                 &ConfirmationToken::generate(),
                 Some(expired.id()),
-                1
+                1,
+                &requested(&winner)
             )
             .await
     );
@@ -120,6 +332,7 @@ async fn an_insert_that_saw_a_stale_latest_subscription_is_refused() {
             &ConfirmationToken::generate(),
             Some(expired.id()),
             2,
+            &requested(&loser),
         )
         .await;
 
@@ -141,7 +354,13 @@ async fn an_insert_that_saw_the_current_latest_subscription_is_stored() {
     let next = Subscription::pending(expired.subscriber().clone(), *newsletter.id());
     assert_ok!(
         store
-            .insert_subscription(&next, &ConfirmationToken::generate(), Some(expired.id()), 1)
+            .insert_subscription(
+                &next,
+                &ConfirmationToken::generate(),
+                Some(expired.id()),
+                1,
+                &requested(&next)
+            )
             .await
     );
 
@@ -167,6 +386,7 @@ async fn the_expected_latest_subscription_is_per_newsletter() {
             &ConfirmationToken::generate(),
             Some(to_rust.id()),
             1,
+            &requested(&to_haskell),
         )
         .await;
     assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
@@ -174,7 +394,13 @@ async fn the_expected_latest_subscription_is_per_newsletter() {
     // Having read none to Haskell, and one Confirmation Request sent in all: stored.
     assert_ok!(
         store
-            .insert_subscription(&to_haskell, &ConfirmationToken::generate(), None, 1)
+            .insert_subscription(
+                &to_haskell,
+                &ConfirmationToken::generate(),
+                None,
+                1,
+                &requested(&to_haskell)
+            )
             .await
     );
     assert_eq!(subscription_count(&db).await, 2);
@@ -197,7 +423,8 @@ async fn the_confirmed_index_is_per_newsletter() {
                 &rust_again,
                 &ConfirmationToken::generate(),
                 Some(to_rust.id()),
-                2
+                2,
+                &requested(&rust_again)
             )
             .await
     );
@@ -239,14 +466,25 @@ async fn a_subscribe_after_a_committed_delete_is_unavailable() {
     let new = Subscription::pending(octavia, *newsletter.id());
     assert_matches!(
         store
-            .insert_subscription(&new, &ConfirmationToken::generate(), None, 0)
+            .insert_subscription(
+                &new,
+                &ConfirmationToken::generate(),
+                None,
+                0,
+                &requested(&new)
+            )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
     );
     pending.request_confirmation_again();
     assert_matches!(
         store
-            .renew_confirmation_request(&pending, &ConfirmationToken::generate(), 1)
+            .renew_confirmation_request(
+                &pending,
+                &ConfirmationToken::generate(),
+                1,
+                &resent(&pending)
+            )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
     );
@@ -269,7 +507,13 @@ async fn subscribing_to_a_draft_or_unknown_newsletter_is_unavailable() {
         let subscription = Subscription::pending(ursula(), newsletter_id);
         assert_matches!(
             store
-                .insert_subscription(&subscription, &ConfirmationToken::generate(), None, 0)
+                .insert_subscription(
+                    &subscription,
+                    &ConfirmationToken::generate(),
+                    None,
+                    0,
+                    &requested(&subscription)
+                )
                 .await,
             Err(SubscribeError::NewsletterUnavailable)
         );
@@ -372,7 +616,13 @@ async fn a_subscribe_waits_for_an_in_flight_delete_and_is_then_unavailable() {
         let store = store.clone();
         async move {
             store
-                .insert_subscription(&subscription, &ConfirmationToken::generate(), None, 0)
+                .insert_subscription(
+                    &subscription,
+                    &ConfirmationToken::generate(),
+                    None,
+                    0,
+                    &requested(&subscription),
+                )
                 .await
         }
     });
@@ -410,7 +660,11 @@ async fn a_confirm_waits_for_an_in_flight_delete_and_is_then_refused() {
     let confirming = tokio::spawn({
         let store = store.clone();
         let subscription = subscription.clone();
-        async move { store.update_subscription_status(&subscription).await }
+        async move {
+            store
+                .update_subscription_status(&subscription, &confirmed(&subscription))
+                .await
+        }
     });
     wait_until_blocked(&db, SHARE_LOCK_QUERY, &confirming).await;
 
@@ -533,7 +787,9 @@ async fn confirming_for_a_deleted_newsletter_is_refused_and_stays_pending() {
         )
         .unwrap();
     assert_matches!(
-        store.update_subscription_status(&subscription).await,
+        store
+            .update_subscription_status(&subscription, &confirmed(&subscription))
+            .await,
         Err(ConfirmError::NewsletterDeleted)
     );
 
@@ -555,7 +811,7 @@ async fn subscriptions_and_newsletters_are_found_with_their_newsletter() {
     let token = ConfirmationToken::generate();
     assert_ok!(
         store
-            .insert_subscription(&subscription, &token, None, 0)
+            .insert_subscription(&subscription, &token, None, 0, &requested(&subscription))
             .await
     );
 

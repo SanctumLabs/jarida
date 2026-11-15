@@ -3,6 +3,7 @@ Module `service` provides the canonical implementation of the [SubscriptionServi
 subscription-domain logic is defined here.
 */
 
+use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
@@ -51,6 +52,15 @@ where
         }
     }
 
+    /// The Audit Event of `action` on `subscription`, done by its Subscriber.
+    fn event(subscription: &Subscription, action: AuditAction) -> AuditEvent {
+        AuditEvent::now(
+            Actor::Subscriber(*subscription.subscriber().id()),
+            action,
+            Resource::subscription(subscription.id()),
+        )
+    }
+
     /// One attempt at Subscribing: persist a Confirmation Request for the right Pending
     /// Subscription, then send it.
     ///
@@ -79,8 +89,9 @@ where
                 let subscriber = Subscriber::new(req.name().clone(), req.email().clone());
                 let subscription = Subscription::pending(subscriber, newsletter.id);
                 // A new Subscriber has no Subscription and has been sent nothing yet.
+                let event = Self::event(&subscription, AuditAction::SubscriptionRequested);
                 self.datastore
-                    .insert_subscription(&subscription, &token, None, 0)
+                    .insert_subscription(&subscription, &token, None, 0, &event)
                     .await?;
                 subscription
             }
@@ -126,20 +137,24 @@ where
                     // Still Pending and not Expired: send another Confirmation Request for it.
                     Some(mut latest) if latest.is_current(&now, &self.confirmation_window) => {
                         latest.request_confirmation_again();
+                        let event = Self::event(&latest, AuditAction::SubscriptionRequested)
+                            .with_detail("resend", "true");
                         self.datastore
-                            .renew_confirmation_request(&latest, &token, sent.len())
+                            .renew_confirmation_request(&latest, &token, sent.len(), &event)
                             .await?;
                         latest
                     }
                     // No Current Subscription to this Newsletter: start a new one.
                     _ => {
                         let subscription = Subscription::pending(subscriber, newsletter.id);
+                        let event = Self::event(&subscription, AuditAction::SubscriptionRequested);
                         self.datastore
                             .insert_subscription(
                                 &subscription,
                                 &token,
                                 latest_id.as_ref(),
                                 sent.len(),
+                                &event,
                             )
                             .await?;
                         subscription
@@ -240,8 +255,9 @@ where
         }
 
         subscription.confirm(&Utc::now(), &self.confirmation_window)?;
+        let event = Self::event(&subscription, AuditAction::SubscriptionConfirmed);
         self.datastore
-            .update_subscription_status(&subscription)
+            .update_subscription_status(&subscription, &event)
             .await?;
 
         Ok(subscription)
@@ -251,6 +267,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::SubscriptionService;
+    use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
     use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
@@ -290,6 +307,8 @@ mod tests {
         subscriptions: Arc<Mutex<Vec<Subscription>>>,
         tokens: Arc<Mutex<IssuedTokens>>,
         status_updates: Arc<AtomicUsize>,
+        /// The Audit Event of every write that succeeded, oldest first.
+        events: Arc<Mutex<Vec<AuditEvent>>>,
     }
 
     impl InMemorySubscriptionDatastore {
@@ -351,6 +370,10 @@ mod tests {
                 .count()
         }
 
+        fn events(&self) -> Vec<AuditEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
         fn status_updates(&self) -> usize {
             self.status_updates.load(Ordering::SeqCst)
         }
@@ -372,6 +395,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Audit Event `action` of `subscription`, by its Subscriber.
+    fn event(subscription: &Subscription, action: AuditAction) -> AuditEvent {
+        AuditEvent::now(
+            Actor::Subscriber(*subscription.subscriber().id()),
+            action,
+            Resource::subscription(subscription.id()),
+        )
     }
 
     /// `subscription` with `subscriber` as its Subscriber, as a join would return it.
@@ -450,6 +482,7 @@ mod tests {
             token: &ConfirmationToken,
             expected_latest: Option<&SubscriptionId>,
             expected_requests: usize,
+            event: &AuditEvent,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
             let changed = || SubscribeError::ChangedConcurrently {
@@ -481,6 +514,7 @@ mod tests {
                 .entry(subscriber.email().clone())
                 .or_insert_with(|| subscriber.clone());
             subscriptions.push(subscription.clone());
+            self.events.lock().unwrap().push(event.clone());
             tokens.insert(
                 token.clone(),
                 (
@@ -496,6 +530,7 @@ mod tests {
             subscription: &Subscription,
             token: &ConfirmationToken,
             expected_requests: usize,
+            event: &AuditEvent,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
             if !self.newsletter_is(subscription.newsletter_id(), NewsletterStatus::Published) {
@@ -520,6 +555,7 @@ mod tests {
                 .find(|s| s.id() == subscription.id())
                 .unwrap();
             *saved = subscription.clone();
+            self.events.lock().unwrap().push(event.clone());
             tokens.insert(
                 token.clone(),
                 (
@@ -543,6 +579,7 @@ mod tests {
         async fn update_subscription_status(
             &self,
             subscription: &Subscription,
+            event: &AuditEvent,
         ) -> Result<(), ConfirmError> {
             if self.newsletter_is(subscription.newsletter_id(), NewsletterStatus::Deleted) {
                 return Err(ConfirmError::NewsletterDeleted);
@@ -562,6 +599,7 @@ mod tests {
                 *saved.subscribed_at(),
                 *saved.confirmation_requested_at(),
             );
+            self.events.lock().unwrap().push(event.clone());
             self.status_updates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1033,6 +1071,75 @@ mod tests {
         assert_eq!(datastore.status_updates(), 0);
     }
 
+    #[tokio::test]
+    async fn subscribing_records_subscription_requested_by_the_subscriber() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+
+        let subscription = subscribe_ursula(&service, newsletter).await;
+
+        let events = datastore.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].actor(),
+            &Actor::Subscriber(*subscription.subscriber().id())
+        );
+        assert_eq!(events[0].action(), AuditAction::SubscriptionRequested);
+        assert_eq!(
+            events[0].resource(),
+            &Resource::subscription(subscription.id())
+        );
+        assert!(events[0].details().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resend_records_subscription_requested_with_resend_true() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        let subscription = subscribe_ursula(&service, newsletter).await;
+
+        let again = subscribe_ursula(&service, newsletter).await;
+
+        assert_eq!(again.id(), subscription.id());
+        let events = datastore.events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].action(), AuditAction::SubscriptionRequested);
+        assert_eq!(
+            events[1].actor(),
+            &Actor::Subscriber(*subscription.subscriber().id())
+        );
+        assert_eq!(
+            events[1].resource(),
+            &Resource::subscription(subscription.id())
+        );
+        assert_eq!(
+            events[1].details().get("resend").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_records_subscription_confirmed_by_the_subscriber() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = subscribe_ursula(&service, newsletter).await;
+
+        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+
+        let events = datastore.events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].action(), AuditAction::SubscriptionConfirmed);
+        assert_eq!(
+            events[1].actor(),
+            &Actor::Subscriber(*subscription.subscriber().id())
+        );
+        assert_eq!(
+            events[1].resource(),
+            &Resource::subscription(subscription.id())
+        );
+
+        // Confirming again changes nothing, so it records nothing.
+        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_eq!(datastore.events().len(), 2);
+    }
+
     /// Two Subscribes for a returning Subscriber that both read one Confirmation Request sent:
     /// only the first insert may succeed.
     #[tokio::test]
@@ -1050,7 +1157,8 @@ mod tests {
                     &first,
                     &ConfirmationToken::generate(),
                     Some(expired.id()),
-                    1
+                    1,
+                    &event(&first, AuditAction::SubscriptionRequested)
                 )
                 .await
         );
@@ -1060,6 +1168,7 @@ mod tests {
                 &ConfirmationToken::generate(),
                 Some(expired.id()),
                 1,
+                &event(&second, AuditAction::SubscriptionRequested),
             )
             .await;
 
@@ -1086,7 +1195,8 @@ mod tests {
                     &winner,
                     &ConfirmationToken::generate(),
                     Some(expired.id()),
-                    1
+                    1,
+                    &event(&winner, AuditAction::SubscriptionRequested)
                 )
                 .await
         );
@@ -1098,6 +1208,7 @@ mod tests {
                 &ConfirmationToken::generate(),
                 Some(expired.id()),
                 2,
+                &event(&loser, AuditAction::SubscriptionRequested),
             )
             .await;
 
@@ -1115,7 +1226,12 @@ mod tests {
         pending.request_confirmation_again();
 
         let stale = datastore
-            .renew_confirmation_request(&pending, &ConfirmationToken::generate(), 1)
+            .renew_confirmation_request(
+                &pending,
+                &ConfirmationToken::generate(),
+                1,
+                &event(&pending, AuditAction::SubscriptionRequested),
+            )
             .await;
 
         assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));

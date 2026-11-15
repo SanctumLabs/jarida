@@ -34,13 +34,14 @@ pub(crate) async fn record(
 
     sqlx::query!(
         r#"INSERT INTO audit_events
-            (id, occurred_at, actor_kind, actor_account_id, actor_detail, action,
-             resource_type, resource_id, details)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)"#,
+            (id, occurred_at, actor_kind, actor_account_id, actor_subscriber_id, actor_detail,
+             action, resource_type, resource_id, details)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb)"#,
         Uuid::new_v4(),
         event.occurred_at(),
         actor.kind(),
         actor.account_id().map(|id| id.as_uuid()),
+        actor.subscriber_id().map(|id| id.as_uuid()),
         actor.os_user(),
         event.action().as_str(),
         event.resource().kind(),

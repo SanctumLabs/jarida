@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::actor::Actor;
+use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 
 /// What happened. Names are dotted `<resource>.<event>` strings.
@@ -28,6 +29,8 @@ pub enum AuditAction {
     NewsletterImageUploadStarted,
     NewsletterImageChanged,
     NewsletterImageRemoved,
+    SubscriptionRequested,
+    SubscriptionConfirmed,
 }
 
 impl AuditAction {
@@ -52,6 +55,8 @@ impl AuditAction {
             AuditAction::NewsletterImageUploadStarted => "newsletter.image_upload_started",
             AuditAction::NewsletterImageChanged => "newsletter.image_changed",
             AuditAction::NewsletterImageRemoved => "newsletter.image_removed",
+            AuditAction::SubscriptionRequested => "subscription.requested",
+            AuditAction::SubscriptionConfirmed => "subscription.confirmed",
         }
     }
 }
@@ -74,6 +79,13 @@ impl Resource {
     pub fn newsletter(id: &NewsletterId) -> Self {
         Self {
             kind: "newsletter",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn subscription(id: &SubscriptionId) -> Self {
+        Self {
+            kind: "subscription",
             id: id.as_uuid().to_string(),
         }
     }
@@ -144,6 +156,7 @@ impl AuditEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::newsletter::entities::id::SubscriptionId;
 
     fn cli() -> Actor {
         Actor::Cli {
@@ -182,6 +195,8 @@ mod tests {
                 AuditAction::NewsletterImageRemoved,
                 "newsletter.image_removed",
             ),
+            (AuditAction::SubscriptionRequested, "subscription.requested"),
+            (AuditAction::SubscriptionConfirmed, "subscription.confirmed"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);
@@ -215,6 +230,14 @@ mod tests {
         let id = NewsletterId::new();
         let resource = Resource::newsletter(&id);
         assert_eq!(resource.kind(), "newsletter");
+        assert_eq!(resource.id(), id.as_uuid().to_string());
+    }
+
+    #[test]
+    fn subscription_resource_uses_the_uuid() {
+        let id = SubscriptionId::new();
+        let resource = Resource::subscription(&id);
+        assert_eq!(resource.kind(), "subscription");
         assert_eq!(resource.id(), id.as_uuid().to_string());
     }
 }

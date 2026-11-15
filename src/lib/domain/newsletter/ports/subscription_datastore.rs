@@ -1,3 +1,4 @@
+use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
@@ -37,6 +38,10 @@ pub struct NewsletterSummary {
 /// re-checks the Newsletter's status atomically with writing, and a write and a change of the
 /// Newsletter's status are serialised: once a Delete has committed, no Subscribe write for that
 /// Newsletter succeeds.
+///
+/// Every write takes the [AuditEvent] that describes it and MUST store the event in the same
+/// transaction, recorded before the writes it describes, so the change records of those writes
+/// name the event's Actor. When a write is refused, the event is not stored either.
 pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     /// Asynchronously find the Newsletter `id`, whatever its status, if it exists.
     fn find_newsletter(
@@ -86,6 +91,7 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         token: &ConfirmationToken,
         expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
+        event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
     /// Asynchronously record another Confirmation Request for an existing Pending [Subscription]:
@@ -106,6 +112,7 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         subscription: &Subscription,
         token: &ConfirmationToken,
         expected_requests: usize,
+        event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
     /// Asynchronously find the [Subscription] that was given `token`, if any. Its
@@ -127,5 +134,6 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
     fn update_subscription_status(
         &self,
         subscription: &Subscription,
+        event: &AuditEvent,
     ) -> impl Future<Output = Result<(), ConfirmError>> + Send;
 }

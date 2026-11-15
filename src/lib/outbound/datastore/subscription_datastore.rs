@@ -1,3 +1,4 @@
+use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{NewsletterId, SubscriberId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
@@ -13,6 +14,7 @@ use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::outbound::datastore::audit;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -26,7 +28,9 @@ use uuid::Uuid;
 /// have had, and a Subscription has one token per Confirmation Request: the newest token's
 /// `created_at` is when its latest Confirmation Request went out.
 ///
-/// Every write takes its locks in one order: first the Subscription's `newsletters` row
+/// Every write runs in one transaction that first records its [`AuditEvent`] ([`audit::record`], which
+/// takes no row locks), so the Change Records of its writes name the Subscriber. Each write then
+/// takes its locks in one order: first the Subscription's `newsletters` row
 /// `FOR SHARE` (see [`SubscriptionDatastore::lock_newsletter`]), then the Subscriber's
 /// `subscribers` row `FOR UPDATE`. Newsletter writes lock `newsletters` rows `FOR NO KEY UPDATE`
 /// first and never touch `subscribers` or `subscriptions`, so no two transactions wait on each
@@ -393,6 +397,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         token: &ConfirmationToken,
         expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
+        event: &AuditEvent,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -402,6 +407,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .begin()
             .await
             .context("failed to start a transaction")?;
+
+        // Recorded first, so the writes below carry the Subscriber as their actor. It takes no
+        // row locks, so it does not disturb the lock order.
+        audit::record(&mut tx, event).await?;
 
         // The first lock: see the lock order on [SubscriptionDatastore].
         Self::lock_published_newsletter(&mut tx, subscription).await?;
@@ -457,6 +466,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         subscription: &Subscription,
         token: &ConfirmationToken,
         expected_requests: usize,
+        event: &AuditEvent,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -466,6 +476,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .begin()
             .await
             .context("failed to start a transaction")?;
+
+        // Recorded first, so the writes below carry the Subscriber as their actor. It takes no
+        // row locks, so it does not disturb the lock order.
+        audit::record(&mut tx, event).await?;
 
         // The first lock: see the lock order on [SubscriptionDatastore].
         Self::lock_published_newsletter(&mut tx, subscription).await?;
@@ -543,6 +557,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
     async fn update_subscription_status(
         &self,
         subscription: &Subscription,
+        event: &AuditEvent,
     ) -> Result<(), ConfirmError> {
         let mut tx = self
             .client
@@ -550,6 +565,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .begin()
             .await
             .context("failed to start a transaction")?;
+
+        // Recorded first, so the write below carries the Subscriber as its actor. It takes no row
+        // locks, so it does not disturb the lock order.
+        audit::record(&mut tx, event).await?;
 
         // The first lock: see the lock order on [SubscriptionDatastore]. A Deleted Newsletter's
         // Subscriptions stay as they are.
