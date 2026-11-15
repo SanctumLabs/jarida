@@ -150,8 +150,9 @@ A new permission in the one place roles map to permissions, `Role::can_manage_ne
 
 Icon and Banner are attached the same way:
 
-1. `POST /api/v1/admin/newsletters/{id}/images/{icon|banner}/uploads` → `201` `{object_key, upload: {url, fields}, expires_at}`.
-   - The server generates a fresh key, for example `newsletters/<id>/<kind>/<uuid>`, and issues a pre-signed POST with conditions: that exact key, a content type of `image/png`, `image/jpeg` or `image/webp`, and a content length of at most 1 MB for an Icon or 5 MB for a Banner. The upload expires after 15 minutes (configurable).
+1. `POST /api/v1/admin/newsletters/{id}/images/{icon|banner}/uploads` `{content_type, size_bytes}` → `201` `{object_key, url, method: "PUT", headers, expires_at}`.
+   - The client declares the type and size first. The server refuses a type other than `image/png`, `image/jpeg` or `image/webp`, or a size over 1 MB for an Icon or 5 MB for a Banner.
+   - It generates a fresh key, for example `newsletters/<id>/<kind>/<uuid>`, and issues a pre-signed PUT whose signature covers that exact key, `Content-Type` and `Content-Length`, so the store rejects an upload with any other type or size. The upload expires after 15 minutes (configurable). (Revised from a pre-signed POST during planning: the AWS SDK for Rust presigns requests but has no POST-policy builder, and signed headers give the same guarantee portably.)
    - It records the key as `pending`.
 2. The client uploads straight to the store.
 3. `POST /api/v1/admin/newsletters/{id}/images/{icon|banner}` `{object_key}` → `200` with the Newsletter. This confirms the upload. The server:
@@ -220,7 +221,7 @@ No job runs. A Deleted Newsletter is Permanently Deleted as soon as its Restore 
 
 A vendor-neutral client interface, used the way `HttpClient` is: built and configured in `app/`, handed to outbound adapters. It depends on nothing in `domain`, `inbound` or `outbound`.
 
-- `presign_post(key, conditions{content_types, max_bytes}, expires_in) -> PresignedPost{url, fields}`
+- `presign_put(key, content_type, content_length, expires_in) -> PresignedRequest{url, method, headers}`
 - `head(key) -> Option<ObjectMeta{size_bytes, content_type}>`
 - `read_prefix(key, bytes) -> Vec<u8>` (a ranged GET, used to check magic bytes)
 - `delete(key)`
@@ -262,14 +263,14 @@ Per AGENTS.md:
 - **Integration tests, Postgres and MinIO:**
   - the migration's indexes;
   - the purge-on-claim transaction;
-  - a pre-signed POST that MinIO accepts and one it refuses (too large);
+  - a pre-signed PUT that MinIO accepts and one it refuses (a different length than signed);
   - magic-byte rejection;
   - no unmatched Change Records after a full Newsletter and Subscribe flow;
   - two Newsletters subscribed with the same email, with the breakages from the brief as regression tests.
 
 ## Left to the builder
 
-- Crate for the S3 implementation. It must issue pre-signed POST policies with conditions and keep vendor types out of the interface. Options: a signing-only crate that sends through the existing `HttpClient`, or the AWS SDK.
+- (Decided in the plan: `aws-sdk-s3`, presigning PUT with signed `Content-Type` and `Content-Length`.)
 - Exact DTO shapes and error-enum variants, within the conventions.
 - The image port's name and module layout.
 - Where the Slug's transliteration comes from: a small table or a crate.
