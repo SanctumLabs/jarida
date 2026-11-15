@@ -96,8 +96,11 @@ fn event(
 /// Whether `key` has the shape of an upload for this Newsletter and kind:
 /// `newsletters/<newsletter id>/<icon|banner>/<uuid>`.
 fn is_upload_key(id: &NewsletterId, kind: ImageKind, key: &ObjectKey) -> bool {
-    key.as_ref()
-        .starts_with(&format!("newsletters/{}/{}/", id.as_uuid(), kind.as_str()))
+    let prefix = format!("newsletters/{}/{}/", id.as_uuid(), kind.as_str());
+    key.as_ref().strip_prefix(&prefix).is_some_and(|rest| {
+        // Exactly one canonical UUID: no further path, no `..`, no other spelling of a UUID.
+        uuid::Uuid::parse_str(rest).is_ok_and(|uuid| uuid.hyphenated().to_string() == rest)
+    })
 }
 
 fn size_limit(kind: ImageKind) -> &'static str {
@@ -953,6 +956,7 @@ mod tests {
         objects: HashMap<ObjectKey, Vec<u8>>,
         issued: Vec<(NewsletterId, ImageKind, ImageContentType, ImageSize)>,
         deleted: Vec<ObjectKey>,
+        inspected: Vec<ObjectKey>,
         fail_deletes: bool,
     }
 
@@ -1006,6 +1010,10 @@ mod tests {
             self.state.lock().unwrap().deleted.clone()
         }
 
+        fn inspected(&self) -> Vec<ObjectKey> {
+            self.state.lock().unwrap().inspected.clone()
+        }
+
         fn has(&self, key: &ObjectKey) -> bool {
             self.state.lock().unwrap().objects.contains_key(key)
         }
@@ -1050,7 +1058,8 @@ mod tests {
             key: &ObjectKey,
             kind: ImageKind,
         ) -> Result<ImageInspection, anyhow::Error> {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.inspected.push(key.clone());
             let Some(bytes) = state.objects.get(key) else {
                 return Ok(ImageInspection::Missing);
             };
@@ -1857,6 +1866,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keys_that_are_not_exactly_this_newsletters_upload_keys_are_never_inspected() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let other = created(&f, "Other Rust").await;
+        let own = newsletter.id().as_uuid();
+        let uuid = uuid::Uuid::new_v4();
+        let keys = [
+            // Traversal into another Newsletter's key.
+            format!(
+                "newsletters/{own}/icon/../../{}/icon/{uuid}",
+                other.id().as_uuid()
+            ),
+            // Well formed, but another Newsletter's.
+            format!("newsletters/{}/icon/{uuid}", other.id().as_uuid()),
+            // Extra path, or not a canonical UUID.
+            format!("newsletters/{own}/icon/{uuid}/more"),
+            format!("newsletters/{own}/icon/{}", uuid.simple()),
+            format!("newsletters/{own}/icon/"),
+        ];
+
+        for raw in keys {
+            let key = ObjectKey::new(raw).unwrap();
+            f.images.put(&key, b"<!doctype html>".to_vec());
+
+            let result = f
+                .service
+                .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, key.clone())
+                .await;
+
+            assert_matches!(result, Err(ConfirmImageError::NotPending));
+            assert!(f.images.has(&key));
+        }
+        assert!(f.images.inspected().is_empty());
+        assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_upload_for_the_icon_cannot_be_confirmed_as_the_banner() {
         let f = fixture();
         let newsletter = created(&f, "Weekly Rust").await;
@@ -2055,7 +2101,10 @@ mod tests {
 
         assert_matches!(result, Err(ConfirmImageError::Deleted));
         assert_eq!(f.datastore.image_statuses(&key).len(), 1);
-        assert_ne!(f.datastore.image_statuses(&key), [ImageStatus::Current]);
+        assert!(matches!(
+            f.datastore.image_statuses(&key).as_slice(),
+            [ImageStatus::Pending { .. }]
+        ));
         // The upload was valid, so it is kept: the Newsletter may be restored and retried.
         assert!(f.images.has(&key));
     }
