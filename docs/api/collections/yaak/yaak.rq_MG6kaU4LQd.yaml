@@ -1,0 +1,45 @@
+type: http_request
+model: http_request
+id: rq_MG6kaU4LQd
+createdAt: 2026-11-14T13:40:13.170426
+updatedAt: 2026-11-14T13:46:51.634175
+workspaceId: wk_HyRHACDA3C
+folderId: fl_jtfsBZzv9m
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "email": "admin@example.com",
+      "password": "${[ ADMIN_PASSWORD ]}"
+    }
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: xCrmyb5JWe
+method: POST
+name: Login Admin
+sortPriority: 0.001
+url: ${[ AUTH_BASE_URL ]}/login
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

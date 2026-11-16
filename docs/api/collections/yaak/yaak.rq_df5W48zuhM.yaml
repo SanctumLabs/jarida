@@ -1,0 +1,41 @@
+type: http_request
+model: http_request
+id: rq_df5W48zuhM
+createdAt: 2026-11-14T13:36:13.377299
+updatedAt: 2026-11-14T14:03:38.344851
+workspaceId: wk_HyRHACDA3C
+folderId: fl_gcGuxVcBXy
+authentication: {}
+authenticationType: null
+body:
+  text: ''
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: GET
+name: Me
+sortPriority: 0.0
+url: ${[ ADMIN_BASE_URL ]}/me
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

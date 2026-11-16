@@ -1,0 +1,44 @@
+type: http_request
+model: http_request
+id: rq_3suQFHN3aB
+createdAt: 2026-11-14T14:04:47.859597
+updatedAt: 2026-11-14T14:05:55.914947
+workspaceId: wk_HyRHACDA3C
+folderId: fl_gcGuxVcBXy
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "email": "test-admin-user@example.com"
+    }
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: POST
+name: Invite Admin
+sortPriority: 0.002
+url: ${[ ADMIN_BASE_URL ]}/accounts
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto
