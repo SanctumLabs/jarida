@@ -9,6 +9,7 @@ use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::database::utils::is_unique_constraint_violation;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -470,8 +471,4 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
         Ok(())
     }
-}
-
-fn is_unique_constraint_violation(err: &sqlx::Error) -> bool {
-    matches!(err, sqlx::Error::Database(db_err) if db_err.is_unique_violation())
 }

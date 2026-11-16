@@ -9,6 +9,7 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::database::utils::is_unique_violation_of;
 use crate::outbound::datastore::{audit, tokens};
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -363,6 +364,28 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), InsertOwnerError> {
+        // let result = self.client.execute_in_transaction(|tx| {
+        //     Box::pin(async move {
+        //         audit::record(tx, event).await?;
+        //         Self::insert_account(tx, account).await?;
+        //
+        //         Self::insert_account(tx, account).await.map_err(|e| {
+        //             if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
+        //                 tracing::debug!("an account with the email address already exists");
+        //                 InsertOwnerError::EmailTaken
+        //             } else {
+        //                 anyhow!(e)
+        //                     .context(format!(
+        //                         "failed to insert account {}",
+        //                         account.id().as_uuid()
+        //                     ))
+        //                     .into()
+        //             }
+        //         })?;
+        //         Self::save_password(tx, &account.id(), hash).await?;
+        //     })
+        // }).await?;
+
         let mut tx = self.begin().await?;
         audit::record(&mut tx, event).await?;
 
@@ -874,12 +897,4 @@ impl AccessDatastorePort for AccessDatastore {
         .map(Account::try_from)
         .transpose()
     }
-}
-
-fn is_unique_violation_of(err: &sqlx::Error, constraint: &str) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err)
-            if db_err.is_unique_violation() && db_err.constraint() == Some(constraint)
-    )
 }
