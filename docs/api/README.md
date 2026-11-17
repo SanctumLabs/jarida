@@ -184,7 +184,7 @@ image goes straight to object storage, in three steps:
    `If-None-Match`, so declare the file's exact size in bytes and send exactly that many bytes,
    with exactly the declared content type; the store refuses anything else with `403`. The signed
    `If-None-Match: *` makes each upload URL work exactly once: once an object is stored under the
-   key, a second `PUT` gets `412`. To upload again, start a new upload.
+   key, a second `PUT` gets `412`. A `412` means the object is already stored: confirm it, or start a new upload.
 3. **Confirm.** `POST .../images/{kind}` with `{"object_key": "<the returned key>"}`. The server
    checks the stored object (its size and its magic bytes, not just the declared type), makes it
    the Newsletter's image and deletes the one it replaces. An object that is missing or is not a
