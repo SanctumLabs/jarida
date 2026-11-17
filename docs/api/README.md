@@ -207,7 +207,7 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. At least 1. |
+| `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. From 1 to 3650. |
 | `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as MinIO. |
 | `storage.region` | `us-east-1` | |
 | `storage.bucket` | `jarida-media` | Bucket the images are stored in. |
