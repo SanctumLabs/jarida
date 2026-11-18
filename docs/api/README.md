@@ -232,6 +232,46 @@ APP_STORAGE__FORCE_PATH_STYLE=true
 The bucket must serve its objects publicly (or through a CDN) at `cdn_base_url`: the server
 never proxies images.
 
+### Bucket CORS rule
+
+A browser uploads with a `PUT` straight to the pre-signed URL, from the admin UI's origin, so the
+bucket must allow that cross-origin request. S3 disables CORS by default: until the bucket has a
+CORS rule, the browser's preflight fails and no upload starts. Allow `PUT` from the admin UI
+origin and the headers the upload sends (`Content-Type`, `Content-Length`, `If-None-Match`):
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://admin.example.com"],
+    "AllowedMethods": ["PUT"],
+    "AllowedHeaders": ["Content-Type", "Content-Length", "If-None-Match"],
+    "MaxAgeSeconds": 3000
+  }
+]
+```
+
+### Production bucket policy
+
+Grant anonymous `s3:GetObject` on `newsletters/*` only, so images are readable at
+`cdn_base_url` and nothing else is. Do not grant anonymous listing (`s3:ListBucket`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::<bucket>/newsletters/*"
+    }
+  ]
+}
+```
+
+The `mc anonymous set download` in the local `compose.yaml` is broader (it also allows listing
+the whole bucket) and is for development only.
+
 ## Command line
 
 The server binary also creates the first Owner and resets passwords. It reads the same
