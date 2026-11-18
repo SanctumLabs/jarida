@@ -14,7 +14,7 @@ use crate::domain::newsletter::ports::dto::newsletter::{
 };
 use crate::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
-    UpdateNewsletterStoreError,
+    StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
 use crate::domain::newsletter::ports::newsletter_images::{
     ImageInspection, ImageUpload, NewsletterImagesPort,
@@ -418,9 +418,16 @@ where
             &newsletter,
             kind,
         );
+        // The upload is returned to the caller only once the datastore has accepted it, so a
+        // refusal here (the Newsletter was Deleted since it was read) discards the issued URL
+        // unseen. Issuing is local signing; the object is not written until the caller PUTs.
         self.datastore
             .start_image_upload(id, kind, &upload.object_key, upload.expires_at, &audit)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                StartImageUploadStoreError::Deleted => ImageUploadError::Deleted,
+                StartImageUploadStoreError::Unknown(e) => e.into(),
+            })?;
         Ok(upload)
     }
 
@@ -626,7 +633,7 @@ mod tests {
     };
     use crate::domain::newsletter::ports::newsletter_datastore::{
         ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
-        UpdateNewsletterStoreError,
+        StartImageUploadStoreError, UpdateNewsletterStoreError,
     };
     use crate::domain::newsletter::ports::newsletter_images::{
         ImageInspection, ImageUpload, NewsletterImagesPort,
@@ -921,8 +928,12 @@ mod tests {
             key: &ObjectKey,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
-        ) -> Result<(), anyhow::Error> {
+        ) -> Result<(), StartImageUploadStoreError> {
             let mut state = self.state.lock().unwrap();
+            state.apply_competing_write();
+            if state.stored_is_deleted(id) {
+                return Err(StartImageUploadStoreError::Deleted);
+            }
             state.images.push(StoredImage {
                 newsletter: *id,
                 kind,
@@ -1840,6 +1851,33 @@ mod tests {
             .await
             .unwrap();
         assert_none!(stored.icon());
+    }
+
+    #[tokio::test]
+    async fn an_upload_raced_by_a_delete_is_deleted_and_records_nothing() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let mut deleted = newsletter.clone();
+        deleted.delete(AccountId::new(), Utc::now()).unwrap();
+        f.datastore.before_next_update(deleted);
+
+        let result = f
+            .service
+            .start_image_upload(
+                &f.admin,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                2_048,
+            )
+            .await;
+
+        assert_matches!(result, Err(ImageUploadError::Deleted));
+        assert_eq!(
+            f.datastore.audit_actions(),
+            [AuditAction::NewsletterCreated]
+        );
+        assert!(f.datastore.state.lock().unwrap().images.is_empty());
     }
 
     #[tokio::test]

@@ -35,6 +35,17 @@ pub enum UpdateNewsletterStoreError {
 }
 
 #[derive(Debug, Error)]
+pub enum StartImageUploadStoreError {
+    /// The Newsletter is Deleted, Permanently Deleted or missing: it was not when the caller read
+    /// it.
+    #[error("the newsletter is deleted")]
+    Deleted,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
 pub enum ConfirmImageStoreError {
     /// The key is not a `pending` upload of that kind for that Newsletter, or it has expired.
     #[error("the upload is not pending")]
@@ -128,6 +139,12 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
 
     /// Asynchronously record that an upload of `kind` for the Newsletter was issued under `key`:
     /// it is `pending` until `expires_at`.
+    ///
+    /// # Errors
+    ///
+    /// - MUST return [StartImageUploadStoreError::Deleted] unless the Newsletter is Draft or
+    ///   Published, judged under a lock that waits for an uncommitted Delete. Nothing is persisted
+    ///   then.
     fn start_image_upload(
         &self,
         id: &NewsletterId,
@@ -135,7 +152,7 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         key: &ObjectKey,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+    ) -> impl Future<Output = Result<(), StartImageUploadStoreError>> + Send;
 
     /// Asynchronously make the pending upload under `key` the `current` image of `kind` of the
     /// Newsletter, which the caller read and gave that image. The previous `current` image

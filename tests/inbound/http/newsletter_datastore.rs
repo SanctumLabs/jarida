@@ -12,7 +12,7 @@ use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::ports::dto::newsletter::Page;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
-    UpdateNewsletterStoreError,
+    StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
 use jarida_lib::domain::newsletter::values::description::Description;
 use jarida_lib::domain::newsletter::values::image_content_type::ImageContentType;
@@ -25,7 +25,9 @@ use jarida_lib::domain::shared::ids::AccountId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::newsletter_datastore::NewsletterDatastore;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
@@ -1103,4 +1105,138 @@ async fn a_purged_newsletter_keeps_its_deleted_at() {
             .and_then(|e| e.constraint()),
         Some("newsletters_deleted_status_check")
     );
+}
+
+/// How long a test waits for a backend to block on a row lock before failing.
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits until some backend is waiting on a lock while running a query containing `fragment`,
+/// polling `pg_stat_activity` as the owner. Fails after [LOCK_WAIT_TIMEOUT], or if `task` finished
+/// first: it was never blocked.
+async fn wait_until_blocked<T>(db: &TestDb, fragment: &str, task: &tokio::task::JoinHandle<T>) {
+    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%'",
+        )
+        .bind(fragment)
+        .fetch_one(&db.pool())
+        .await
+        .expect("Failed to read pg_stat_activity.");
+        if blocked > 0 {
+            return;
+        }
+        assert!(
+            !task.is_finished(),
+            "the task finished without waiting on a lock in `{fragment}`"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "no backend waited on a lock in `{fragment}` within {LOCK_WAIT_TIMEOUT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Starts deleting `newsletter` on the owner pool the way the datastore does (its row locked
+/// `FOR NO KEY UPDATE`, then updated, with its Audit Event first) and leaves the transaction open.
+async fn begin_delete(
+    db: &TestDb,
+    by: AccountId,
+    newsletter: &Newsletter,
+) -> Transaction<'static, Postgres> {
+    let id = newsletter.id().as_uuid();
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT set_config('jarida.actor', 'account:' || $1::text, true)")
+        .bind(by.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to tag the transaction with its actor.");
+    sqlx::query(
+        "INSERT INTO audit_events \
+            (id, occurred_at, actor_kind, actor_account_id, action, resource_type, resource_id) \
+         VALUES ($1, now(), 'account', $2, 'newsletter.deleted', 'newsletter', $3::text)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(by.as_uuid())
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("Failed to record the audit event.");
+    sqlx::query("SELECT id FROM newsletters WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to lock the newsletter.");
+    sqlx::query(
+        "UPDATE newsletters \
+         SET status = 'deleted', deleted_at = now(), deleted_by = $2, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(by.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .expect("Failed to delete the newsletter.");
+    tx
+}
+
+/// An upload start waits for an uncommitted Delete of its Newsletter, then is refused as Deleted
+/// and leaves no `pending` row. The foreign key alone takes `FOR KEY SHARE`, which does not wait
+/// for a Delete's `FOR NO KEY UPDATE`: without the adapter's `FOR SHARE` this would store the row.
+#[tokio::test]
+async fn an_upload_start_waits_for_an_in_flight_delete_and_is_then_refused() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let newsletter = draft(by, "Weekly Rust");
+    assert_ok!(insert(&store, by, &newsletter).await);
+    let deleting = begin_delete(&db, by, &newsletter).await;
+
+    let object_key = upload_key(&newsletter, ImageKind::Icon);
+    let starting = tokio::spawn({
+        let store = store.clone();
+        let newsletter = newsletter.clone();
+        let object_key = object_key.clone();
+        async move {
+            store
+                .start_image_upload(
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    &object_key,
+                    Utc::now() + TimeDelta::minutes(15),
+                    &event(by, AuditAction::NewsletterImageUploadStarted, &newsletter),
+                )
+                .await
+        }
+    });
+    wait_until_blocked(&db, "FROM newsletters WHERE id = $1 FOR", &starting).await;
+
+    deleting
+        .commit()
+        .await
+        .expect("Failed to commit the delete.");
+
+    assert_matches!(
+        starting.await.expect("the upload task panicked"),
+        Err(StartImageUploadStoreError::Deleted)
+    );
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM newsletter_images").await,
+        0
+    );
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM audit_events WHERE action = 'newsletter.image_upload_started'"
+        )
+        .await,
+        0
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
 }

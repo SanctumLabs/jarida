@@ -4,7 +4,7 @@ use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
-    UpdateNewsletterStoreError,
+    StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
 use crate::domain::newsletter::values::description::Description;
 use crate::domain::newsletter::values::image_content_type::ImageContentType;
@@ -536,9 +536,23 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         key: &ObjectKey,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), StartImageUploadStoreError> {
         let mut tx = self.begin().await?;
         audit::record(&mut tx, event).await?;
+
+        // The foreign key only takes `FOR KEY SHARE`, which a Delete's `FOR NO KEY UPDATE` does
+        // not conflict with. `FOR SHARE` does, so a Delete that has not committed is waited for,
+        // and one that has is seen.
+        let status = sqlx::query_scalar!(
+            r#"SELECT status FROM newsletters WHERE id = $1 FOR SHARE"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock newsletter {}", id.as_uuid()))?;
+        if !matches!(status.as_deref(), Some("draft" | "published")) {
+            return Err(StartImageUploadStoreError::Deleted);
+        }
 
         sqlx::query!(
             r#"INSERT INTO newsletter_images
