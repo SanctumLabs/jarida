@@ -593,8 +593,30 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         // the Subscription was Pending finishes before it becomes Confirmed, never after.
         Self::lock_subscriber(&mut tx, subscription.subscriber()).await?;
 
-        sqlx::query!(
-            r#"UPDATE subscriptions SET status = $1, updated_at = now() WHERE id = $2"#,
+        // The last lock. Two Confirms can both have read Pending; the second to get here sees the
+        // first's commit and writes nothing, so one Confirm records one event. Returning drops
+        // `tx`, which rolls back the audit event recorded above.
+        let stored = sqlx::query_scalar!(
+            r#"SELECT status FROM subscriptions WHERE id = $1 FOR UPDATE"#,
+            subscription.id().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to lock subscription {}",
+                subscription.id().as_uuid()
+            )
+        })?;
+        if stored.as_deref() == Some(subscription.status().as_str()) {
+            tracing::debug!("the subscription already has that status");
+            return Ok(());
+        }
+
+        // A Subscription only ever moves from Pending, so the write names it as a second guard.
+        let updated = sqlx::query!(
+            r#"UPDATE subscriptions SET status = $1, updated_at = now()
+            WHERE id = $2 AND status = 'pending'"#,
             subscription.status().as_str(),
             subscription.id().as_uuid(),
         )
@@ -606,6 +628,10 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                 subscription.id().as_uuid()
             )
         })?;
+        if updated.rows_affected() == 0 {
+            tracing::debug!("the subscription was no longer pending");
+            return Ok(());
+        }
 
         tx.commit()
             .await

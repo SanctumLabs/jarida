@@ -733,6 +733,77 @@ async fn a_delete_waits_for_an_in_flight_subscribe() {
     assert_no_unmatched_changes(&db).await;
 }
 
+/// Two Confirms that both read the Subscription Pending run one after the other and record one
+/// `subscription.confirmed` event. The Subscriber's row is held by hand so both calls are known to
+/// be past their reads and waiting on it before either writes; without the re-read under lock the
+/// second would write too.
+#[tokio::test]
+async fn two_concurrent_confirms_record_one_event() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = subscribe(&store, &ursula(), &newsletter, 0).await;
+    subscription
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+
+    let mut holder = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT id FROM subscribers WHERE id = $1 FOR UPDATE")
+        .bind(subscription.subscriber().id().as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("Failed to lock the subscriber.");
+
+    let confirms: Vec<_> = (0..2)
+        .map(|_| {
+            tokio::spawn({
+                let store = store.clone();
+                let subscription = subscription.clone();
+                async move {
+                    store
+                        .update_subscription_status(&subscription, &confirmed(&subscription))
+                        .await
+                }
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%FROM subscribers WHERE id = $1 FOR UPDATE%' \
+               AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&db.pool())
+        .await
+        .expect("Failed to read pg_stat_activity.");
+        if blocked >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both confirms should wait on the subscriber, {blocked} did"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    holder.commit().await.expect("Failed to release the lock.");
+    for confirm in confirms {
+        assert_ok!(confirm.await.expect("the confirm task panicked"));
+    }
+
+    assert_eq!(status_of(&db, &subscription).await, "confirmed");
+    assert_eq!(events_of(&db, "subscription.confirmed").await.len(), 1);
+    assert_no_unmatched_changes(&db).await;
+}
+
 /// The shared helper stores its Owner and Newsletter with their Audit Events.
 #[tokio::test]
 async fn the_shared_published_newsletter_helper_leaves_no_unmatched_changes() {
