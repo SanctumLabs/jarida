@@ -1,31 +1,69 @@
 # Newsletter
 
-Jarida lets people sign up to receive a newsletter by email. This context owns who is signed up and on what terms.
+Jarida lets people sign up to receive newsletters by email. This context owns which Newsletters exist, who is signed up to each and on what terms.
 
 ## Language
 
 ### People
 
 **Newsletter**:
-The publication people sign up to receive. There is exactly one.
-_Avoid_: list, mailing list, publication
+A publication people sign up to receive. There are many. It has a Newsletter Name, a Description, a Slug, and optionally an Icon and a Banner.
+_Avoid_: list, mailing list, publication, channel
 
 **Subscriber**:
 A person known to the Newsletter by their Email Address and Subscriber Name. A Subscriber exists independently of whether they currently hold a Subscription.
 _Avoid_: user, member, reader, contact, customer
 
 **Subscriber Name**:
-The name a Subscriber gave the last time they subscribed, used to address them.
+The name a Subscriber gave the first time they subscribed, used to address them. Subscribing again never changes it.
 _Avoid_: subscription name, username, display name
 
 **Email Address**:
 Where a Subscriber receives the Newsletter. It identifies the Subscriber: no two Subscribers share one.
 _Avoid_: email (on its own), contact, login
 
+### Newsletters
+
+**Newsletter Name**:
+What a Newsletter is called: 1 to 100 characters, with no line breaks or other control characters, because it appears in email subjects. Unique among Newsletters that are not Permanently Deleted, ignoring letter case.
+_Avoid_: title, label
+
+**Slug**:
+The URL-friendly form of the Newsletter Name, made once when the Newsletter is created and never changed, even when it is renamed. Unique on the same terms as the name. Public URLs use the Newsletter's id; the Slug is for the frontend's own use.
+_Avoid_: handle, permalink, key
+
+**Newsletter Status**:
+Where a Newsletter is in its life: **Draft** (created, being prepared, invisible to the public), **Published** (listed publicly and open to Subscribes) or **Deleted**. A Deleted Newsletter is either restorable or Permanently Deleted.
+_Avoid_: active, live, archived
+
+**Publish**:
+An Admin making a Draft Newsletter Published. It happens once; there is no unpublishing.
+_Avoid_: launch, release, activate
+
+**Restore Window**:
+How long a Deleted Newsletter can be restored, counted from its deletion. It is configurable; the default is 30 days.
+_Avoid_: retention period, grace period, undo window
+
+**Restore**:
+An Admin bringing a Deleted Newsletter back within its Restore Window, to Published if it had been Published and to Draft if not. Its Subscriptions return with it.
+_Avoid_: undelete, recover, reinstate
+
+**Permanently Deleted**:
+A Deleted Newsletter whose Restore Window has passed. It cannot be restored, and its Newsletter Name and Slug are free.
+_Avoid_: purged (that is a storage detail), hard-deleted
+
+**Dormant Subscription**:
+A Subscription to a Deleted Newsletter. Its Subscription Status is unchanged and it receives nothing.
+_Avoid_: suspended, paused, inactive
+
+**Newsletter Image**:
+The **Icon** or the **Banner** of a Newsletter. An Icon is at most 1 MiB and a Banner at most 5 MiB; both are PNG, JPEG or WebP.
+_Avoid_: logo, picture, cover
+
 ### Subscriptions
 
 **Subscription**:
-A Subscriber's standing request to receive the Newsletter. It is always in exactly one Subscription Status.
+A Subscriber's standing request to receive one Newsletter. It is always in exactly one Subscription Status.
 _Avoid_: sign-up, registration, membership
 
 **Subscription Status**:
@@ -37,7 +75,7 @@ A Subscription whose Email Address has not been confirmed yet. Nothing is sent t
 _Avoid_: unconfirmed, inactive, new
 
 **Confirmed**:
-A Subscription whose Subscriber has proved they own the Email Address. Only Confirmed Subscriptions receive the Newsletter.
+A Subscription whose Subscriber has agreed, from their inbox, to receive this Newsletter. Only Confirmed Subscriptions receive the Newsletter.
 _Avoid_: active, verified, enabled
 
 **Confirmation Window**:
@@ -49,7 +87,7 @@ A Pending Subscription whose Confirmation Window has passed. It can no longer be
 _Avoid_: invalid, stale, lapsed
 
 **Current Subscription**:
-A Subscriber's Subscription that is Confirmed, or Pending and not yet Expired. A Subscriber has at most one.
+A Subscriber's Subscription to a Newsletter that is Confirmed, or Pending and not yet Expired. A Subscriber has at most one to each Newsletter.
 _Avoid_: active subscription, live subscription
 
 **Subscribed At**:
@@ -65,17 +103,17 @@ The message sent to a Subscriber's Email Address each time they Subscribe, carry
 _Avoid_: welcome email, verification email, invite
 
 **Confirmation Request Limit**:
-How many Confirmation Requests a Subscriber can be sent within a rolling period, however many times they Subscribe and whatever Subscriber Name they give. Subscribing past it is refused until enough earlier requests leave the period. It is configurable; the default is 3 an hour.
+How many Confirmation Requests a Subscriber can be sent within a rolling period, however many times they Subscribe, to whichever Newsletters, and whatever Subscriber Name they give. Subscribing past it is refused until enough earlier requests leave the period. It is configurable; the default is 3 an hour.
 _Avoid_: rate limit, throttle, quota
 
 ### Actions and outcomes
 
 **Subscribe**:
-To ask to receive the Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request for a Pending Subscription: the Subscriber's Current one if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address.
+To ask to receive one Published Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request, naming the Newsletter, for a Pending Subscription to it: the Subscriber's Current one to that Newsletter if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address. A Draft or Deleted Newsletter cannot be Subscribed to.
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:
-To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed.
+To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed, and nor can a Subscription to a Deleted Newsletter until it is Restored.
 _Avoid_: verify, activate, validate
 
 **Unknown Token**:
@@ -91,7 +129,7 @@ An Admin ending a Subscription. The Subscriber did not necessarily ask for it.
 _Avoid_: ban, delete, unsubscribe (when an Admin did it)
 
 **Duplicate Subscription**:
-An attempt to Subscribe with an Email Address whose Subscriber already has a Confirmed Subscription. It is refused, never merged.
+An attempt to Subscribe to a Newsletter with an Email Address whose Subscriber already has a Confirmed Subscription to that Newsletter. It is refused, never merged.
 _Avoid_: conflict, already exists
 
 ### Access
@@ -129,7 +167,7 @@ One login. It lasts as long as its chain of refresh tokens. Logging out ends a S
 _Avoid_: connection, token
 
 **Actor**:
-Who performed an action: an Account, or the CLI.
+Who performed an action: an Account, the CLI, or a Subscriber acting through Subscribe or Confirm.
 _Avoid_: user, caller
 
 **Audit Event**:
@@ -142,10 +180,11 @@ _Avoid_: audit event (that is the application's record), history row
 
 ## Relationships
 
-- The **Newsletter** has many **Subscribers**.
-- A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription**.
+- A **Newsletter** has many **Subscriptions**. A **Subscriber** can hold **Subscriptions** to many **Newsletters**.
+- A **Newsletter** starts **Draft**, becomes **Published** once, and can be **Deleted** from either. A Deleted Newsletter can be **Restored** until its **Restore Window** passes, after which it is **Permanently Deleted**. Its **Subscriptions** are **Dormant** while it is Deleted.
+- A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription** to each **Newsletter**.
 - A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
-- Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. If they give a different **Subscriber Name**, the new one replaces the old.
+- Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. Their **Subscriber Name** stays the one they first gave.
 - Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again. The **Confirmation Request Limit** caps how often.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - An **Account** has one role, **Owner** or **Admin**, and one **Account Status**. An **Owner** sends an **Invite** to make someone an **Admin**; the **Account** is **Invited** until its **Invite Token** is used with a password, then **Active**.

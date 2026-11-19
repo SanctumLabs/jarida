@@ -1,4 +1,5 @@
 use crate::conf::test_db::{TestDb, spawn_db};
+use crate::conf::test_storage::{BUCKET, TestStorage, spawn_storage};
 use jarida_lib::app::application::Application;
 use jarida_lib::app::config::email_settings::{EmailProvider, ResendSettings};
 use jarida_lib::app::config::settings::{Settings, get_configuration};
@@ -33,6 +34,8 @@ pub struct TestApp {
     configuration: Settings,
     /// Stands in for Resend: accepts every `POST /emails` and keeps the requests.
     email_server: MockServer,
+    /// Present for apps made with `spawn_app_with_storage`.
+    storage: Option<TestStorage>,
 }
 
 impl TestApp {
@@ -60,6 +63,51 @@ impl TestApp {
     /// functions (`app::cli`) against the same database.
     pub fn configuration(&self) -> Settings {
         self.configuration.clone()
+    }
+
+    /// The MinIO the application stores images in.
+    ///
+    /// # Panics
+    ///
+    /// When the app was made with `spawn_app`, which starts no MinIO.
+    pub fn storage(&self) -> TestStorage {
+        self.storage
+            .clone()
+            .expect("This app has no storage: use spawn_app_with_storage.")
+    }
+
+    /// The Confirmation Tokens in the confirmation emails sent to `email` so far, oldest first.
+    pub async fn confirmation_tokens(&self, email: &str) -> Vec<String> {
+        let requests = self
+            .email_server
+            .received_requests()
+            .await
+            .expect("Request recording is disabled on the email server.");
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/emails")
+            .filter_map(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("The email body is not JSON.");
+                if !body["subject"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("Confirm your subscription"))
+                    || !body["to"].to_string().contains(email)
+                {
+                    return None;
+                }
+                let text = body["text"].as_str().expect("The email has no text body.");
+                let (_, after) = text
+                    .split_once("token=")
+                    .expect("The confirmation email has no token.");
+                Some(
+                    after
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
     /// The Invite Tokens in the Invite emails sent so far, oldest first. Invite Tokens are stored
@@ -103,8 +151,27 @@ fn invite_token_in(text: &str) -> String {
     token
 }
 
+/// An application with its own Postgres, and no MinIO: image storage is configured but never
+/// reached. Starting MinIO costs seconds, so only tests that upload images use
+/// `spawn_app_with_storage`.
 pub async fn spawn_app() -> TestApp {
+    spawn(false).await
+}
+
+/// `spawn_app`, plus a MinIO the application's `storage` settings point at. Its bucket is
+/// publicly readable, and `cdn_base_url` is the bucket's URL, so a public image URL can be
+/// fetched.
+pub async fn spawn_app_with_storage() -> TestApp {
+    spawn(true).await
+}
+
+async fn spawn(with_storage: bool) -> TestApp {
     let database = spawn_db().await;
+    let storage = if with_storage {
+        Some(spawn_public_storage().await)
+    } else {
+        None
+    };
 
     // Every email goes to a stand-in for Resend, which accepts it.
     let email_server = MockServer::start().await;
@@ -123,6 +190,16 @@ pub async fn spawn_app() -> TestApp {
         c.password_hashing.memory_cost = 8;
         c.password_hashing.time_cost = 1;
         c.password_hashing.parallelism = 1;
+        if let Some(storage) = &storage {
+            let s3 = storage.config();
+            c.storage.endpoint = s3.endpoint.clone();
+            c.storage.region = s3.region.clone();
+            c.storage.bucket = s3.bucket.clone();
+            c.storage.force_path_style = s3.force_path_style;
+            c.storage.access_key_id = s3.access_key_id.clone();
+            c.storage.secret_access_key = s3.secret_access_key.clone();
+            c.storage.cdn_base_url = storage.public_base_url();
+        }
         c.email.provider = EmailProvider::Resend;
         c.email.resend = Some(ResendSettings {
             base_url: email_server.uri(),
@@ -159,5 +236,29 @@ pub async fn spawn_app() -> TestApp {
         test_db: database,
         configuration,
         email_server,
+        storage,
     }
+}
+
+/// A MinIO whose bucket anyone can read objects from, like a CDN in front of it.
+async fn spawn_public_storage() -> TestStorage {
+    let storage = spawn_storage().await;
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": ["*"]},
+            "Action": ["s3:GetObject"],
+            "Resource": [format!("arn:aws:s3:::{BUCKET}/*")],
+        }],
+    });
+    storage
+        .admin()
+        .put_bucket_policy()
+        .bucket(BUCKET)
+        .policy(policy.to_string())
+        .send()
+        .await
+        .expect("Failed to make the test bucket public");
+    storage
 }

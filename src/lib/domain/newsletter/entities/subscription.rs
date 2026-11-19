@@ -1,17 +1,17 @@
-use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
-use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use chrono::{DateTime, Utc};
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
-/// A [`Subscriber`]'s standing request to receive the Newsletter.
+/// A [`Subscriber`]'s standing request to receive one Newsletter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Subscription {
     id: SubscriptionId,
     subscriber: Subscriber,
+    newsletter_id: NewsletterId,
     status: SubscriptionStatus,
     subscribed_at: DateTime<Utc>,
     /// When the latest Confirmation Request was sent. The Confirmation Window counts from here.
@@ -29,8 +29,9 @@ impl Display for Subscription {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "id={} | name={} | email={} | status={}",
+            "id={} | newsletter_id={} | name={} | email={} | status={}",
             self.id.as_uuid(),
+            self.newsletter_id.as_uuid(),
             self.subscriber.name(),
             self.subscriber.email(),
             self.status
@@ -39,13 +40,14 @@ impl Display for Subscription {
 }
 
 impl Subscription {
-    /// What Subscribing produces: a Pending Subscription for `subscriber`, subscribed now, whose
-    /// first Confirmation Request goes out now too.
-    pub fn pending(subscriber: Subscriber) -> Self {
+    /// What Subscribing produces: a Pending Subscription for `subscriber` to the Newsletter
+    /// `newsletter_id`, subscribed now, whose first Confirmation Request goes out now too.
+    pub fn pending(subscriber: Subscriber, newsletter_id: NewsletterId) -> Self {
         let now = Utc::now();
         Self::restore(
             SubscriptionId::new(),
             subscriber,
+            newsletter_id,
             SubscriptionStatus::Pending,
             now,
             now,
@@ -56,6 +58,7 @@ impl Subscription {
     pub fn restore(
         id: SubscriptionId,
         subscriber: Subscriber,
+        newsletter_id: NewsletterId,
         status: SubscriptionStatus,
         subscribed_at: DateTime<Utc>,
         confirmation_requested_at: DateTime<Utc>,
@@ -63,6 +66,7 @@ impl Subscription {
         Self {
             id,
             subscriber,
+            newsletter_id,
             status,
             subscribed_at,
             confirmation_requested_at,
@@ -73,11 +77,6 @@ impl Subscription {
     /// Confirmation Window restarts from it. Subscribed At is unchanged.
     pub fn request_confirmation_again(&mut self) {
         self.confirmation_requested_at = Utc::now();
-    }
-
-    /// A returning Subscriber who gives a different Subscriber Name is addressed by the new one.
-    pub fn change_subscriber_name(&mut self, name: SubscriberName) {
-        self.subscriber.change_name(name);
     }
 
     /// Whether this is a Pending Subscription whose Confirmation Window, counted from the latest
@@ -121,6 +120,11 @@ impl Subscription {
         &self.subscriber
     }
 
+    /// The Newsletter this Subscription is to.
+    pub fn newsletter_id(&self) -> &NewsletterId {
+        &self.newsletter_id
+    }
+
     pub fn status(&self) -> SubscriptionStatus {
         self.status
     }
@@ -137,7 +141,7 @@ impl Subscription {
 #[cfg(test)]
 mod tests {
     use super::{Subscription, SubscriptionExpired};
-    use crate::domain::newsletter::entities::id::SubscriptionId;
+    use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
     use crate::domain::newsletter::values::email::EmailAddress;
@@ -157,6 +161,7 @@ mod tests {
                 SubscriberName::new("le guin").unwrap(),
                 EmailAddress::new("ursula@example.com").unwrap(),
             ),
+            NewsletterId::new(),
             status,
             at,
             at,

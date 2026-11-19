@@ -1,0 +1,158 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,\n                n.published_at, n.published_by, n.deleted_at, n.deleted_by,\n                icon.object_key AS \"icon?\", banner.object_key AS \"banner?\"\n            FROM newsletters n\n            LEFT JOIN newsletter_images icon\n                ON icon.newsletter_id = n.id AND icon.kind = 'icon' AND icon.status = 'current'\n            LEFT JOIN newsletter_images banner\n                ON banner.newsletter_id = n.id AND banner.kind = 'banner'\n               AND banner.status = 'current'\n            WHERE n.status <> 'purged'\n            ORDER BY n.created_at DESC, n.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "published_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "published_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "published_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "published_by"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "deleted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "deleted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "deleted_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "deleted_by"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "icon?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletter_images",
+            "name": "object_key"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "banner?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletter_images",
+            "name": "object_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b57f0db49d033ad086d203b9c9ae9edf3f442c7d153b39d1b4bb7969a1383ee5"
+}

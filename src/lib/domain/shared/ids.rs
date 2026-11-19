@@ -36,3 +36,5 @@ macro_rules! define_id {
 pub(crate) use define_id;
 
 define_id!(AccountId);
+define_id!(SubscriberId);
+define_id!(NewsletterId);

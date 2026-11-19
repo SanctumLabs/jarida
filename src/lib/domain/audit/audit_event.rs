@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::actor::Actor;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 
 /// What happened. Names are dotted `<resource>.<event>` strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,17 @@ pub enum AuditAction {
     SessionStarted,
     SessionEnded,
     SessionRevoked,
+    NewsletterCreated,
+    NewsletterUpdated,
+    NewsletterPublished,
+    NewsletterDeleted,
+    NewsletterRestored,
+    NewsletterPurged,
+    NewsletterImageUploadStarted,
+    NewsletterImageChanged,
+    NewsletterImageRemoved,
+    SubscriptionRequested,
+    SubscriptionConfirmed,
 }
 
 impl AuditAction {
@@ -34,6 +46,17 @@ impl AuditAction {
             AuditAction::SessionStarted => "session.started",
             AuditAction::SessionEnded => "session.ended",
             AuditAction::SessionRevoked => "session.revoked",
+            AuditAction::NewsletterCreated => "newsletter.created",
+            AuditAction::NewsletterUpdated => "newsletter.updated",
+            AuditAction::NewsletterPublished => "newsletter.published",
+            AuditAction::NewsletterDeleted => "newsletter.deleted",
+            AuditAction::NewsletterRestored => "newsletter.restored",
+            AuditAction::NewsletterPurged => "newsletter.purged",
+            AuditAction::NewsletterImageUploadStarted => "newsletter.image_upload_started",
+            AuditAction::NewsletterImageChanged => "newsletter.image_changed",
+            AuditAction::NewsletterImageRemoved => "newsletter.image_removed",
+            AuditAction::SubscriptionRequested => "subscription.requested",
+            AuditAction::SubscriptionConfirmed => "subscription.confirmed",
         }
     }
 }
@@ -49,6 +72,20 @@ impl Resource {
     pub fn account(id: &AccountId) -> Self {
         Self {
             kind: "account",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn newsletter(id: &NewsletterId) -> Self {
+        Self {
+            kind: "newsletter",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn subscription(id: &SubscriptionId) -> Self {
+        Self {
+            kind: "subscription",
             id: id.as_uuid().to_string(),
         }
     }
@@ -81,8 +118,19 @@ pub struct AuditEvent {
 
 impl AuditEvent {
     pub fn now(actor: Actor, action: AuditAction, resource: Resource) -> Self {
+        Self::at(Utc::now(), actor, action, resource)
+    }
+
+    /// An event that occurred at `occurred_at`, such as one that is part of another event and
+    /// shares its time.
+    pub fn at(
+        occurred_at: DateTime<Utc>,
+        actor: Actor,
+        action: AuditAction,
+        resource: Resource,
+    ) -> Self {
         Self {
-            occurred_at: Utc::now(),
+            occurred_at,
             actor,
             action,
             resource,
@@ -119,6 +167,7 @@ impl AuditEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::newsletter::entities::id::SubscriptionId;
 
     fn cli() -> Actor {
         Actor::Cli {
@@ -139,6 +188,26 @@ mod tests {
             (AuditAction::SessionStarted, "session.started"),
             (AuditAction::SessionEnded, "session.ended"),
             (AuditAction::SessionRevoked, "session.revoked"),
+            (AuditAction::NewsletterCreated, "newsletter.created"),
+            (AuditAction::NewsletterUpdated, "newsletter.updated"),
+            (AuditAction::NewsletterPublished, "newsletter.published"),
+            (AuditAction::NewsletterDeleted, "newsletter.deleted"),
+            (AuditAction::NewsletterRestored, "newsletter.restored"),
+            (AuditAction::NewsletterPurged, "newsletter.purged"),
+            (
+                AuditAction::NewsletterImageUploadStarted,
+                "newsletter.image_upload_started",
+            ),
+            (
+                AuditAction::NewsletterImageChanged,
+                "newsletter.image_changed",
+            ),
+            (
+                AuditAction::NewsletterImageRemoved,
+                "newsletter.image_removed",
+            ),
+            (AuditAction::SubscriptionRequested, "subscription.requested"),
+            (AuditAction::SubscriptionConfirmed, "subscription.confirmed"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);
@@ -160,10 +229,44 @@ mod tests {
     }
 
     #[test]
+    fn an_event_at_a_time_keeps_that_time() {
+        let at = DateTime::parse_from_rfc3339("2026-11-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = AccountId::new();
+
+        let event = AuditEvent::at(
+            at,
+            cli(),
+            AuditAction::AccountRemoved,
+            Resource::account(&id),
+        );
+
+        assert_eq!(event.occurred_at(), at);
+        assert!(event.details().is_empty());
+    }
+
+    #[test]
     fn session_resource_uses_the_uuid() {
         let uuid = Uuid::new_v4();
         let resource = Resource::session(&uuid);
         assert_eq!(resource.kind(), "session");
         assert_eq!(resource.id(), uuid.to_string());
+    }
+
+    #[test]
+    fn newsletter_resource_uses_the_uuid() {
+        let id = NewsletterId::new();
+        let resource = Resource::newsletter(&id);
+        assert_eq!(resource.kind(), "newsletter");
+        assert_eq!(resource.id(), id.as_uuid().to_string());
+    }
+
+    #[test]
+    fn subscription_resource_uses_the_uuid() {
+        let id = SubscriptionId::new();
+        let resource = Resource::subscription(&id);
+        assert_eq!(resource.kind(), "subscription");
+        assert_eq!(resource.id(), id.as_uuid().to_string());
     }
 }

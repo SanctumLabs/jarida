@@ -1,5 +1,6 @@
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
 /// `EmailSenderPort` delivers email to Subscribers at their Email Address.
 ///
@@ -7,7 +8,8 @@ use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 /// implementation details or underlying technology of any external code.
 pub trait EmailSenderPort: Send + Sync + Clone + 'static {
     /// Asynchronously send `subscriber` the confirmation request: the message that lets them
-    /// Confirm their Pending Subscription by presenting `token`.
+    /// Confirm their Pending Subscription to the Newsletter called `newsletter` by presenting
+    /// `token`. The message names the Newsletter in its subject and body.
     ///
     /// # Errors
     ///
@@ -15,6 +17,7 @@ pub trait EmailSenderPort: Send + Sync + Clone + 'static {
     fn send_confirmation_request(
         &self,
         subscriber: &Subscriber,
+        newsletter: &NewsletterName,
         token: &ConfirmationToken,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 }

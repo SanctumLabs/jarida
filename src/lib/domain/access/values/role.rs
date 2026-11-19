@@ -21,6 +21,11 @@ impl Role {
         }
     }
 
+    /// Owners and Admins both run the Newsletters.
+    pub fn can_manage_newsletters(&self) -> bool {
+        matches!(self, Role::Owner | Role::Admin)
+    }
+
     pub fn can_manage_admins(&self) -> bool {
         matches!(self, Role::Owner)
     }
@@ -47,6 +52,12 @@ mod tests {
     fn only_owners_manage_admins() {
         assert!(Role::Owner.can_manage_admins());
         assert!(!Role::Admin.can_manage_admins());
+    }
+
+    #[test]
+    fn admins_and_owners_manage_newsletters() {
+        assert!(Role::Owner.can_manage_newsletters());
+        assert!(Role::Admin.can_manage_newsletters());
     }
 
     #[test]

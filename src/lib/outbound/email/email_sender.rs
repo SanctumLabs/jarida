@@ -3,6 +3,7 @@ use crate::domain::access::values::InviteToken;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
@@ -19,12 +20,19 @@ impl EmailSenderPort for EmailSender {
     async fn send_confirmation_request(
         &self,
         subscriber: &Subscriber,
+        newsletter: &NewsletterName,
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_confirmation_request(subscriber, token).await,
+            EmailSender::Log(sender) => {
+                sender
+                    .send_confirmation_request(subscriber, newsletter, token)
+                    .await
+            }
             EmailSender::Resend(sender) => {
-                sender.send_confirmation_request(subscriber, token).await
+                sender
+                    .send_confirmation_request(subscriber, newsletter, token)
+                    .await
             }
         }
     }

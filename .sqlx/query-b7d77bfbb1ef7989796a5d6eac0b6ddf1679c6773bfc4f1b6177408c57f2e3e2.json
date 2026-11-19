@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE newsletters SET\n                name = $2, name_key = $3, description = $4, status = $5,\n                published_at = $6, published_by = $7, deleted_at = $8, deleted_by = $9,\n                updated_at = now()\n            WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Uuid",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b7d77bfbb1ef7989796a5d6eac0b6ddf1679c6773bfc4f1b6177408c57f2e3e2"
+}
