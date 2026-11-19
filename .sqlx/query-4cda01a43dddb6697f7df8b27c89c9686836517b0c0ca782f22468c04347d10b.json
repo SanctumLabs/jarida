@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE newsletter_images\n            SET status = 'current', content_type = $2, size_bytes = $3, confirmed_at = now()\n            WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4cda01a43dddb6697f7df8b27c89c9686836517b0c0ca782f22468c04347d10b"
+}

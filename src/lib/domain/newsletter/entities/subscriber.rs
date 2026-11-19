@@ -11,7 +11,8 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// A Subscriber seen for the first time, with a fresh identity.
+    /// A Subscriber seen for the first time, with a fresh identity. Their Subscriber Name is the
+    /// one they give now, and Subscribing again never changes it.
     pub fn new(name: SubscriberName, email: EmailAddress) -> Self {
         Self::restore(SubscriberId::new(), name, email)
     }
@@ -19,11 +20,6 @@ impl Subscriber {
     /// A Subscriber that already exists, rebuilt from storage.
     pub fn restore(id: SubscriberId, name: SubscriberName, email: EmailAddress) -> Self {
         Self { id, name, email }
-    }
-
-    /// A returning Subscriber who gives a different Subscriber Name is addressed by the new one.
-    pub fn change_name(&mut self, name: SubscriberName) {
-        self.name = name;
     }
 
     pub fn id(&self) -> &SubscriberId {

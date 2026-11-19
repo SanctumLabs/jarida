@@ -4,7 +4,9 @@ use crate::app::config::cors_settings::CorsSettings;
 use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::email_settings::EmailSettings;
 use crate::app::config::environment::Environment;
+use crate::app::config::newsletter_settings::NewsletterSettings;
 use crate::app::config::password_hashing_settings::PasswordHashingSettings;
+use crate::app::config::storage_settings::StorageSettings;
 use crate::app::config::subscription_settings::SubscriptionSettings;
 use crate::app::config::telemetry_settings::TelemetrySettings;
 use serde::Deserialize;
@@ -21,6 +23,8 @@ pub struct Settings {
     pub database: DatabaseSettings,
     pub cors: CorsSettings,
     pub email: EmailSettings,
+    pub newsletters: NewsletterSettings,
+    pub storage: StorageSettings,
     pub subscriptions: SubscriptionSettings,
     pub telemetry: TelemetrySettings,
 }
@@ -86,6 +90,15 @@ mod tests {
     }
 
     #[test]
+    fn every_environment_gives_newsletters_a_thirty_day_restore_window() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let settings = load(environment).unwrap();
+            assert_eq!(settings.newsletters.restore_window_days, 30);
+            assert!(settings.newsletters.restore_window().is_ok());
+        }
+    }
+
+    #[test]
     fn production_refuses_to_load_without_a_database_password() {
         let error = configuration_files(&directory(), Environment::Production)
             // The other secrets production takes from APP_ variables, so the database password is
@@ -93,6 +106,12 @@ mod tests {
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
             .unwrap()
             .build()
             .unwrap()
@@ -112,5 +131,42 @@ mod tests {
                 "jarida-app-pass"
             );
         }
+    }
+
+    #[test]
+    fn local_and_docker_point_storage_at_minio() {
+        for (environment, endpoint) in [
+            (Environment::Local, "http://127.0.0.1:9000"),
+            (Environment::Docker, "http://minio:9000"),
+        ] {
+            let storage = load(environment).unwrap().storage;
+            assert_eq!(storage.endpoint.as_deref(), Some(endpoint));
+            assert_eq!(storage.bucket, "jarida-media");
+            assert!(storage.force_path_style);
+            assert_eq!(storage.upload_expiry_minutes, 15);
+            assert_eq!(storage.access_key_id.expose_secret(), "minioadmin");
+            assert_eq!(storage.secret_access_key.expose_secret(), "minioadmin");
+            assert_eq!(
+                storage.validated_cdn_base_url().unwrap(),
+                "http://127.0.0.1:9000/jarida-media"
+            );
+        }
+    }
+
+    #[test]
+    fn production_storage_has_no_endpoint_and_no_default_credentials() {
+        let error = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap_err();
+
+        assert!(error.to_string().contains("access_key_id"), "{error}");
     }
 }

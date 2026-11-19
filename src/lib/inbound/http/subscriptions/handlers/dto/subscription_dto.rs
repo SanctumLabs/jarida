@@ -6,6 +6,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubscriptionResponseDto {
     id: String,
+    newsletter_id: String,
     subscriber_id: String,
     name: String,
     email: String,
@@ -18,6 +19,7 @@ impl From<&Subscription> for SubscriptionResponseDto {
         let subscriber = subscription.subscriber();
         Self {
             id: subscription.id().as_uuid().to_string(),
+            newsletter_id: subscription.newsletter_id().as_uuid().to_string(),
             subscriber_id: subscriber.id().as_uuid().to_string(),
             name: subscriber.name().to_string(),
             email: subscriber.email().to_string(),

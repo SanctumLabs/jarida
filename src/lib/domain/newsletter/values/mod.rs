@@ -1,7 +1,16 @@
 pub mod confirmation_request_limit;
 pub mod confirmation_token;
 pub mod confirmation_window;
+pub mod description;
 pub mod email;
+pub mod image_content_type;
+pub mod image_kind;
+pub mod image_size;
+pub mod newsletter_name;
+pub mod newsletter_status;
+pub mod object_key;
+pub mod restore_window;
 pub mod safe_string;
+pub mod slug;
 pub mod subscriber_name;
 pub mod subscription_status;

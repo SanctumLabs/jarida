@@ -1,4 +1,4 @@
-mod caller;
+pub(crate) mod caller;
 mod dto;
 pub mod invite_admin;
 pub mod list_accounts;

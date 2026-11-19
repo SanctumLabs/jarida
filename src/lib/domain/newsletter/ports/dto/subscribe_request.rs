@@ -1,18 +1,28 @@
+use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-/// A request to Subscribe: who is asking, and where the Newsletter should go.
+/// A request to Subscribe: to which Newsletter, who is asking, and where it should go.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubscribeRequest {
+    newsletter_id: NewsletterId,
     name: SubscriberName,
     email: EmailAddress,
 }
 
 impl SubscribeRequest {
-    pub fn new(name: SubscriberName, email: EmailAddress) -> Self {
-        Self { name, email }
+    pub fn new(newsletter_id: NewsletterId, name: SubscriberName, email: EmailAddress) -> Self {
+        Self {
+            newsletter_id,
+            name,
+            email,
+        }
+    }
+
+    pub fn newsletter_id(&self) -> &NewsletterId {
+        &self.newsletter_id
     }
 
     pub fn name(&self) -> &SubscriberName {
@@ -26,8 +36,13 @@ impl SubscribeRequest {
 
 #[derive(Debug, Error)]
 pub enum SubscribeError {
+    /// The Newsletter is not Published: it is a Draft, Deleted, or does not exist. The three look
+    /// the same, so the public cannot tell a Draft from a Newsletter that never existed.
+    #[error("newsletter not found")]
+    NewsletterUnavailable,
+
     /// A Duplicate Subscription: the Subscriber with this Email Address already has a Confirmed
-    /// Subscription.
+    /// Subscription to this Newsletter.
     #[error("{email} is already subscribed")]
     Duplicate { email: EmailAddress },
 

@@ -3,8 +3,9 @@ use crate::domain::access::values::InviteToken;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::shared::values::email::EmailAddress;
-use crate::outbound::email::confirmation_link;
+use crate::outbound::email::{confirmation_link, confirmation_subject};
 
 /// An [`EmailSenderPort`] that logs each message instead of delivering it.
 ///
@@ -33,10 +34,12 @@ impl EmailSenderPort for LogEmailSender {
     async fn send_confirmation_request(
         &self,
         subscriber: &Subscriber,
+        newsletter: &NewsletterName,
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
         tracing::info!(
             subscriber_id = %subscriber.id().as_uuid(),
+            subject = %confirmation_subject(newsletter),
             link = %confirmation_link(&self.base_url, token),
             "email.provider is log, so the confirmation request was logged instead of sent"
         );

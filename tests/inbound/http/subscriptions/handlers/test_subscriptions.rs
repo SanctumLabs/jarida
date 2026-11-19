@@ -1,7 +1,9 @@
 //! End-to-end checks of Subscribe against a real Postgres. Request validation and the error to
 //! status-code mapping are covered by the handler's in-process tests.
 
-use crate::conf::test_app::spawn_app;
+use crate::conf::test_app::{TestApp, spawn_app};
+use crate::conf::test_newsletters::published_newsletter;
+use uuid::Uuid;
 
 const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula_le_guin@example.com"}"#;
 
@@ -30,29 +32,41 @@ async fn get_confirm(address: &str, token: &str) -> u16 {
         .as_u16()
 }
 
-async fn post_subscribe(address: &str, body: &'static str) -> u16 {
+/// The app under test, its address, and the id of a Published Newsletter in it.
+async fn spawn_app_with_newsletter() -> (TestApp, String, Uuid) {
+    let test_app = spawn_app().await;
+    let newsletter = published_newsletter(&test_app.get_test_db(), "Weekly Rust").await;
+    let address = test_app.get_address();
+    (test_app, address, newsletter.id().as_uuid())
+}
+
+async fn send_subscribe(address: &str, newsletter: Uuid, body: &'static str) -> reqwest::Response {
     reqwest::Client::new()
-        .post(format!("{address}/api/v1/subscriptions"))
+        .post(format!(
+            "{address}/api/v1/newsletters/{newsletter}/subscriptions"
+        ))
         .header("Content-Type", "application/json")
         .body(body)
         .send()
         .await
         .expect("Failed to execute request.")
+}
+
+async fn post_subscribe(address: &str, newsletter: Uuid, body: &'static str) -> u16 {
+    send_subscribe(address, newsletter, body)
+        .await
         .status()
         .as_u16()
 }
 
 #[tokio::test]
-async fn subscribe_persists_a_pending_subscription() {
-    let test_app = spawn_app().await;
+async fn subscribe_persists_a_pending_subscription_to_the_newsletter() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
 
-    assert_eq!(
-        200,
-        post_subscribe(&test_app.get_address(), VALID_BODY).await
-    );
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
 
-    let saved: (String, String, String) = sqlx::query_as(
-        "SELECT b.email, b.name, s.status \
+    let saved: (String, String, String, Uuid) = sqlx::query_as(
+        "SELECT b.email, b.name, s.status, s.newsletter_id \
          FROM subscriptions s JOIN subscribers b ON b.id = s.subscriber_id",
     )
     .fetch_one(&test_app.get_test_db().pool())
@@ -64,25 +78,41 @@ async fn subscribe_persists_a_pending_subscription() {
         (
             "ursula_le_guin@example.com".to_string(),
             "le guin".to_string(),
-            "pending".to_string()
+            "pending".to_string(),
+            newsletter
         )
     );
 }
 
 #[tokio::test]
+async fn subscribing_to_an_unknown_newsletter_returns_404_and_stores_nothing() {
+    let (test_app, address, _) = spawn_app_with_newsletter().await;
+
+    assert_eq!(
+        404,
+        post_subscribe(&address, Uuid::new_v4(), VALID_BODY).await
+    );
+
+    let subscribers: i64 = sqlx::query_scalar("SELECT count(*) FROM subscribers")
+        .fetch_one(&test_app.get_test_db().pool())
+        .await
+        .expect("Failed to count subscribers.");
+    assert_eq!(subscribers, 0);
+}
+
+#[tokio::test]
 async fn subscribe_returns_409_when_the_subscription_is_confirmed() {
-    let test_app = spawn_app().await;
-    let address = test_app.get_address();
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
 
-    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
         .fetch_one(&pool)
         .await
         .expect("Failed to fetch the confirmation token.");
     assert_eq!(200, get_confirm(&address, &token).await);
 
-    assert_eq!(409, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(409, post_subscribe(&address, newsletter, VALID_BODY).await);
 
     let subscribers: i64 = sqlx::query_scalar("SELECT count(*) FROM subscribers")
         .fetch_one(&test_app.get_test_db().pool())
@@ -92,11 +122,10 @@ async fn subscribe_returns_409_when_the_subscription_is_confirmed() {
 }
 
 #[tokio::test]
-async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name() {
-    let test_app = spawn_app().await;
-    let address = test_app.get_address();
+async fn subscribing_again_after_expiry_reuses_the_subscriber_and_keeps_the_first_name() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let first_token: String = sqlx::query_scalar("SELECT token FROM subscription_tokens")
         .fetch_one(&pool)
         .await
@@ -106,8 +135,9 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
     expire_subscriptions(&pool).await;
 
     let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
-    assert_eq!(200, post_subscribe(&address, renamed).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, renamed).await);
 
+    // The first Subscriber Name wins.
     let subscribers: Vec<(String, String)> = sqlx::query_as("SELECT email, name FROM subscribers")
         .fetch_all(&pool)
         .await
@@ -116,7 +146,7 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
         subscribers,
         vec![(
             "ursula_le_guin@example.com".to_string(),
-            "Ursula K. Le Guin".to_string()
+            "le guin".to_string()
         )]
     );
     let statuses: Vec<String> =
@@ -142,15 +172,46 @@ async fn subscribing_again_after_expiry_reuses_the_subscriber_with_the_new_name(
     );
 }
 
+/// Anyone can Subscribe with a victim's email address. The first Subscriber Name wins, so the
+/// response must not echo it, nor any id that names the Subscriber or the Subscription.
+#[tokio::test]
+async fn subscribing_with_someone_elses_email_reveals_nothing_stored() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
+    let pool = test_app.get_test_db().pool();
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+    let mallory = r#"{"name": "Mallory", "email": "ursula_le_guin@example.com"}"#;
+
+    let response = send_subscribe(&address, newsletter, mallory).await;
+
+    assert_eq!(response.status().as_u16(), 202);
+    let body = response.text().await.expect("Failed to read the body.");
+    let (subscription_id, subscriber_id): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id, subscriber_id FROM subscriptions")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to fetch the subscription.");
+    for stored in [
+        "le guin".to_string(),
+        subscription_id.to_string(),
+        subscriber_id.to_string(),
+    ] {
+        assert!(!body.contains(&stored), "{stored} leaked: {body}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).expect("The body is not JSON.");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({ "newsletter_id": newsletter.to_string(), "status": "pending" })
+    );
+}
+
 #[tokio::test]
 async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
-    let test_app = spawn_app().await;
-    let address = test_app.get_address();
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     let renamed = r#"{"name": "Ursula K. Le Guin", "email": "ursula_le_guin@example.com"}"#;
 
-    assert_eq!(200, post_subscribe(&address, renamed).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, renamed).await);
 
     let tokens: Vec<(String, uuid::Uuid)> = sqlx::query_as(
         "SELECT token, subscription_id FROM subscription_tokens ORDER BY created_at",
@@ -167,7 +228,7 @@ async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
         .fetch_one(&pool)
         .await
         .expect("Failed to fetch the subscriber.");
-    assert_eq!(name, "Ursula K. Le Guin");
+    assert_eq!(name, "le guin");
 
     assert_eq!(200, get_confirm(&address, &tokens[1].0).await);
     let status: String = sqlx::query_scalar("SELECT status FROM subscriptions")
@@ -179,20 +240,19 @@ async fn subscribing_again_while_pending_resends_and_the_new_token_confirms() {
 
 #[tokio::test]
 async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
-    let test_app = spawn_app().await;
-    let address = test_app.get_address();
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
-    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     expire_subscriptions(&pool).await;
 
     // A double-clicked form: both requests see the Expired Subscription as the latest.
     let (first, second) = tokio::join!(
-        post_subscribe(&address, VALID_BODY),
-        post_subscribe(&address, VALID_BODY)
+        post_subscribe(&address, newsletter, VALID_BODY),
+        post_subscribe(&address, newsletter, VALID_BODY)
     );
 
     // The loser re-reads and becomes a resend for the winner's new Pending Subscription.
-    assert_eq!((first, second), (200, 200));
+    assert_eq!((first, second), (202, 202));
     let subscriptions: i64 = sqlx::query_scalar("SELECT count(*) FROM subscriptions")
         .fetch_one(&pool)
         .await
@@ -210,21 +270,14 @@ async fn concurrent_subscribes_after_expiry_create_only_one_new_subscription() {
 
 #[tokio::test]
 async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_period_passes() {
-    let test_app = spawn_app().await;
-    let address = test_app.get_address();
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
     let pool = test_app.get_test_db().pool();
     // The default limit is 3 Confirmation Requests an hour.
     for _ in 0..3 {
-        assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+        assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
     }
 
-    let refused = reqwest::Client::new()
-        .post(format!("{address}/api/v1/subscriptions"))
-        .header("Content-Type", "application/json")
-        .body(VALID_BODY)
-        .send()
-        .await
-        .expect("Failed to execute request.");
+    let refused = send_subscribe(&address, newsletter, VALID_BODY).await;
 
     assert_eq!(refused.status().as_u16(), 429);
     let retry_after: u64 = refused
@@ -247,5 +300,5 @@ async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_p
         .execute(&pool)
         .await
         .expect("Failed to backdate the confirmation requests.");
-    assert_eq!(200, post_subscribe(&address, VALID_BODY).await);
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
 }

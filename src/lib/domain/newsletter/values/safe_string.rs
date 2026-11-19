@@ -44,12 +44,17 @@ impl SafeString {
     /// Returns the first [`SafeStringError`] found, checked in this order: empty, too long,
     /// forbidden character.
     pub fn parse(s: String) -> Result<SafeString, SafeStringError> {
+        Self::parse_up_to(s, MAX_GRAPHEMES)
+    }
+
+    /// Like [`SafeString::parse`], with a length limit of `max` graphemes instead of 256.
+    pub fn parse_up_to(s: String, max: usize) -> Result<SafeString, SafeStringError> {
         if s.trim().is_empty() {
             return Err(SafeStringError::Empty);
         }
 
-        if s.graphemes(true).count() > MAX_GRAPHEMES {
-            return Err(SafeStringError::TooLong { max: MAX_GRAPHEMES });
+        if s.graphemes(true).count() > max {
+            return Err(SafeStringError::TooLong { max });
         }
 
         if let Some(forbidden) = s.chars().find(|c| FORBIDDEN_CHARACTERS.contains(c)) {

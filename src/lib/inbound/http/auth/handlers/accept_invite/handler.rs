@@ -51,7 +51,9 @@ mod tests {
     };
     use crate::domain::access::values::RefreshToken;
     use crate::inbound::http::api::ApiV1;
-    use crate::inbound::http::test_support::{UnusedSubscriptionService, unused_admin_service};
+    use crate::inbound::http::test_support::{
+        UnusedNewsletterService, UnusedSubscriptionService, unused_admin_service,
+    };
     use actix_web::{App, test, web};
 
     /// Stub adapter for [AuthenticationServicePort]: one Invite token is usable.
@@ -94,6 +96,7 @@ mod tests {
         let app = test::init_service(App::new().service(ApiV1::scope(
             web::Data::new(UnusedSubscriptionService),
             web::Data::new(StubService),
+            web::Data::new(UnusedNewsletterService),
         )))
         .await;
         let request = test::TestRequest::post()
