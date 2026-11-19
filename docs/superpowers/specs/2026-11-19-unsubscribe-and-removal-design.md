@@ -114,7 +114,7 @@ The stored status gains three ending values:
 
 - ***My call:* `POST` with a body, not `GET ?email=`.** This keeps email addresses out of URLs and access logs.
 - **Auth:** an authenticated Admin, using `Role::can_manage_newsletters`. Authentication comes first, as on every admin route.
-- **`200 { "subscription_id", "status", "subscribed_at", "ended_at" }`** for the Subscriber's **latest** Subscription to that Newsletter, whatever its status. Status values are `pending`, `expired`, `confirmed`, `unsubscribed`, `removed` or `closed`, with `expired` computed. The Admin can then see whether the Subscription has already ended.
+- **`200 { "subscription_id", "status", "subscribed_at", "ended_at" }`** for the Subscriber's **latest** Subscription to that Newsletter (*my call:* latest by `subscribed_at`, then id), whatever its status. Status values are `pending`, `expired`, `confirmed`, `unsubscribed`, `removed` or `closed`, with `expired` computed. The Admin can then see whether the Subscription has already ended.
 - **`404`** if the email is unknown, or if the Subscriber has no Subscription to that Newsletter. Both give the same body. Unknown and purged Newsletters also give 404.
 - **No name and no other Newsletters** in the response.
 - **Read only,** with no audit event.
@@ -127,7 +127,7 @@ The stored status gains three ending values:
 - **The Subscription must belong to that Newsletter.** If it doesn't, the response is `404`, the same as for an unknown Subscription.
 - **`200 { "subscription_id", "status": "removed", "ended_at" }`** when it ends a Pending or Confirmed Subscription.
 - **`200` with the existing ending status** if the Subscription has already ended. It is idempotent and writes nothing.
-- **Allowed whatever the Newsletter's status,** including Draft and Deleted.
+- **Allowed whatever the Newsletter's status,** including Draft and Deleted. *My call:* a purged Newsletter answers `404`, as the lookup does; its Subscriptions are already `closed`.
 - ***My call:* `reason`** is optional, at most 500 characters, and goes into the Audit Event's details only. It is never shown to the Subscriber.
 - **Audit:** `subscription.removed`, `Actor::Account(admin)`, details `{ reason? }`. It is recorded first, in the same transaction.
 
