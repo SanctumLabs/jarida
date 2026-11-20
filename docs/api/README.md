@@ -21,6 +21,7 @@ A `204` has no body.
 |---|---|---|---|
 | `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `202`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/v1/subscriptions/confirm?token=<token>` | | `200`, `400`, `404`, `410` |
+| `POST` | `/api/v1/subscriptions/unsubscribe` | `{token}` | `200`, `404` |
 
 - **Subscribing** answers `202 Accepted` with only
   `{"newsletter_id": "<id>", "status": "pending"}`, for a new Subscription and for a resend of a
@@ -32,10 +33,51 @@ A `204` has no body.
   Name is the one given the first time an email address subscribed, to any Newsletter; subscribing
   again never changes it. At most 3 Confirmation Requests an hour go to one email address, across
   all Newsletters (`subscriptions.confirmation_requests_per_period`), then `429` with `Retry-After`.
-- **Confirming** answers `404` for an unknown token, and `410` for an Expired Subscription or a
-  Deleted Newsletter (`this newsletter is no longer available`). The Subscription stays Pending in
-  both cases; if the Newsletter is Restored, the same link works again within the Confirmation
-  Window.
+- **Confirming** answers `404` for an unknown token, and `410` for an Expired Subscription, a
+  Deleted Newsletter (`this newsletter is no longer available`) or a Subscription that has ended
+  (unsubscribed, removed or closed). An Expired Subscription and one of a Deleted Newsletter stay
+  Pending; if the Newsletter is Restored, the same link works again within the Confirmation
+  Window. An ended Subscription never comes back: the Subscriber subscribes again, which makes a
+  new Pending Subscription.
+
+### Subscription statuses
+
+| Status | Meaning |
+|---|---|
+| `pending` | Waiting for the Subscriber to confirm from the email. |
+| `expired` | Pending past the Confirmation Window. Computed, never stored. |
+| `confirmed` | The Subscriber confirmed. |
+| `unsubscribed` | The Subscriber ended it. |
+| `removed` | An Admin ended it. |
+| `closed` | Its Newsletter was Permanently Deleted. |
+
+`unsubscribed`, `removed` and `closed` are final, and each sets `ended_at`.
+
+### Unsubscribing
+
+An unsubscribe link is `subscriptions.unsubscribe_url` with `?token=<Unsubscribe Token>` appended
+(the service builds it; no email sends it yet). The token is `<subscription id>.<MAC>`, an HMAC-SHA256 of the
+Subscription id under `subscriptions.unsubscribe_secret_key`.
+
+**Opening the link never unsubscribes.** The API has no `GET` for it, so a mail scanner that
+fetches the link changes nothing. The page the link opens (served by whatever hosts
+`subscriptions.unsubscribe_url`) shows a confirmation button, and only its `POST` ends the
+Subscription:
+
+```json
+POST /api/v1/subscriptions/unsubscribe
+{ "token": "<Unsubscribe Token>" }
+
+{ "status_code": 200, "data": { "newsletter_id": "6f1c...", "newsletter_name": "Weekly Rust",
+                                "status": "unsubscribed" } }
+```
+
+- A malformed token, a wrong MAC and an unknown Subscription all answer the same `404`.
+- A Pending, Expired or Confirmed Subscription ends, whatever the Newsletter's status (Draft,
+  Published or Deleted). A Subscription that was unsubscribed, removed or closed already answers
+  `200` with its existing status, and nothing is written.
+- Only the Subscriber's own link works. A Confirmation Token never unsubscribes, and an
+  Unsubscribe Token never confirms.
 
 ## Newsletters
 
@@ -163,6 +205,32 @@ publishing a Deleted one).
   and its name is free to use again. The admin responses carry `status`, `restorable_until` and
   `permanently_deleted`.
 
+### Looking up and removing Subscriptions
+
+Owners and Admins (bearer token) can find a Subscriber's Subscription to a Newsletter by email, and
+end it without the Subscriber's token.
+
+| Method | Path | Body | Answers |
+|---|---|---|---|
+| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/lookup` | `{email}` | `200`, `400`, `404` |
+| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/{subscription_id}/removal` | `{reason?}` | `200`, `400`, `404` |
+
+- **Lookup** answers `200` with the latest Subscription of that email to the Newsletter:
+  `{"subscription_id": "...", "status": "confirmed", "subscribed_at": "...", "ended_at": null}`.
+  `status` is `pending`, `expired`, `confirmed`, `unsubscribed`, `removed` or `closed`. An unknown
+  email, an email with no Subscription to the Newsletter, and an unknown or Permanently Deleted
+  Newsletter all answer the same `404`. It is a `POST` so the email stays out of URLs and logs.
+- **Removal** answers `200` with `{"subscription_id": "...", "status": "removed", "ended_at": "..."}`.
+  `reason` is optional, at most 500 characters, and goes into the `subscription.removed` Audit
+  Event details only. A Subscription that is not on that Newsletter, or a Permanently Deleted
+  Newsletter, answers `404`. Removing a Subscription that already ended answers `200` with its
+  existing status, writes nothing and records no Audit Event.
+
+Audit Events: `subscription.unsubscribed` (Actor: the Subscriber), `subscription.removed` (Actor:
+the Account). When a Newsletter is Permanently Deleted its Pending and Confirmed Subscriptions
+become `closed`, and the one `newsletter.purged` event carries a `closed_subscriptions` count in
+its details.
+
 ### Newsletter images
 
 An Icon (up to 1 MiB) or a Banner (up to 5 MiB) is `image/png`, `image/jpeg` or `image/webp`. The
@@ -216,6 +284,8 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 | `storage.secret_access_key` | none | Required. |
 | `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
 | `storage.upload_expiry_minutes` | `15` | How long a pre-signed upload stays valid. |
+| `subscriptions.unsubscribe_secret_key` | none | Required. At least 32 bytes. Signs Unsubscribe Tokens. |
+| `subscriptions.unsubscribe_url` | none | Required. Absolute `http(s)` URL without a fragment: the page an unsubscribe link opens, with `?token=<token>` appended. |
 
 `local.yaml` and `docker.yaml` point storage at the MinIO of `compose.yaml` with its development
 credentials. Production sets, and startup fails without:
@@ -228,6 +298,16 @@ APP_STORAGE__CDN_BASE_URL=https://cdn.example.com/media
 APP_STORAGE__ENDPOINT=https://minio.internal:9000
 APP_STORAGE__FORCE_PATH_STYLE=true
 ```
+
+Production also sets the unsubscribe settings, and startup fails if either is missing or invalid:
+
+```sh
+APP_SUBSCRIPTIONS__UNSUBSCRIBE_SECRET_KEY=...   # at least 32 bytes, random
+APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL=https://example.com/unsubscribe
+```
+
+Rotating `unsubscribe_secret_key` invalidates every Unsubscribe link already sent: each answers
+`404` until the Subscriber is sent a new one. `local.yaml` and `docker.yaml` carry a development key.
 
 The bucket must serve its objects publicly (or through a CDN) at `cdn_base_url`: the server
 never proxies images.
