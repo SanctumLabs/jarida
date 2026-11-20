@@ -242,6 +242,138 @@ impl SubscriptionServicePort for StubUnsubscribeService {
     unimplemented_lookup_removal_and_link_operations!();
 }
 
+/// What [`StubAdminSubscriptionService`] answers an Admin Lookup or Removal with.
+#[derive(Debug, Clone)]
+pub(crate) enum AdminSubscriptionOutcome {
+    Shows(crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription),
+    NotFound,
+    Forbidden,
+    Fails,
+}
+
+/// A [`SubscriptionServicePort`] whose Admin Lookup and Removal answer with a fixed outcome and
+/// record each call, so a test can assert that a request never reached the service. Every other
+/// operation is `unimplemented!()`.
+#[derive(Debug, Clone)]
+pub(crate) struct StubAdminSubscriptionService {
+    outcome: AdminSubscriptionOutcome,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StubAdminSubscriptionService {
+    pub fn new(outcome: AdminSubscriptionOutcome) -> Self {
+        Self {
+            outcome,
+            calls: Default::default(),
+        }
+    }
+
+    /// Each call, in order: `lookup <newsletter> <email>` or
+    /// `remove <newsletter> <subscription> <reason or ->`.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SubscriptionServicePort for StubAdminSubscriptionService {
+    async fn subscribe(&self, _: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
+        unimplemented!("this test never subscribes")
+    }
+
+    async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+        unimplemented!("this test never confirms")
+    }
+
+    async fn unsubscribe(
+        &self,
+        _: &crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken,
+    ) -> Result<
+        crate::domain::newsletter::ports::dto::unsubscribe::Unsubscribed,
+        crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError,
+    > {
+        unimplemented!("this test never unsubscribes")
+    }
+
+    async fn lookup(
+        &self,
+        _: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        email: &EmailAddress,
+    ) -> Result<
+        crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription,
+        crate::domain::newsletter::ports::dto::admin_subscription::LookupError,
+    > {
+        use crate::domain::newsletter::ports::dto::admin_subscription::LookupError;
+        self.calls.lock().unwrap().push(format!(
+            "lookup {} {}",
+            newsletter_id.as_uuid(),
+            email.as_ref()
+        ));
+        match &self.outcome {
+            AdminSubscriptionOutcome::Shows(shown) => Ok(shown.clone()),
+            AdminSubscriptionOutcome::NotFound => Err(LookupError::NotFound),
+            AdminSubscriptionOutcome::Forbidden => Err(LookupError::Forbidden),
+            AdminSubscriptionOutcome::Fails => Err(anyhow::anyhow!(STUB_CAUSE).into()),
+        }
+    }
+
+    async fn remove(
+        &self,
+        _: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        subscription_id: &crate::domain::newsletter::entities::id::SubscriptionId,
+        reason: Option<crate::domain::newsletter::values::removal_reason::RemovalReason>,
+    ) -> Result<
+        crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription,
+        crate::domain::newsletter::ports::dto::admin_subscription::RemoveError,
+    > {
+        use crate::domain::newsletter::ports::dto::admin_subscription::RemoveError;
+        self.calls.lock().unwrap().push(format!(
+            "remove {} {} {}",
+            newsletter_id.as_uuid(),
+            subscription_id.as_uuid(),
+            reason.as_ref().map_or("-", |r| r.as_ref())
+        ));
+        match &self.outcome {
+            AdminSubscriptionOutcome::Shows(shown) => Ok(shown.clone()),
+            AdminSubscriptionOutcome::NotFound => Err(RemoveError::NotFound),
+            AdminSubscriptionOutcome::Forbidden => Err(RemoveError::Forbidden),
+            AdminSubscriptionOutcome::Fails => Err(anyhow::anyhow!(STUB_CAUSE).into()),
+        }
+    }
+
+    fn unsubscribe_link(
+        &self,
+        _: &crate::domain::newsletter::entities::subscription::Subscription,
+    ) -> String {
+        unimplemented!("this test never builds an unsubscribe link")
+    }
+}
+
+/// Sends `request` to `/api/v1` backed by `service` for Subscriptions and a caller that is an
+/// Owner; returns the status and the body as JSON (`Null` when the body is empty).
+pub(crate) async fn send_admin_subscriptions(
+    service: &StubAdminSubscriptionService,
+    request: actix_web::test::TestRequest,
+) -> (u16, serde_json::Value) {
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(service.clone()),
+        web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
+        web::Data::new(UnusedNewsletterService),
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
 /// The admin operations of [`NewsletterServicePort`], each `unimplemented!()`, for the services
 /// of tests that only read Newsletters publicly.
 macro_rules! unimplemented_newsletter_admin_operations {
