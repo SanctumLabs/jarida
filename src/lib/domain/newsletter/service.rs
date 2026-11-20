@@ -2131,6 +2131,42 @@ mod tests {
         );
     }
 
+    /// The one place the real signing adapter meets `unsubscribe_link`: the other link tests use
+    /// a fake. The adapter is only reached from this test module, never from the service.
+    #[tokio::test]
+    async fn the_unsubscribe_link_verifies_with_the_real_hmac_tokens() {
+        use crate::outbound::tokens::hmac_unsubscribe_tokens::HmacUnsubscribeTokens;
+        let tokens = HmacUnsubscribeTokens::new(secrecy::SecretString::from(
+            "a-test-unsubscribe-key-of-32-bytes!".to_string(),
+        ));
+        let datastore = InMemorySubscriptionDatastore::default();
+        let newsletter = datastore.add_newsletter("Weekly Rust", NewsletterStatus::Published);
+        let service = SubscriptionService::new(
+            datastore,
+            InMemoryEmailSender::default(),
+            tokens.clone(),
+            UNSUBSCRIBE_URL.to_string(),
+            ConfirmationWindow::from_hours(24).unwrap(),
+            ConfirmationRequestLimit::new(3, 60).unwrap(),
+        );
+        let subscription = assert_ok!(
+            service
+                .subscribe(&request(newsletter, "le guin", "ursula@example.com"))
+                .await
+        );
+
+        let link = service.unsubscribe_link(&subscription);
+
+        let raw = link
+            .strip_prefix(&format!("{UNSUBSCRIBE_URL}?token="))
+            .unwrap();
+        let token = UnsubscribeToken::parse(raw).unwrap();
+        assert_eq!(token.subscription_id(), *subscription.id());
+        assert!(tokens.verify(&token));
+        let unsubscribed = assert_ok!(service.unsubscribe(&token).await);
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+    }
+
     #[tokio::test]
     async fn the_unsubscribe_link_appends_the_token_to_a_url_with_a_query() {
         let (_, datastore, email_sender, newsletter) = setup_with_newsletter();

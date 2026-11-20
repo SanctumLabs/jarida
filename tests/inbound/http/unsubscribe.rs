@@ -292,3 +292,28 @@ async fn the_whole_flow_leaves_no_unmatched_changes() {
 
     assert!(unmatched.is_empty(), "unmatched changes: {unmatched:?}");
 }
+
+#[tokio::test]
+async fn a_token_with_a_forged_mac_is_404_and_changes_nothing() {
+    let app = spawn_app().await;
+    let owner = owner_token(&app).await;
+    let newsletter = published_newsletter(&app, &owner).await;
+    assert_eq!(subscribe(&app, &newsletter).await, 202);
+    assert_eq!(confirm_latest(&app).await, 200);
+    let subscription = latest_subscription_id(&app).await;
+    // A valid Subscription id with a MAC of the right shape that was not made with the key.
+    let forged = format!("{subscription}.{}", "0".repeat(64));
+
+    let response = send(
+        &app,
+        Method::POST,
+        "/subscriptions/unsubscribe",
+        None,
+        Some(json!({"token": forged})),
+    )
+    .await;
+
+    assert_eq!(response.status().as_u16(), 404);
+    assert_eq!(stored_status(&app, subscription).await, "confirmed");
+    assert_eq!(event_count(&app, "subscription.unsubscribed").await, 0);
+}
