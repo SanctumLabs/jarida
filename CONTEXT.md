@@ -67,7 +67,7 @@ A Subscriber's standing request to receive one Newsletter. It is always in exact
 _Avoid_: sign-up, registration, membership
 
 **Subscription Status**:
-Where a Subscription is in its life: **Pending** or **Confirmed**.
+Where a Subscription is in its life: **Pending**, **Confirmed**, or one of the three Ended statuses, **Unsubscribed**, **Removed** or **Closed**. Expired is not a stored status: it is Pending with its Confirmation Window passed.
 _Avoid_: state, stage
 
 **Pending**:
@@ -77,6 +77,22 @@ _Avoid_: unconfirmed, inactive, new
 **Confirmed**:
 A Subscription whose Subscriber has agreed, from their inbox, to receive this Newsletter. Only Confirmed Subscriptions receive the Newsletter.
 _Avoid_: active, verified, enabled
+
+**Unsubscribed**:
+A Subscription its Subscriber ended themselves, by Unsubscribe. It is Ended and receives nothing.
+_Avoid_: cancelled, opted out, inactive
+
+**Removed** (Subscription status):
+A Subscription an Admin ended, by Removal. It is Ended and receives nothing. Not the Account Status Removed, which is about an Account.
+_Avoid_: banned, deleted, blocked
+
+**Closed**:
+A Subscription ended because its Newsletter was Permanently Deleted. No one acted on it directly; it is Ended and receives nothing.
+_Avoid_: purged, cancelled, archived
+
+**Ended**:
+A Subscription that is Unsubscribed, Removed or Closed. An ending is final: no operation moves a Subscription out of it, and ending an Ended Subscription changes nothing. It records when it Ended. An Ended Subscription is never a Current Subscription.
+_Avoid_: inactive, terminated, finished
 
 **Confirmation Window**:
 How long a Pending Subscription can wait to be Confirmed, counted from its latest Confirmation Request. It is configurable; the default is 24 hours.
@@ -113,8 +129,12 @@ To ask to receive one Published Newsletter by giving a Subscriber Name and Email
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:
-To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed, and nor can a Subscription to a Deleted Newsletter until it is Restored.
+To prove ownership of the Email Address by presenting the Confirmation Token, moving a Subscription from Pending to Confirmed. Confirming a Subscription that is already Confirmed changes nothing; an Expired Subscription cannot be Confirmed, and nor can an Ended Subscription, nor can a Subscription to a Deleted Newsletter until it is Restored.
 _Avoid_: verify, activate, validate
+
+**Unsubscribe Token**:
+The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, carried in the link of every email sent to it, and it can be rebuilt at any time. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
+_Avoid_: unsubscribe link (the link only carries the token), opt-out code
 
 **Unknown Token**:
 A Confirmation Token that was never given to any Subscription. Confirming with one is refused.
@@ -127,6 +147,10 @@ _Avoid_: cancel, opt out, delete
 **Removal**:
 An Admin ending a Subscription. The Subscriber did not necessarily ask for it.
 _Avoid_: ban, delete, unsubscribe (when an Admin did it)
+
+**Admin Lookup**:
+An Admin finding a Subscriber's latest Subscription to a Newsletter by Email Address, whatever its status, so they can see whether it has Ended before a Removal.
+_Avoid_: search, find subscriber
 
 **Duplicate Subscription**:
 An attempt to Subscribe to a Newsletter with an Email Address whose Subscriber already has a Confirmed Subscription to that Newsletter. It is refused, never merged.
@@ -183,13 +207,13 @@ _Avoid_: audit event (that is the application's record), history row
 - A **Newsletter** has many **Subscriptions**. A **Subscriber** can hold **Subscriptions** to many **Newsletters**.
 - A **Newsletter** starts **Draft**, becomes **Published** once, and can be **Deleted** from either. A Deleted Newsletter can be **Restored** until its **Restore Window** passes, after which it is **Permanently Deleted**. Its **Subscriptions** are **Dormant** while it is Deleted.
 - A **Subscriber** has many **Subscriptions** over time, but at most one **Current Subscription** to each **Newsletter**.
-- A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Confirmed Subscription ends by **Unsubscribe** or **Removal**.
+- A **Subscription** starts **Pending**. It becomes **Confirmed** if the Subscriber **Confirms** within the **Confirmation Window**, or **Expired** if not. A Pending or Confirmed Subscription ends by **Unsubscribe**, **Removal** or **Closing**.
 - Once their Subscription has ended or Expired, a **Subscriber** may **Subscribe** again, which creates a new **Subscription**. This holds after a **Removal** too. Their **Subscriber Name** stays the one they first gave.
 - Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again. The **Confirmation Request Limit** caps how often.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - An **Account** has one role, **Owner** or **Admin**, and one **Account Status**. An **Owner** sends an **Invite** to make someone an **Admin**; the **Account** is **Invited** until its **Invite Token** is used with a password, then **Active**.
 - Logging in starts a **Session**. Every change made on an **Actor**'s behalf produces an **Audit Event**; the database separately keeps a **Change Record** of each change to an audited row.
-- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**.
+- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Permanently Deleted**, and no one acts on the Subscription.
 
 ## Example dialogue
 

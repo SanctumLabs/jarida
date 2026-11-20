@@ -24,7 +24,9 @@ impl From<ConfirmError> for ApiError {
     fn from(e: ConfirmError) -> Self {
         match e {
             ConfirmError::UnknownToken => Self::NotFound(e.to_string()),
-            ConfirmError::NewsletterDeleted | ConfirmError::Expired(_) => Self::Gone(e.to_string()),
+            ConfirmError::NewsletterDeleted | ConfirmError::Expired(_) | ConfirmError::Ended => {
+                Self::Gone(e.to_string())
+            }
             ConfirmError::Unknown(cause) => cause.into(),
         }
     }

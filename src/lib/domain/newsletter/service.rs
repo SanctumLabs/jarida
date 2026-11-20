@@ -5,7 +5,9 @@ subscription-domain logic is defined here.
 
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
-use crate::domain::newsletter::entities::subscription::Subscription;
+use crate::domain::newsletter::entities::subscription::{
+    ConfirmRefused, Subscription, SubscriptionExpired,
+};
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
@@ -254,7 +256,14 @@ where
             return Ok(subscription);
         }
 
-        subscription.confirm(&Utc::now(), &self.confirmation_window)?;
+        subscription
+            .confirm(&Utc::now(), &self.confirmation_window)
+            .map_err(|refused| match refused {
+                ConfirmRefused::Expired { expired_at } => {
+                    ConfirmError::Expired(SubscriptionExpired { expired_at })
+                }
+                ConfirmRefused::Ended => ConfirmError::Ended,
+            })?;
         let event = Self::event(&subscription, AuditAction::SubscriptionConfirmed);
         self.datastore
             .update_subscription_status(&subscription, &event)
@@ -392,6 +401,7 @@ mod tests {
                     subscription.status(),
                     *subscription.subscribed_at() - TimeDelta::hours(hours),
                     *subscription.confirmation_requested_at() - TimeDelta::hours(hours),
+                    subscription.ended_at().copied(),
                 );
             }
         }
@@ -415,6 +425,7 @@ mod tests {
             subscription.status(),
             *subscription.subscribed_at(),
             *subscription.confirmation_requested_at(),
+            subscription.ended_at().copied(),
         )
     }
 
@@ -598,6 +609,7 @@ mod tests {
                 subscription.status(),
                 *saved.subscribed_at(),
                 *saved.confirmation_requested_at(),
+                subscription.ended_at().copied(),
             );
             self.events.lock().unwrap().push(event.clone());
             self.status_updates.fetch_add(1, Ordering::SeqCst);

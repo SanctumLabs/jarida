@@ -350,6 +350,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                 .with_context(|| format!("subscription {} is stored with invalid data", row.id))?,
             row.subscribed_at,
             row.confirmation_requested_at,
+            None,
         )))
     }
 
@@ -542,6 +543,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             SubscriptionStatus::try_from(row.status.as_str()).with_context(context)?,
             row.subscribed_at,
             row.confirmation_requested_at,
+            None,
         );
 
         Ok(Some(subscription))
