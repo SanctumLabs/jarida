@@ -97,7 +97,7 @@ pub trait SubscriptionServicePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<AdminSubscription, RemoveError>> + Send;
 
     /// The link that lets the Subscriber Unsubscribe `subscription`:
-    /// `<unsubscribe_url>?token=<Unsubscribe Token>`. The same Subscription always gets the
-    /// same link.
+    /// `<unsubscribe_url>?token=<Unsubscribe Token>`, or `&token=` when the URL already has a
+    /// query. The same Subscription always gets the same link.
     fn unsubscribe_link(&self, subscription: &Subscription) -> String;
 }

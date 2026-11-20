@@ -484,7 +484,17 @@ where
 
     fn unsubscribe_link(&self, subscription: &Subscription) -> String {
         let token = self.unsubscribe_tokens.issue(subscription.id());
-        format!("{}?token={}", self.unsubscribe_url, token.as_str())
+        // The URL may already carry a query of its own.
+        let separator = if self.unsubscribe_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        format!(
+            "{}{separator}token={}",
+            self.unsubscribe_url,
+            token.as_str()
+        )
     }
 }
 
@@ -1796,6 +1806,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsubscribing_is_allowed_from_a_draft_newsletter() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        datastore.set_newsletter_status(&newsletter, NewsletterStatus::Draft);
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+    }
+
+    #[tokio::test]
+    async fn removal_is_allowed_from_a_draft_newsletter() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        datastore.set_newsletter_status(&newsletter, NewsletterStatus::Draft);
+
+        let removed = assert_ok!(remove(&service, newsletter, &subscription, None).await);
+
+        assert_eq!(removed.status, AdminSubscriptionStatus::Removed);
+    }
+
+    #[tokio::test]
     async fn unsubscribing_is_allowed_from_a_deleted_newsletter() {
         let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
         let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
@@ -2096,6 +2128,33 @@ mod tests {
         assert_eq!(
             datastore.saved()[0].status(),
             SubscriptionStatus::Unsubscribed
+        );
+    }
+
+    #[tokio::test]
+    async fn the_unsubscribe_link_appends_the_token_to_a_url_with_a_query() {
+        let (_, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let service = SubscriptionService::new(
+            datastore.clone(),
+            email_sender.clone(),
+            FakeUnsubscribeTokens,
+            "https://example.com/unsubscribe?lang=en".to_string(),
+            ConfirmationWindow::from_hours(24).unwrap(),
+            ConfirmationRequestLimit::new(3, 60).unwrap(),
+        );
+        let subscription = subscribe_ursula(&service, newsletter).await;
+        let t = unsubscribe_token(&subscription);
+
+        assert_eq!(
+            service.unsubscribe_link(&subscription),
+            format!(
+                "https://example.com/unsubscribe?lang=en&token={}",
+                t.as_str()
+            )
+        );
+        assert_eq!(
+            setup().0.unsubscribe_link(&subscription),
+            format!("{UNSUBSCRIBE_URL}?token={}", t.as_str())
         );
     }
 }
