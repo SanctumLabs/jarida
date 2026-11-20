@@ -18,8 +18,8 @@ auth:
 # Set the Unsubscribe Token signing key (at least 32 bytes) with
 # APP_SUBSCRIPTIONS__UNSUBSCRIBE_SECRET_KEY; never commit it. Startup fails when it is missing or
 # too short. Rotating it invalidates every unsubscribe link already sent. Set
-# APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL to the page the link opens (an absolute https URL with no
-# fragment); otherwise links use base.yaml's local development address.
+# APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL, which is required, to the page the link opens (an absolute
+# https URL with no fragment). Startup fails when it is missing.
 
 redis:
   url: "redis://:your-strong-password@127.0.0.1:6379"

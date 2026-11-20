@@ -71,9 +71,9 @@ subscriptions:
   # `unsubscribe_secret_key` has no default: local.yaml and docker.yaml carry development keys,
   # and production sets APP_SUBSCRIPTIONS__UNSUBSCRIBE_SECRET_KEY. Rotating it invalidates every
   # unsubscribe link already sent.
-  # The page an unsubscribe link opens; the token is appended as `?token=`. Production sets
-  # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL to an absolute https URL with no fragment.
-  unsubscribe_url: "http://127.0.0.1:8900/docs/unsubscribe"
+  # `unsubscribe_url` has no default either: the page an unsubscribe link opens, with the token
+  # appended. local.yaml and docker.yaml carry the development address, and production sets
+  # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL.
 
 newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.

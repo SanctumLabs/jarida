@@ -125,6 +125,11 @@ mod tests {
             .unwrap()
             .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
             .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
+            )
+            .unwrap()
             .build()
             .unwrap()
             .try_deserialize::<Settings>()
@@ -137,6 +142,34 @@ mod tests {
     }
 
     #[test]
+    fn production_refuses_to_load_without_an_unsubscribe_url() {
+        let error = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap_err();
+
+        assert!(error.to_string().contains("unsubscribe_url"), "{error}");
+    }
+
+    #[test]
     fn production_refuses_to_load_without_a_database_password() {
         let error = configuration_files(&directory(), Environment::Production)
             // The other secrets production takes from APP_ variables, so the database password is
@@ -146,6 +179,11 @@ mod tests {
             .set_override(
                 "subscriptions.unsubscribe_secret_key",
                 "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
             )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
@@ -206,6 +244,11 @@ mod tests {
             .set_override(
                 "subscriptions.unsubscribe_secret_key",
                 "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
             )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")

@@ -56,7 +56,7 @@ A `204` has no body.
 ### Unsubscribing
 
 An unsubscribe link is `subscriptions.unsubscribe_url` with `?token=<Unsubscribe Token>` appended
-(the service builds it; no email sends it yet). The token is `<subscription id>.<MAC>`, an HMAC-SHA256 of the
+(`&token=` when the URL already has a query; the service builds it, and no email sends it yet). The token is `<subscription id>.<MAC>`, an HMAC-SHA256 of the
 Subscription id under `subscriptions.unsubscribe_secret_key`.
 
 **Opening the link never unsubscribes.** The API has no `GET` for it, so a mail scanner that
@@ -285,7 +285,7 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 | `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
 | `storage.upload_expiry_minutes` | `15` | How long a pre-signed upload stays valid. |
 | `subscriptions.unsubscribe_secret_key` | none | Required. At least 32 bytes. Signs Unsubscribe Tokens. |
-| `subscriptions.unsubscribe_url` | none | Required. Absolute `http(s)` URL without a fragment: the page an unsubscribe link opens, with `?token=<token>` appended. |
+| `subscriptions.unsubscribe_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment: the page an unsubscribe link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 
 `local.yaml` and `docker.yaml` point storage at the MinIO of `compose.yaml` with its development
 credentials. Production sets, and startup fails without:
