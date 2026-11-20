@@ -21,7 +21,7 @@ A `204` has no body.
 |---|---|---|---|
 | `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `202`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/v1/subscriptions/confirm?token=<token>` | | `200`, `400`, `404`, `410` |
-| `POST` | `/api/v1/subscriptions/unsubscribe` | `{token}` | `200`, `404` |
+| `POST` | `/api/v1/subscriptions/unsubscribe` | `{token}` | `200`, `400`, `404` |
 
 - **Subscribing** answers `202 Accepted` with only
   `{"newsletter_id": "<id>", "status": "pending"}`, for a new Subscription and for a resend of a
@@ -49,7 +49,7 @@ A `204` has no body.
 | `confirmed` | The Subscriber confirmed. |
 | `unsubscribed` | The Subscriber ended it. |
 | `removed` | An Admin ended it. |
-| `closed` | Its Newsletter was Permanently Deleted. |
+| `closed` | Its Newsletter was purged. |
 
 `unsubscribed`, `removed` and `closed` are final, and each sets `ended_at`.
 
@@ -212,23 +212,23 @@ end it without the Subscriber's token.
 
 | Method | Path | Body | Answers |
 |---|---|---|---|
-| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/lookup` | `{email}` | `200`, `400`, `404` |
-| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/{subscription_id}/removal` | `{reason?}` | `200`, `400`, `404` |
+| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/lookup` | `{email}` | `200`, `400`, `401`, `403`, `404` |
+| `POST` | `/api/v1/admin/newsletters/{id}/subscriptions/{subscription_id}/removal` | `{reason?}` | `200`, `400`, `401`, `403`, `404` |
 
 - **Lookup** answers `200` with the latest Subscription of that email to the Newsletter:
   `{"subscription_id": "...", "status": "confirmed", "subscribed_at": "...", "ended_at": null}`.
   `status` is `pending`, `expired`, `confirmed`, `unsubscribed`, `removed` or `closed`. An unknown
-  email, an email with no Subscription to the Newsletter, and an unknown or Permanently Deleted
+  email, an email with no Subscription to the Newsletter, and an unknown or purged
   Newsletter all answer the same `404`. It is a `POST` so the email stays out of URLs and logs.
 - **Removal** answers `200` with `{"subscription_id": "...", "status": "removed", "ended_at": "..."}`.
-  `reason` is optional, at most 500 characters, and goes into the `subscription.removed` Audit
-  Event details only. A Subscription that is not on that Newsletter, or a Permanently Deleted
+  `reason` is optional, at most 500 characters (a blank one counts as none), and goes into the `subscription.removed` Audit
+  Event details only. A Subscription that is not on that Newsletter, or a purged
   Newsletter, answers `404`. Removing a Subscription that already ended answers `200` with its
   existing status, writes nothing and records no Audit Event.
 
 Audit Events: `subscription.unsubscribed` (Actor: the Subscriber), `subscription.removed` (Actor:
-the Account). When a Newsletter is Permanently Deleted its Pending and Confirmed Subscriptions
-become `closed`, and the one `newsletter.purged` event carries a `closed_subscriptions` count in
+the Account). When a Permanently Deleted Newsletter is purged (its Name or Slug is claimed again) its
+Pending and Confirmed Subscriptions become `closed`, and the one `newsletter.purged` event carries a `closed_subscriptions` count in
 its details.
 
 ### Newsletter images

@@ -50,7 +50,11 @@ _Avoid_: undelete, recover, reinstate
 
 **Permanently Deleted**:
 A Deleted Newsletter whose Restore Window has passed. It cannot be restored, and its Newsletter Name and Slug are free.
-_Avoid_: purged (that is a storage detail), hard-deleted
+_Avoid_: hard-deleted. A Permanently Deleted Newsletter is not necessarily Purged yet.
+
+**Purged**:
+A Permanently Deleted Newsletter whose row was removed because someone claimed its Newsletter Name or Slug again. Purging is what Closes its Subscriptions. Until then a Permanently Deleted Newsletter still exists, and its Subscriptions stay Dormant.
+_Avoid_: using it for Permanently Deleted, which is about the Restore Window
 
 **Dormant Subscription**:
 A Subscription to a Deleted Newsletter. Its Subscription Status is unchanged and it receives nothing.
@@ -87,8 +91,8 @@ A Subscription an Admin ended, by Removal. It is Ended and receives nothing. Not
 _Avoid_: banned, deleted, blocked
 
 **Closed**:
-A Subscription ended because its Newsletter was Permanently Deleted. No one acted on it directly; it is Ended and receives nothing.
-_Avoid_: purged, cancelled, archived
+A Subscription ended because its Newsletter was **Purged**. No one acted on it directly; it is Ended and receives nothing. A Permanently Deleted Newsletter's Subscriptions stay Dormant until it is purged; a sweep that closes them sooner is planned in SanctumLabs/jarida#11.
+_Avoid_: cancelled, archived
 
 **Ended**:
 A Subscription that is Unsubscribed, Removed or Closed. An ending is final: no operation moves a Subscription out of it, and ending an Ended Subscription changes nothing. It records when it Ended. An Ended Subscription is never a Current Subscription.
@@ -133,7 +137,7 @@ To prove ownership of the Email Address by presenting the Confirmation Token, mo
 _Avoid_: verify, activate, validate
 
 **Unsubscribe Token**:
-The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, carried in the link of every email sent to it, and it can be rebuilt at any time. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
+The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, and it can be rebuilt at any time. It will reach Subscribers in the link of every email once Newsletter Issues are sent (SanctumLabs/jarida#13); no email carries it today. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
 _Avoid_: unsubscribe link (the link only carries the token), opt-out code
 
 **Unknown Token**:
@@ -217,7 +221,7 @@ _Avoid_: audit event (that is the application's record), history row
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - An **Account** has one role, **Owner** or **Admin**, and one **Account Status**. An **Owner** sends an **Invite** to make someone an **Admin**; the **Account** is **Invited** until its **Invite Token** is used with a password, then **Active**.
 - Logging in starts a **Session**. Every change made on an **Actor**'s behalf produces an **Audit Event**; the database separately keeps a **Change Record** of each change to an audited row.
-- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Permanently Deleted**, and no one acts on the Subscription.
+- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Purged**, not when it is Permanently Deleted (a Permanently Deleted Newsletter's Subscriptions stay Dormant until then; sweep planned in SanctumLabs/jarida#11), and no one acts on the Subscription.
 
 ## Example dialogue
 
