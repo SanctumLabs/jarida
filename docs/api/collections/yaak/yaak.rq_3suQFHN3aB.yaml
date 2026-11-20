@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_3suQFHN3aB
 createdAt: 2026-11-14T14:04:47.859597
-updatedAt: 2026-11-14T14:05:55.914947
+updatedAt: 2026-11-20T07:40:04.439070
 workspaceId: wk_HyRHACDA3C
 folderId: fl_gcGuxVcBXy
 authentication: {}
@@ -21,7 +21,7 @@ headers:
   id: XVIkRQzuB4
 method: POST
 name: Invite Admin
-sortPriority: 0.002
+sortPriority: 3000.0
 url: ${[ ADMIN_BASE_URL ]}/accounts
 urlParameters: []
 settingSendCookies:

@@ -1,0 +1,36 @@
+type: folder
+model: folder
+id: fl_UGtT8U3has
+createdAt: 2026-11-20T07:31:56.249933
+updatedAt: 2026-11-20T07:38:53.133397
+workspaceId: wk_HyRHACDA3C
+folderId: null
+authentication:
+  disabled: false
+  token: ${[ secure(value='YENC_eUE0azNuQwHgNQSPgUz2cCTCqe2e/+ZtGGneZCzqNLwPM8eqkoJ1UwdYnxYTJArNcXkVYPxu2ewadhFT6Aad5Fqu9G3amJI0gidVuCxcdu1lZPSO6+OBVPT0lxdRYCyNuxgJQIowl8F9cIKpi3tsCPkp9B7R9rj4lALFtec5uPBUTUs7FgU0h0is2IGpgk5pUz6nUTA92rwsALLdGe8sJq+cJM4UXOuk4VfHNgdZ7oyQdB3Rptg=') ]}
+authenticationType: bearer
+description: Newsletter API Collection
+headers: []
+name: Newsletters
+sortPriority: 1000.0
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingRequestMessageSize:
+  enabled: false
+  value: 67108864
+settingHttpVersion:
+  enabled: false
+  value: auto

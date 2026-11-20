@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_gbcBgwCXyy
 createdAt: 2026-11-14T14:08:22.753601
-updatedAt: 2026-11-14T14:09:54.491894
+updatedAt: 2026-11-20T07:40:04.439662
 workspaceId: wk_HyRHACDA3C
 folderId: fl_gcGuxVcBXy
 authentication: {}
@@ -18,7 +18,7 @@ headers:
   id: XVIkRQzuB4
 method: POST
 name: Resend Admin Invite
-sortPriority: 0.003
+sortPriority: 4000.0
 url: ${[ ADMIN_BASE_URL ]}/accounts/${[ response.body.path(request='rq_3suQFHN3aB', behavior='always', ttl='0', result='first', join=', ', path='$.data.id') ]}/invite
 urlParameters: []
 settingSendCookies:

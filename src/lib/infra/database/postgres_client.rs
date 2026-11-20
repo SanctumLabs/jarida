@@ -19,7 +19,6 @@ pub trait HealthCheckPort: Send + Sync + Clone + 'static {
 #[derive(Debug, Clone)]
 pub struct PostgresClient {
     pool: PgPool,
-    // executor: &'a mut PgConnection,
 }
 
 impl PostgresClient {

@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_AMchJGgK27
 createdAt: 2026-10-18T10:13:38.072427
-updatedAt: 2026-10-18T10:13:45.199779
+updatedAt: 2026-11-20T07:32:15.473489
 workspaceId: wk_HyRHACDA3C
 folderId: null
 authentication: {}
@@ -13,7 +13,7 @@ description: ''
 headers: []
 method: GET
 name: Liveness
-sortPriority: -1792306842583.999
+sortPriority: 6000.0
 url: ${[ BASE_URL ]}/liveness
 urlParameters: []
 settingSendCookies:

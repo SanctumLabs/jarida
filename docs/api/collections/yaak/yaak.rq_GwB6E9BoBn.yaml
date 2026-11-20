@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_GwB6E9BoBn
 createdAt: 2026-11-14T13:38:33.175800
-updatedAt: 2026-11-14T14:04:15.644157
+updatedAt: 2026-11-20T07:40:04.438601
 workspaceId: wk_HyRHACDA3C
 folderId: fl_gcGuxVcBXy
 authentication: {}
@@ -18,7 +18,7 @@ headers:
   id: XVIkRQzuB4
 method: GET
 name: List Accounts
-sortPriority: 0.001
+sortPriority: 2000.0
 url: ${[ ADMIN_BASE_URL ]}/accounts
 urlParameters: []
 settingSendCookies:

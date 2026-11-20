@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_qNXdEcawuC
 createdAt: 2026-11-14T14:12:25.550886
-updatedAt: 2026-11-16T04:03:45.709074
+updatedAt: 2026-11-20T07:40:04.440293
 workspaceId: wk_HyRHACDA3C
 folderId: fl_gcGuxVcBXy
 authentication: {}
@@ -18,7 +18,7 @@ headers:
   id: XVIkRQzuB4
 method: DELETE
 name: Delete Admin Account
-sortPriority: 0.005
+sortPriority: 6000.0
 url: ${[ ADMIN_BASE_URL ]}/accounts/6bc406de-9224-4c75-8cd5-13ba300d0280
 urlParameters: []
 settingSendCookies:

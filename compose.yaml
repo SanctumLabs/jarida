@@ -104,7 +104,7 @@ services:
     container_name: jarida-minio
     hostname: minio
     profiles:
-      - database
+      - storage
     command: server /data --console-address ":9001"
     environment:
       # Development only; never reuse these credentials outside local development.
@@ -126,7 +126,7 @@ services:
     image: minio/mc:RELEASE.2025-02-21T16-00-46Z
     container_name: jarida-minio-init
     profiles:
-      - database
+      - storage
     depends_on:
       minio:
         condition: service_healthy
@@ -141,6 +141,17 @@ services:
         mc mb --ignore-existing local/jarida-media &&
         mc anonymous set download local/jarida-media
     restart: "no"
+
+  # Reference: https://ministack.org
+  # This is used to emulate AWS environment locally.
+  ministack:
+    image: ministackorg/ministack
+    ports:
+      - "4566:4566"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      MINISTACK_REGION: eu-west-1
 
 volumes:
   postgres_data:
