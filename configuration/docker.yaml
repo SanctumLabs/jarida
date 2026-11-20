@@ -5,6 +5,11 @@ application:
 auth:
   secret_key: "development-only-secret-key-not-for-production-0123456789"
 
+# Development only; never reuse this key outside local development.
+subscriptions:
+  unsubscribe_secret_key: "development-only-unsubscribe-key-not-for-production-0123456789"
+  unsubscribe_url: "http://127.0.0.1:8900/docs/unsubscribe"
+
 database:
   host: postgres
   # Development only: the jarida_app password compose.yaml and init-db.sh provision.

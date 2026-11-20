@@ -1,11 +1,10 @@
 use anyhow::bail;
 use chrono::TimeDelta;
-use reqwest::Url;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
 
-const MIN_SECRET_BYTES: usize = 32;
+use super::validation::{validate_secret, validate_token_url};
 
 /// How Admin sessions and invites behave.
 #[derive(Debug, Deserialize, Clone)]
@@ -36,30 +35,17 @@ pub struct AuthSettings {
 impl AuthSettings {
     /// Returns the signing secret, or an error when it is shorter than 32 bytes.
     pub fn validated_secret(&self) -> anyhow::Result<SecretString> {
-        let secret = self.secret_key.expose_secret();
-        if secret.len() < MIN_SECRET_BYTES {
-            bail!("auth.secret_key must be at least {MIN_SECRET_BYTES} bytes");
-        }
-        Ok(self.secret_key.clone())
+        validate_secret("auth.secret_key", &self.secret_key)
     }
 
     /// Returns `invite_url`, or an error when it is not an absolute `http` or `https` URL, or has
     /// a fragment, which would swallow the token appended after it.
     pub fn validated_invite_url(&self) -> anyhow::Result<String> {
-        const EXPECTED: &str = "auth.invite_url must be an absolute http or https URL";
-        let url = match Url::parse(&self.invite_url) {
-            Ok(url) => url,
-            Err(e) => bail!("{EXPECTED}, such as https://admin.example.com/invite: {e}"),
-        };
-        if !matches!(url.scheme(), "http" | "https") {
-            bail!("{EXPECTED}, not {}", url.scheme());
-        }
-        if url.fragment().is_some() {
-            bail!(
-                "auth.invite_url must not have a fragment: the token is appended as a query parameter"
-            );
-        }
-        Ok(self.invite_url.clone())
+        validate_token_url(
+            "auth.invite_url",
+            &self.invite_url,
+            "https://admin.example.com/invite",
+        )
     }
 
     /// Returns the Access Token lifetime, or an error when it is under a minute: a lifetime of
@@ -75,6 +61,7 @@ impl AuthSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::ExposeSecret;
 
     fn settings_with_secret(secret: &str) -> AuthSettings {
         AuthSettings {

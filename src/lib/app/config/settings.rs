@@ -99,11 +99,54 @@ mod tests {
     }
 
     #[test]
+    fn local_and_docker_carry_the_unsubscribe_settings() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let subscriptions = load(environment).unwrap().subscriptions;
+            assert!(subscriptions.validated_unsubscribe_secret().is_ok());
+            assert_eq!(
+                subscriptions.validated_unsubscribe_url().unwrap(),
+                "http://127.0.0.1:8900/docs/unsubscribe"
+            );
+        }
+    }
+
+    #[test]
+    fn production_refuses_to_load_without_an_unsubscribe_secret() {
+        let error = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("unsubscribe_secret_key"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn production_refuses_to_load_without_a_database_password() {
         let error = configuration_files(&directory(), Environment::Production)
             // The other secrets production takes from APP_ variables, so the database password is
             // the only field missing and the error names it.
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
             .unwrap()
@@ -159,6 +202,11 @@ mod tests {
             .set_override("database.password", "p")
             .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
             .unwrap()
