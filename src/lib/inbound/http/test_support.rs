@@ -123,6 +123,15 @@ macro_rules! unimplemented_unsubscribe_and_removal_operations {
             unimplemented!("this test never unsubscribes")
         }
 
+        $crate::inbound::http::test_support::unimplemented_lookup_removal_and_link_operations!();
+    };
+}
+pub(crate) use unimplemented_unsubscribe_and_removal_operations;
+
+/// The Admin Lookup, Removal and Unsubscribe Link operations of [`SubscriptionServicePort`], each
+/// `unimplemented!()`, for stubs that implement `unsubscribe` themselves.
+macro_rules! unimplemented_lookup_removal_and_link_operations {
+    () => {
         async fn lookup(
             &self,
             _: &crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount,
@@ -156,7 +165,7 @@ macro_rules! unimplemented_unsubscribe_and_removal_operations {
         }
     };
 }
-pub(crate) use unimplemented_unsubscribe_and_removal_operations;
+pub(crate) use unimplemented_lookup_removal_and_link_operations;
 
 /// A [`SubscriptionServicePort`] for tests of other resources: every method is `unimplemented!()`.
 #[derive(Debug, Clone)]
@@ -172,6 +181,65 @@ impl SubscriptionServicePort for UnusedSubscriptionService {
     }
 
     unimplemented_unsubscribe_and_removal_operations!();
+}
+
+/// What [`StubUnsubscribeService`] answers an Unsubscribe with.
+#[derive(Debug, Clone)]
+pub(crate) enum UnsubscribeOutcome {
+    Ends(crate::domain::newsletter::ports::dto::unsubscribe::Unsubscribed),
+    UnknownToken,
+    Fails,
+}
+
+/// A [`SubscriptionServicePort`] whose Unsubscribe answers with a fixed outcome and records each
+/// call (the token's text), so a test can assert that a request never reached the service. Every
+/// other operation is `unimplemented!()`.
+#[derive(Debug, Clone)]
+pub(crate) struct StubUnsubscribeService {
+    outcome: UnsubscribeOutcome,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StubUnsubscribeService {
+    pub fn new(outcome: UnsubscribeOutcome) -> Self {
+        Self {
+            outcome,
+            calls: Default::default(),
+        }
+    }
+
+    /// The text of each token the service was asked to Unsubscribe, in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SubscriptionServicePort for StubUnsubscribeService {
+    async fn subscribe(&self, _: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
+        unimplemented!("this test never subscribes")
+    }
+
+    async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
+        unimplemented!("this test never confirms")
+    }
+
+    async fn unsubscribe(
+        &self,
+        token: &crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken,
+    ) -> Result<
+        crate::domain::newsletter::ports::dto::unsubscribe::Unsubscribed,
+        crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError,
+    > {
+        use crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError;
+        self.calls.lock().unwrap().push(token.as_str().to_string());
+        match &self.outcome {
+            UnsubscribeOutcome::Ends(unsubscribed) => Ok(unsubscribed.clone()),
+            UnsubscribeOutcome::UnknownToken => Err(UnsubscribeError::UnknownToken),
+            UnsubscribeOutcome::Fails => Err(anyhow::anyhow!(STUB_CAUSE).into()),
+        }
+    }
+
+    unimplemented_lookup_removal_and_link_operations!();
 }
 
 /// The admin operations of [`NewsletterServicePort`], each `unimplemented!()`, for the services
