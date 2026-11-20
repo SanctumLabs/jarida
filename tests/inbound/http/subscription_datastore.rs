@@ -1314,8 +1314,25 @@ async fn the_database_refuses_an_ended_status_without_ended_at() {
     assert_err!(update("expired", "NULL").await);
     assert_eq!(status_of(&db, &pending).await, "pending");
 
-    assert_ok!(update("removed", "now()").await);
+    // The owner writes outside the app, so the successful update names its actor like a
+    // migration does, and leaves no unmatched change.
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT set_config('jarida.actor', 'migration:test-ended-status', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to tag the transaction with its actor.");
+    sqlx::query("UPDATE subscriptions SET status = 'removed', ended_at = now() WHERE id = $1")
+        .bind(pending.id().as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to end the subscription.");
+    tx.commit().await.expect("Failed to commit.");
     assert_eq!(status_of(&db, &pending).await, "removed");
+    assert_no_unmatched_changes(&db).await;
 }
 
 /// The latest Subscription by email is the newest by Subscribed At whatever its status, and only
@@ -1393,4 +1410,5 @@ async fn latest_by_email_picks_the_newest_subscription() {
             .unwrap()
             .is_none()
     );
+    assert_no_unmatched_changes(&db).await;
 }

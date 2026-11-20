@@ -612,21 +612,25 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                 subscription.id().as_uuid()
             )
         })?;
-        if stored.as_deref() == Some(subscription.status().as_str()) {
+        let Some(stored) = stored else {
+            return Err(
+                anyhow!("subscription {} is not saved", subscription.id().as_uuid()).into(),
+            );
+        };
+        if stored == subscription.status().as_str() {
             tracing::debug!("the subscription already has that status");
             return Ok(());
         }
         // An Unsubscribe, Removal or purge committed first. Answering Ok here would tell the
         // Subscriber their Subscription is Confirmed. Returning drops `tx`.
-        if let Some(stored) = stored.as_deref()
-            && SubscriptionStatus::try_from(stored)
-                .with_context(|| {
-                    format!(
-                        "subscription {} is stored with an invalid status",
-                        subscription.id().as_uuid()
-                    )
-                })?
-                .is_ended()
+        if SubscriptionStatus::try_from(stored.as_str())
+            .with_context(|| {
+                format!(
+                    "subscription {} is stored with an invalid status",
+                    subscription.id().as_uuid()
+                )
+            })?
+            .is_ended()
         {
             tracing::debug!("the subscription has ended");
             return Err(ConfirmError::Ended);
@@ -647,9 +651,12 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
                 subscription.id().as_uuid()
             )
         })?;
-        if updated.rows_affected() == 0 {
-            tracing::debug!("the subscription was no longer pending");
-            return Ok(());
+        if updated.rows_affected() != 1 {
+            return Err(anyhow!(
+                "subscription {} changed while locked",
+                subscription.id().as_uuid()
+            )
+            .into());
         }
 
         tx.commit()
