@@ -2,7 +2,7 @@ use crate::domain::newsletter::values::removal_reason::{RemovalReason, RemovalRe
 use serde::Deserialize;
 use thiserror::Error;
 
-/// The body of a Removal: `{ "reason": "..." }`, where the reason is optional.
+/// The body of a Removal: `{ "reason": "..." }`, where the reason is optional and a blank one counts as none.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct RemoveSubscriptionRequestDto {
     #[serde(default)]
@@ -31,6 +31,12 @@ impl RemoveSubscriptionRequestDto {
     pub fn try_into_domain(
         &self,
     ) -> Result<Option<RemovalReason>, ParseRemoveSubscriptionHttpRequestError> {
-        Ok(self.reason.as_deref().map(RemovalReason::new).transpose()?)
+        // A blank reason, like an empty form field, is no reason.
+        Ok(self
+            .reason
+            .as_deref()
+            .filter(|reason| !reason.trim().is_empty())
+            .map(RemovalReason::new)
+            .transpose()?)
     }
 }

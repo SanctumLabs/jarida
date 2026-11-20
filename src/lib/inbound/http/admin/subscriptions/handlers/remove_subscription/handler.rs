@@ -152,7 +152,13 @@ mod tests {
         let subscription = removed();
         let id = subscription.subscription_id.as_uuid();
         let newsletter = uuid::Uuid::new_v4();
-        for body in [None, Some("{}"), Some(r#"{"reason":null}"#)] {
+        for body in [
+            None,
+            Some("{}"),
+            Some(r#"{"reason":null}"#),
+            Some(r#"{"reason":""}"#),
+            Some(r#"{"reason":"   \t "}"#),
+        ] {
             let service = StubAdminSubscriptionService::new(AdminSubscriptionOutcome::Shows(
                 subscription.clone(),
             ));
