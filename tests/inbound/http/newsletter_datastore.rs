@@ -1472,61 +1472,10 @@ async fn a_purged_newsletters_subscriber_can_subscribe_to_a_new_newsletter_with_
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
-/// Starts purging `newsletter` on the owner pool the way the datastore does (its Audit Event first,
-/// then the Newsletter's row locked `FOR NO KEY UPDATE`, its live Subscriptions closed, and the
-/// row updated) and leaves the transaction open.
-async fn begin_purge(
-    db: &TestDb,
-    by: AccountId,
-    newsletter: &Newsletter,
-) -> Transaction<'static, Postgres> {
-    let id = newsletter.id().as_uuid();
-    let mut tx = db
-        .pool()
-        .begin()
-        .await
-        .expect("Failed to start a transaction.");
-    sqlx::query("SELECT set_config('jarida.actor', 'account:' || $1::text, true)")
-        .bind(by.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .expect("Failed to tag the transaction with its actor.");
-    sqlx::query("SELECT id FROM newsletters WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .expect("Failed to lock the newsletter.");
-    sqlx::query(
-        "INSERT INTO audit_events \
-            (id, occurred_at, actor_kind, actor_account_id, action, resource_type, resource_id, \
-             details) \
-         VALUES ($1, now(), 'account', $2, 'newsletter.purged', 'newsletter', $3::text, \
-                 '{\"closed_subscriptions\": \"1\"}')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(by.as_uuid())
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .expect("Failed to record the audit event.");
-    sqlx::query(
-        "UPDATE subscriptions SET status = 'closed', ended_at = now() \
-         WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await
-    .expect("Failed to close the subscriptions.");
-    sqlx::query("UPDATE newsletters SET status = 'purged', updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .expect("Failed to purge the newsletter.");
-    tx
-}
-
-/// An Unsubscribe that reached the Newsletter while a purge was in flight waits for it, then finds
-/// the Subscription Closed: it ends once, as `closed`, and records no `subscription.unsubscribed`.
+/// An Unsubscribe that reaches the Newsletter while a real purge is in flight waits for it, then
+/// finds the Subscription Closed: it ends once, as `closed`, and records no
+/// `subscription.unsubscribed`. A blocker holds the Subscription's row so the claim stops inside
+/// purge, holding the Newsletter's lock.
 #[tokio::test]
 async fn an_unsubscribe_racing_a_purge_ends_once() {
     let db = spawn_db().await;
@@ -1536,19 +1485,34 @@ async fn an_unsubscribe_racing_a_purge_ends_once() {
     assert_ok!(insert(&store, by, &old).await);
     let pending = subscribe(&db, &reader("reader@example.com"), &old).await;
     delete_long_ago(&store, by, &mut old).await;
-    let purging = begin_purge(&db, by, &old).await;
+
+    let mut blocker = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT id FROM subscriptions WHERE id = $1 FOR UPDATE")
+        .bind(pending.id().as_uuid())
+        .execute(&mut *blocker)
+        .await
+        .expect("Failed to lock the subscription.");
+
+    let claimer = draft(by, "weekly RUST");
+    let claim = tokio::spawn({
+        let store = store.clone();
+        let claimer = claimer.clone();
+        async move { insert(&store, by, &claimer).await }
+    });
+    wait_until_blocked(&db, "FROM subscriptions", &claim).await;
 
     let mut unsubscribing = pending.clone();
     unsubscribing
         .end(SubscriptionStatus::Unsubscribed, Utc::now())
         .unwrap();
     let ending = tokio::spawn({
-        let db_settings = db.db_settings();
+        let store = subscription_store(&db);
         let unsubscribing = unsubscribing.clone();
         async move {
-            let store = SubscriptionDatastore::new(
-                PostgresClient::new(&db_settings).expect("Failed to build a client"),
-            );
             store
                 .end_subscription(
                     &unsubscribing,
@@ -1563,12 +1527,17 @@ async fn an_unsubscribe_racing_a_purge_ends_once() {
     });
     wait_until_blocked(&db, "FROM newsletters WHERE id = $1 FOR", &ending).await;
 
-    purging.commit().await.expect("Failed to commit the purge.");
+    blocker
+        .rollback()
+        .await
+        .expect("Failed to release the lock.");
 
+    assert_ok!(claim.await.expect("the claim task panicked"));
     assert_matches!(
         ending.await.expect("the ending task panicked"),
         Ok(EndOutcome::AlreadyEnded(SubscriptionStatus::Closed, _))
     );
+    assert_eq!(status_of(&db.pool(), &old).await, "purged");
     assert_eq!(subscription_state(&db, &pending).await.0, "closed");
     assert_eq!(
         count(
@@ -1578,5 +1547,13 @@ async fn an_unsubscribe_racing_a_purge_ends_once() {
         .await,
         0
     );
+    let details: String = sqlx::query_scalar(
+        "SELECT details::text FROM audit_events WHERE action = 'newsletter.purged'",
+    )
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(details["closed_subscriptions"], "1");
     assert_no_unmatched_changes(&db.pool()).await;
 }
