@@ -7,8 +7,17 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Signs Unsubscribe Tokens with HMAC-SHA256 over the Subscription id, written as lowercase
-/// hexadecimal, which is URL-safe.
+/// Domain-separation label the MAC input starts with, so a MAC made for another purpose under the
+/// same key never verifies as an Unsubscribe Token. Changing it invalidates every unsubscribe
+/// link already sent.
+const MAC_LABEL: &[u8] = b"jarida.unsubscribe.v1\0";
+
+/// A SHA-256 MAC in hexadecimal.
+const MAC_HEX_LEN: usize = 64;
+
+/// Signs Unsubscribe Tokens with HMAC-SHA256 over [`MAC_LABEL`] followed by the Subscription id
+/// bytes. The MAC is written as 64 lowercase hexadecimal characters, which is URL-safe, and no
+/// other spelling of it verifies.
 #[derive(Clone)]
 pub struct HmacUnsubscribeTokens {
     secret: SecretString,
@@ -33,6 +42,7 @@ impl HmacUnsubscribeTokens {
         let mut mac =
             <HmacSha256 as KeyInit>::new_from_slice(self.secret.expose_secret().as_bytes())
                 .expect("HMAC accepts keys of any length");
+        mac.update(MAC_LABEL);
         mac.update(subscription_id.as_uuid().as_bytes());
         mac
     }
@@ -47,7 +57,12 @@ impl UnsubscribeTokensPort for HmacUnsubscribeTokens {
     }
 
     fn verify(&self, token: &UnsubscribeToken) -> bool {
-        let Some(tag) = decode_hex(token.mac()) else {
+        let hex = token.mac();
+        if hex.len() != MAC_HEX_LEN || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return false;
+        }
+        let Some(tag) = decode_hex(hex) else {
             return false;
         };
         self.mac_for(&token.subscription_id())
@@ -105,10 +120,39 @@ mod tests {
         let longer = UnsubscribeToken::from_parts(id, &format!("{mac}00")).unwrap();
         let not_hex = UnsubscribeToken::from_parts(id, "zz").unwrap();
         let empty_tag_like = UnsubscribeToken::from_parts(id, "00").unwrap();
+        let uppercase = UnsubscribeToken::from_parts(id, &mac.to_uppercase()).unwrap();
 
-        for forged in [moved, truncated, extended, longer, not_hex, empty_tag_like] {
+        assert_eq!(mac.len(), 64);
+        assert_ne!(mac, mac.to_uppercase(), "the MAC must contain a letter");
+        for forged in [
+            moved,
+            truncated,
+            extended,
+            longer,
+            not_hex,
+            empty_tag_like,
+            uppercase,
+        ] {
             assert!(!tokens.verify(&forged), "{forged:?}");
         }
+    }
+
+    #[test]
+    fn a_mac_over_the_bare_id_without_the_label_does_not_verify() {
+        let tokens = tokens(&key());
+        let id = SubscriptionId::new();
+        let mut bare = <HmacSha256 as KeyInit>::new_from_slice(key().as_bytes()).unwrap();
+        bare.update(id.as_uuid().as_bytes());
+        let mac: String = bare
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        let unlabelled = UnsubscribeToken::from_parts(id, &mac).unwrap();
+
+        assert!(!tokens.verify(&unlabelled));
     }
 
     #[test]
