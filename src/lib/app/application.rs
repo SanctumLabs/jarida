@@ -21,6 +21,7 @@ use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
+use crate::outbound::tokens::hmac_unsubscribe_tokens::HmacUnsubscribeTokens;
 use actix_web::{App, HttpServer, dev::Server, web};
 use chrono::TimeDelta;
 use secrecy::ExposeSecret;
@@ -101,10 +102,22 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
             .confirmation_request_period_minutes,
     )
     .map_err(std::io::Error::other)?;
+    let unsubscribe_tokens = HmacUnsubscribeTokens::new(
+        configuration
+            .subscriptions
+            .validated_unsubscribe_secret()
+            .map_err(std::io::Error::other)?,
+    );
+    let unsubscribe_url = configuration
+        .subscriptions
+        .validated_unsubscribe_url()
+        .map_err(std::io::Error::other)?;
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
         email_sender.clone(),
+        unsubscribe_tokens,
+        unsubscribe_url,
         confirmation_window,
         confirmation_request_limit,
     ));

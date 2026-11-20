@@ -62,7 +62,10 @@ mod tests {
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
-    use crate::inbound::http::test_support::{UnusedAccessService, UnusedNewsletterService};
+    use crate::inbound::http::test_support::{
+        UnusedAccessService, UnusedNewsletterService,
+        unimplemented_unsubscribe_and_removal_operations,
+    };
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::{TimeDelta, Utc};
@@ -110,6 +113,8 @@ mod tests {
         async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
             unimplemented!("the subscribe handler never confirms")
         }
+
+        unimplemented_unsubscribe_and_removal_operations!();
     }
 
     const NEWSLETTER_ID: &str = "6f1c3d1e-8a4b-4c55-9a0e-3b1f2c4d5e6f";

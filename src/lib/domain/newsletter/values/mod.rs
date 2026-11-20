@@ -9,6 +9,7 @@ pub mod image_size;
 pub mod newsletter_name;
 pub mod newsletter_status;
 pub mod object_key;
+pub mod removal_reason;
 pub mod restore_window;
 pub mod safe_string;
 pub mod slug;

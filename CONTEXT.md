@@ -148,6 +148,10 @@ _Avoid_: cancel, opt out, delete
 An Admin ending a Subscription. The Subscriber did not necessarily ask for it.
 _Avoid_: ban, delete, unsubscribe (when an Admin did it)
 
+**Removal Reason**:
+What an Admin may say about why they made a Removal: up to 500 characters. It is kept in the Audit Event only and never shown to the Subscriber.
+_Avoid_: note, comment, ban reason
+
 **Admin Lookup**:
 An Admin finding a Subscriber's latest Subscription to a Newsletter by Email Address, whatever its status, so they can see whether it has Ended before a Removal.
 _Avoid_: search, find subscriber
@@ -191,7 +195,7 @@ One login. It lasts as long as its chain of refresh tokens. Logging out ends a S
 _Avoid_: connection, token
 
 **Actor**:
-Who performed an action: an Account, the CLI, or a Subscriber acting through Subscribe or Confirm.
+Who performed an action: an Account, the CLI, or a Subscriber acting through Subscribe, Confirm or Unsubscribe.
 _Avoid_: user, caller
 
 **Audit Event**:

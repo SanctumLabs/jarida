@@ -109,6 +109,55 @@ macro_rules! unused_admin_service {
 }
 pub(crate) use unused_admin_service;
 
+/// The Unsubscribe, Admin Lookup and Removal operations of [`SubscriptionServicePort`], each
+/// `unimplemented!()`, for the stub services of handlers that never call them.
+macro_rules! unimplemented_unsubscribe_and_removal_operations {
+    () => {
+        async fn unsubscribe(
+            &self,
+            _: &crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken,
+        ) -> Result<
+            crate::domain::newsletter::ports::dto::unsubscribe::Unsubscribed,
+            crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError,
+        > {
+            unimplemented!("this test never unsubscribes")
+        }
+
+        async fn lookup(
+            &self,
+            _: &crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount,
+            _: &crate::domain::newsletter::entities::id::NewsletterId,
+            _: &crate::domain::newsletter::values::email::EmailAddress,
+        ) -> Result<
+            crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription,
+            crate::domain::newsletter::ports::dto::admin_subscription::LookupError,
+        > {
+            unimplemented!("this test never looks up a subscription")
+        }
+
+        async fn remove(
+            &self,
+            _: &crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount,
+            _: &crate::domain::newsletter::entities::id::NewsletterId,
+            _: &crate::domain::newsletter::entities::id::SubscriptionId,
+            _: Option<crate::domain::newsletter::values::removal_reason::RemovalReason>,
+        ) -> Result<
+            crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription,
+            crate::domain::newsletter::ports::dto::admin_subscription::RemoveError,
+        > {
+            unimplemented!("this test never removes a subscription")
+        }
+
+        fn unsubscribe_link(
+            &self,
+            _: &crate::domain::newsletter::entities::subscription::Subscription,
+        ) -> String {
+            unimplemented!("this test never builds an unsubscribe link")
+        }
+    };
+}
+pub(crate) use unimplemented_unsubscribe_and_removal_operations;
+
 /// A [`SubscriptionServicePort`] for tests of other resources: every method is `unimplemented!()`.
 #[derive(Debug, Clone)]
 pub(crate) struct UnusedSubscriptionService;
@@ -121,6 +170,8 @@ impl SubscriptionServicePort for UnusedSubscriptionService {
     async fn confirm(&self, _: &ConfirmRequest) -> Result<Subscription, ConfirmError> {
         unimplemented!("this test never confirms")
     }
+
+    unimplemented_unsubscribe_and_removal_operations!();
 }
 
 /// The admin operations of [`NewsletterServicePort`], each `unimplemented!()`, for the services

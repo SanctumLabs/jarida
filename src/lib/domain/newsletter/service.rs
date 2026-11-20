@@ -3,54 +3,136 @@ Module `service` provides the canonical implementation of the [SubscriptionServi
 subscription-domain logic is defined here.
 */
 
+use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::{
     ConfirmRefused, Subscription, SubscriptionExpired,
 };
+use crate::domain::newsletter::ports::dto::admin_subscription::{
+    AdminSubscription, LookupError, RemoveError,
+};
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
+use crate::domain::newsletter::ports::dto::unsubscribe::{UnsubscribeError, Unsubscribed};
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
-use crate::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
+use crate::domain::newsletter::ports::subscription_datastore::{
+    EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
+};
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::domain::newsletter::ports::unsubscribe_tokens::UnsubscribeTokensPort;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::removal_reason::RemovalReason;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
 use anyhow::{Context, anyhow};
 use chrono::Utc;
 
 /// Canonical implementation of the [SubscriptionServicePort] port, through which the newsletter
 /// domain is consumed.
 #[derive(Debug, Clone)]
-pub struct SubscriptionService<D, E>
+pub struct SubscriptionService<D, E, T>
 where
     D: SubscriptionDatastorePort,
     E: EmailSenderPort,
+    T: UnsubscribeTokensPort,
 {
     datastore: D,
     email_sender: E,
+    unsubscribe_tokens: T,
+    /// Where an Unsubscribe link points; its Unsubscribe Token is appended as `?token=`.
+    unsubscribe_url: String,
     confirmation_window: ConfirmationWindow,
     confirmation_request_limit: ConfirmationRequestLimit,
 }
 
-impl<D, E> SubscriptionService<D, E>
+fn may_manage_newsletters(caller: &AuthenticatedAccount) -> bool {
+    caller.account.role().can_manage_newsletters()
+}
+
+impl<D, E, T> SubscriptionService<D, E, T>
 where
     D: SubscriptionDatastorePort,
     E: EmailSenderPort,
+    T: UnsubscribeTokensPort,
 {
     pub fn new(
         datastore: D,
         email_sender: E,
+        unsubscribe_tokens: T,
+        unsubscribe_url: String,
         confirmation_window: ConfirmationWindow,
         confirmation_request_limit: ConfirmationRequestLimit,
     ) -> Self {
         Self {
             datastore,
             email_sender,
+            unsubscribe_tokens,
+            unsubscribe_url,
             confirmation_window,
             confirmation_request_limit,
+        }
+    }
+
+    /// The Newsletter `id` as admin operations see it: `None` if it does not exist or was
+    /// purged, whatever else its status.
+    async fn find_newsletter_for_admins(
+        &self,
+        id: &NewsletterId,
+    ) -> Result<Option<NewsletterSummary>, anyhow::Error> {
+        Ok(self
+            .datastore
+            .find_newsletter(id)
+            .await?
+            .filter(|newsletter| !newsletter.purged))
+    }
+
+    /// End `subscription` with `ending`, which must be Unsubscribed or Removed, storing `event`
+    /// with it, and return the Subscription as it is afterwards.
+    ///
+    /// A Subscription that has already Ended is returned as it is, with nothing written. If one
+    /// ends concurrently after it was read, the datastore answers with the stored ending, which
+    /// is final, so it is returned without retrying.
+    async fn end(
+        &self,
+        mut subscription: Subscription,
+        ending: SubscriptionStatus,
+        event: AuditEvent,
+    ) -> Result<Subscription, anyhow::Error> {
+        if subscription.status().is_ended() {
+            tracing::info!(status = %subscription.status(), "the subscription has already ended");
+            return Ok(subscription);
+        }
+        // Not Ended, and `ending` is an ending status, so `end` cannot refuse here.
+        subscription.end(ending, Utc::now()).map_err(|_| {
+            anyhow!(
+                "subscription {} could not be ended as {ending}",
+                subscription.id().as_uuid()
+            )
+        })?;
+        match self
+            .datastore
+            .end_subscription(&subscription, &event)
+            .await?
+        {
+            EndOutcome::Ended => Ok(subscription),
+            EndOutcome::AlreadyEnded(status, ended_at) => {
+                tracing::info!(%status, "the subscription ended concurrently");
+                Ok(Subscription::restore(
+                    *subscription.id(),
+                    subscription.subscriber().clone(),
+                    *subscription.newsletter_id(),
+                    status,
+                    *subscription.subscribed_at(),
+                    *subscription.confirmation_requested_at(),
+                    Some(ended_at),
+                ))
+            }
         }
     }
 
@@ -184,10 +266,11 @@ where
     }
 }
 
-impl<D, E> SubscriptionServicePort for SubscriptionService<D, E>
+impl<D, E, T> SubscriptionServicePort for SubscriptionService<D, E, T>
 where
     D: SubscriptionDatastorePort,
     E: EmailSenderPort,
+    T: UnsubscribeTokensPort,
 {
     /// A Confirmation Request and its [ConfirmationToken] are persisted before the request is
     /// sent and the Pending [Subscription] is returned.
@@ -271,32 +354,176 @@ where
 
         Ok(subscription)
     }
+
+    /// # Errors
+    ///
+    /// - [UnsubscribeError::UnknownToken] if the token does not verify, or names no
+    ///   Subscription. Nothing is written.
+    /// - [UnsubscribeError::Unknown] if the store fails, or the Subscription's Newsletter is
+    ///   missing.
+    #[tracing::instrument(name = "Unsubscribe", skip_all)]
+    async fn unsubscribe(
+        &self,
+        token: &UnsubscribeToken,
+    ) -> Result<Unsubscribed, UnsubscribeError> {
+        if !self.unsubscribe_tokens.verify(token) {
+            tracing::info!("the unsubscribe token does not verify");
+            return Err(UnsubscribeError::UnknownToken);
+        }
+        let subscription = self
+            .datastore
+            .find_subscription(&token.subscription_id())
+            .await?
+            .ok_or(UnsubscribeError::UnknownToken)?;
+
+        // Any Newsletter status will do: a Subscriber who leaves a Deleted Newsletter must not
+        // come back with it on a Restore.
+        let newsletter = self
+            .datastore
+            .find_newsletter(subscription.newsletter_id())
+            .await?
+            .ok_or_else(|| {
+                anyhow!(
+                    "subscription {} is to newsletter {}, which does not exist",
+                    subscription.id().as_uuid(),
+                    subscription.newsletter_id().as_uuid()
+                )
+            })?;
+
+        let event = Self::event(&subscription, AuditAction::SubscriptionUnsubscribed);
+        let ended = self
+            .end(subscription, SubscriptionStatus::Unsubscribed, event)
+            .await?;
+
+        Ok(Unsubscribed {
+            newsletter_id: newsletter.id,
+            newsletter_name: newsletter.name,
+            status: ended.status(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// - [LookupError::Forbidden] if the caller may not manage Newsletters.
+    /// - [LookupError::NotFound] if the Newsletter is unknown or purged, or the Subscriber with
+    ///   `email` has no Subscription to it.
+    #[tracing::instrument(name = "Look up a subscription", skip_all)]
+    async fn lookup(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        email: &EmailAddress,
+    ) -> Result<AdminSubscription, LookupError> {
+        if !may_manage_newsletters(caller) {
+            return Err(LookupError::Forbidden);
+        }
+        self.find_newsletter_for_admins(newsletter_id)
+            .await?
+            .ok_or(LookupError::NotFound)?;
+        let latest = self
+            .datastore
+            .find_latest_subscription_by_email(newsletter_id, email)
+            .await?
+            .ok_or(LookupError::NotFound)?;
+
+        Ok(AdminSubscription::of(
+            &latest,
+            &Utc::now(),
+            &self.confirmation_window,
+        ))
+    }
+
+    /// # Errors
+    ///
+    /// - [RemoveError::Forbidden] if the caller may not manage Newsletters.
+    /// - [RemoveError::NotFound] if the Newsletter is unknown or purged, or the Subscription is
+    ///   unknown or to another Newsletter. Nothing is written.
+    #[tracing::instrument(
+        name = "Remove a subscription",
+        skip_all,
+        fields(subscription_id = %subscription_id.as_uuid())
+    )]
+    async fn remove(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        subscription_id: &SubscriptionId,
+        reason: Option<RemovalReason>,
+    ) -> Result<AdminSubscription, RemoveError> {
+        if !may_manage_newsletters(caller) {
+            return Err(RemoveError::Forbidden);
+        }
+        self.find_newsletter_for_admins(newsletter_id)
+            .await?
+            .ok_or(RemoveError::NotFound)?;
+        let subscription = self
+            .datastore
+            .find_subscription(subscription_id)
+            .await?
+            .filter(|subscription| subscription.newsletter_id() == newsletter_id)
+            .ok_or(RemoveError::NotFound)?;
+
+        let mut event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::SubscriptionRemoved,
+            Resource::subscription(subscription.id()),
+        );
+        if let Some(reason) = reason {
+            event = event.with_detail("reason", reason.as_ref());
+        }
+        let ended = self
+            .end(subscription, SubscriptionStatus::Removed, event)
+            .await?;
+
+        Ok(AdminSubscription::of(
+            &ended,
+            &Utc::now(),
+            &self.confirmation_window,
+        ))
+    }
+
+    fn unsubscribe_link(&self, subscription: &Subscription) -> String {
+        let token = self.unsubscribe_tokens.issue(subscription.id());
+        format!("{}?token={}", self.unsubscribe_url, token.as_str())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::SubscriptionService;
+    use crate::domain::access::entities::account::Account;
+    use crate::domain::access::entities::id::SessionId;
+    use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+    use crate::domain::access::values::{AccountStatus, Role};
     use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
     use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::ports::dto::admin_subscription::{
+        AdminSubscriptionStatus, LookupError, RemoveError,
+    };
     use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
     use crate::domain::newsletter::ports::dto::subscribe_request::{
         SubscribeError, SubscribeRequest,
     };
+    use crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError;
     use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
     use crate::domain::newsletter::ports::subscription_datastore::{
-        NewsletterSummary, SubscriptionDatastorePort,
+        EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
     };
     use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+    use crate::domain::newsletter::ports::unsubscribe_tokens::UnsubscribeTokensPort;
     use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
     use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::newsletter::values::removal_reason::RemovalReason;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+    use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
+    use crate::domain::shared::ids::AccountId;
     use anyhow::anyhow;
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_matches, assert_ok};
@@ -318,6 +545,9 @@ mod tests {
         status_updates: Arc<AtomicUsize>,
         /// The Audit Event of every write that succeeded, oldest first.
         events: Arc<Mutex<Vec<AuditEvent>>>,
+        /// An ending that a concurrent request commits just before the next
+        /// [SubscriptionDatastorePort::end_subscription] takes its lock.
+        concurrent_ending: Arc<Mutex<Option<SubscriptionStatus>>>,
     }
 
     impl InMemorySubscriptionDatastore {
@@ -330,9 +560,30 @@ mod tests {
                     id,
                     name: NewsletterName::new(name).unwrap(),
                     status,
+                    purged: false,
                 },
             );
             id
+        }
+
+        /// Purges the Newsletter `id`, Closing its Pending and Confirmed Subscriptions, as the
+        /// Postgres purge does.
+        fn purge_newsletter(&self, id: &NewsletterId) {
+            let mut newsletters = self.newsletters.lock().unwrap();
+            let newsletter = newsletters.get_mut(id).unwrap();
+            newsletter.status = NewsletterStatus::Deleted;
+            newsletter.purged = true;
+            for subscription in self.subscriptions.lock().unwrap().iter_mut() {
+                if subscription.newsletter_id() == id {
+                    let _ = subscription.end(SubscriptionStatus::Closed, Utc::now());
+                }
+            }
+        }
+
+        /// Makes a concurrent request end the Subscription with `status` between the service's
+        /// read and its next [SubscriptionDatastorePort::end_subscription].
+        fn end_concurrently_before_next_write(&self, status: SubscriptionStatus) {
+            *self.concurrent_ending.lock().unwrap() = Some(status);
         }
 
         fn set_newsletter_status(&self, id: &NewsletterId, status: NewsletterStatus) {
@@ -615,6 +866,74 @@ mod tests {
             self.status_updates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        async fn find_subscription(
+            &self,
+            id: &SubscriptionId,
+        ) -> Result<Option<Subscription>, anyhow::Error> {
+            Ok(self.saved().into_iter().find(|s| s.id() == id))
+        }
+
+        async fn find_latest_subscription_by_email(
+            &self,
+            newsletter_id: &NewsletterId,
+            email: &EmailAddress,
+        ) -> Result<Option<Subscription>, anyhow::Error> {
+            Ok(self
+                .saved()
+                .into_iter()
+                .filter(|s| s.subscriber().email() == email && s.newsletter_id() == newsletter_id)
+                .max_by_key(|s| (*s.subscribed_at(), *s.id())))
+        }
+
+        /// The single lock stands for the Postgres row locks: the stored status is re-read under
+        /// it, and only a Pending or Confirmed Subscription is written.
+        async fn end_subscription(
+            &self,
+            subscription: &Subscription,
+            event: &AuditEvent,
+        ) -> Result<EndOutcome, anyhow::Error> {
+            let mut subscriptions = self.subscriptions.lock().unwrap();
+            let saved = subscriptions
+                .iter_mut()
+                .find(|s| s.id() == subscription.id())
+                .ok_or_else(|| {
+                    anyhow!("subscription {} is not saved", subscription.id().as_uuid())
+                })?;
+            if let Some(status) = self.concurrent_ending.lock().unwrap().take() {
+                saved.end(status, Utc::now()).unwrap();
+            }
+            if saved.status().is_ended() {
+                let ended_at = *saved.ended_at().unwrap();
+                return Ok(EndOutcome::AlreadyEnded(saved.status(), ended_at));
+            }
+            *saved = Subscription::restore(
+                *saved.id(),
+                saved.subscriber().clone(),
+                *saved.newsletter_id(),
+                subscription.status(),
+                *saved.subscribed_at(),
+                *saved.confirmation_requested_at(),
+                subscription.ended_at().copied(),
+            );
+            self.events.lock().unwrap().push(event.clone());
+            Ok(EndOutcome::Ended)
+        }
+    }
+
+    /// In-memory adapter for [UnsubscribeTokensPort]: a token is genuine when its MAC is
+    /// `signed`, so a test can forge one with any other MAC.
+    #[derive(Debug, Clone, Default)]
+    struct FakeUnsubscribeTokens;
+
+    impl UnsubscribeTokensPort for FakeUnsubscribeTokens {
+        fn issue(&self, subscription_id: &SubscriptionId) -> UnsubscribeToken {
+            UnsubscribeToken::from_parts(*subscription_id, "signed").unwrap()
+        }
+
+        fn verify(&self, token: &UnsubscribeToken) -> bool {
+            token.mac() == "signed"
+        }
     }
 
     /// One Confirmation Request as sent: to whom, naming which Newsletter, with which token.
@@ -671,7 +990,13 @@ mod tests {
         }
     }
 
-    type TestService = SubscriptionService<InMemorySubscriptionDatastore, InMemoryEmailSender>;
+    type TestService = SubscriptionService<
+        InMemorySubscriptionDatastore,
+        InMemoryEmailSender,
+        FakeUnsubscribeTokens,
+    >;
+
+    const UNSUBSCRIBE_URL: &str = "https://example.com/unsubscribe";
 
     /// The service under test, its datastore, and its email sender, with a 24-hour window and
     /// at most 3 Confirmation Requests an hour.
@@ -685,6 +1010,8 @@ mod tests {
         let service = SubscriptionService::new(
             datastore.clone(),
             email_sender.clone(),
+            FakeUnsubscribeTokens,
+            UNSUBSCRIBE_URL.to_string(),
             ConfirmationWindow::from_hours(24).unwrap(),
             ConfirmationRequestLimit::new(3, 60).unwrap(),
         );
@@ -1331,5 +1658,444 @@ mod tests {
             .await;
 
         assert_matches!(second, Err(SubscribeError::Duplicate { .. }));
+    }
+
+    fn admin() -> AuthenticatedAccount {
+        AuthenticatedAccount {
+            account: Account::restore(
+                AccountId::new(),
+                EmailAddress::new("admin@example.com").unwrap(),
+                Role::Admin,
+                AccountStatus::Active,
+            ),
+            session_id: SessionId::new(),
+        }
+    }
+
+    fn email(raw: &str) -> EmailAddress {
+        EmailAddress::new(raw).unwrap()
+    }
+
+    /// The genuine Unsubscribe Token of `subscription`.
+    fn unsubscribe_token(subscription: &Subscription) -> UnsubscribeToken {
+        FakeUnsubscribeTokens.issue(subscription.id())
+    }
+
+    /// Ursula's Subscription to `newsletter`, Confirmed.
+    async fn confirmed_ursula(
+        service: &TestService,
+        email_sender: &InMemoryEmailSender,
+        newsletter: NewsletterId,
+    ) -> Subscription {
+        subscribe_ursula(service, newsletter).await;
+        assert_ok!(confirm(service, &email_sender.last_token()).await)
+    }
+
+    async fn remove(
+        service: &TestService,
+        newsletter: NewsletterId,
+        subscription: &Subscription,
+        reason: Option<&str>,
+    ) -> Result<
+        crate::domain::newsletter::ports::dto::admin_subscription::AdminSubscription,
+        RemoveError,
+    > {
+        service
+            .remove(
+                &admin(),
+                &newsletter,
+                subscription.id(),
+                reason.map(|r| RemovalReason::new(r).unwrap()),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_a_confirmed_subscription_ends_it_with_an_event() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.newsletter_id, newsletter);
+        assert_eq!(unsubscribed.newsletter_name.to_string(), "Weekly Rust");
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+        let saved = &datastore.saved()[0];
+        assert_eq!(saved.status(), SubscriptionStatus::Unsubscribed);
+        assert!(saved.ended_at().is_some());
+        let events = datastore.events();
+        let last = events.last().unwrap();
+        assert_eq!(last.action(), AuditAction::SubscriptionUnsubscribed);
+        assert_eq!(last.action().as_str(), "subscription.unsubscribed");
+        assert_eq!(
+            last.actor(),
+            &Actor::Subscriber(*subscription.subscriber().id())
+        );
+        assert_eq!(last.resource(), &Resource::subscription(subscription.id()));
+    }
+
+    #[tokio::test]
+    async fn an_expired_subscription_can_be_unsubscribed() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        let subscription = subscribe_ursula(&service, newsletter).await;
+        datastore.backdate(25);
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+        assert_eq!(
+            datastore.saved()[0].status(),
+            SubscriptionStatus::Unsubscribed
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_twice_records_one_event() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let token = unsubscribe_token(&subscription);
+        assert_ok!(service.unsubscribe(&token).await);
+        let ended = datastore.saved()[0].clone();
+        let events = datastore.events().len();
+
+        let again = assert_ok!(service.unsubscribe(&token).await);
+
+        assert_eq!(again.status, SubscriptionStatus::Unsubscribed);
+        assert_eq!(datastore.saved(), vec![ended]);
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_a_removed_subscription_reports_removed() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        assert_ok!(remove(&service, newsletter, &subscription, None).await);
+        let events = datastore.events().len();
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Removed);
+        assert_eq!(datastore.saved()[0].status(), SubscriptionStatus::Removed);
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn a_bad_token_is_unknown() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        let subscription = subscribe_ursula(&service, newsletter).await;
+        let forged = UnsubscribeToken::from_parts(*subscription.id(), "forged").unwrap();
+        let of_no_subscription = FakeUnsubscribeTokens.issue(&SubscriptionId::new());
+
+        for token in [forged, of_no_subscription] {
+            let refused = service.unsubscribe(&token).await;
+
+            assert_matches!(refused, Err(UnsubscribeError::UnknownToken));
+        }
+        assert_eq!(datastore.saved()[0].status(), SubscriptionStatus::Pending);
+        assert_eq!(datastore.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_is_allowed_from_a_deleted_newsletter() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+    }
+
+    #[tokio::test]
+    async fn confirming_an_unsubscribed_subscription_is_ended() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = subscribe_ursula(&service, newsletter).await;
+        assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        let refused = confirm(&service, &email_sender.last_token()).await;
+
+        assert_matches!(refused, Err(ConfirmError::Ended));
+        assert_eq!(
+            datastore.saved()[0].status(),
+            SubscriptionStatus::Unsubscribed
+        );
+        assert_eq!(datastore.status_updates(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribing_again_after_unsubscribe_starts_a_new_pending_subscription() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let first = confirmed_ursula(&service, &email_sender, newsletter).await;
+        assert_ok!(service.unsubscribe(&unsubscribe_token(&first)).await);
+
+        let second = subscribe_ursula(&service, newsletter).await;
+
+        assert_ne!(second.id(), first.id());
+        assert_eq!(second.status(), SubscriptionStatus::Pending);
+        assert_eq!(second.subscriber().id(), first.subscriber().id());
+        let statuses: Vec<_> = datastore.saved().iter().map(|s| s.status()).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                SubscriptionStatus::Unsubscribed,
+                SubscriptionStatus::Pending
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_finds_the_latest_subscription_to_that_newsletter() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let other = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
+        let first = confirmed_ursula(&service, &email_sender, newsletter).await;
+        assert_ok!(service.unsubscribe(&unsubscribe_token(&first)).await);
+        datastore.backdate(1);
+        let latest = subscribe_ursula(&service, newsletter).await;
+        subscribe_ursula(&service, other).await;
+
+        let found = assert_ok!(
+            service
+                .lookup(&admin(), &newsletter, &email("ursula@example.com"))
+                .await
+        );
+
+        assert_eq!(found.subscription_id, *latest.id());
+        assert_eq!(found.status, AdminSubscriptionStatus::Pending);
+        assert_eq!(found.subscribed_at, *latest.subscribed_at());
+        assert_eq!(found.ended_at, None);
+    }
+
+    #[tokio::test]
+    async fn lookup_reports_ended_subscriptions_with_when_they_ended() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        let found = assert_ok!(
+            service
+                .lookup(&admin(), &newsletter, &email("ursula@example.com"))
+                .await
+        );
+
+        assert_eq!(found.status, AdminSubscriptionStatus::Unsubscribed);
+        assert_eq!(found.ended_at, datastore.saved()[0].ended_at().copied());
+        assert!(found.ended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn lookup_reports_expired() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        subscribe_ursula(&service, newsletter).await;
+        datastore.backdate(24);
+
+        let found = assert_ok!(
+            service
+                .lookup(&admin(), &newsletter, &email("ursula@example.com"))
+                .await
+        );
+
+        assert_eq!(found.status, AdminSubscriptionStatus::Expired);
+        assert_eq!(found.status.as_str(), "expired");
+    }
+
+    #[tokio::test]
+    async fn lookup_of_an_unknown_email_and_of_no_subscription_are_both_not_found() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        let other = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
+        subscribe_ursula(&service, other).await;
+
+        for address in ["octavia@example.com", "ursula@example.com"] {
+            let refused = service.lookup(&admin(), &newsletter, &email(address)).await;
+
+            assert_matches!(refused, Err(LookupError::NotFound));
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_on_an_unknown_or_purged_newsletter_is_not_found() {
+        let (service, datastore, _, newsletter) = setup_with_newsletter();
+        subscribe_ursula(&service, newsletter).await;
+        datastore.purge_newsletter(&newsletter);
+
+        for id in [newsletter, NewsletterId::new()] {
+            let refused = service
+                .lookup(&admin(), &id, &email("ursula@example.com"))
+                .await;
+
+            assert_matches!(refused, Err(LookupError::NotFound));
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_ends_it_with_the_admin_as_actor_and_the_reason_in_details() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let caller = admin();
+
+        let removed = assert_ok!(
+            service
+                .remove(
+                    &caller,
+                    &newsletter,
+                    subscription.id(),
+                    Some(RemovalReason::new("  asked by phone ").unwrap()),
+                )
+                .await
+        );
+
+        assert_eq!(removed.subscription_id, *subscription.id());
+        assert_eq!(removed.status, AdminSubscriptionStatus::Removed);
+        let saved = &datastore.saved()[0];
+        assert_eq!(saved.status(), SubscriptionStatus::Removed);
+        assert_eq!(removed.ended_at, saved.ended_at().copied());
+        assert!(removed.ended_at.is_some());
+        let events = datastore.events();
+        let last = events.last().unwrap();
+        assert_eq!(last.action(), AuditAction::SubscriptionRemoved);
+        assert_eq!(last.actor(), &caller.actor());
+        assert_eq!(last.resource(), &Resource::subscription(subscription.id()));
+        assert_eq!(
+            last.details().get("reason").map(String::as_str),
+            Some("asked by phone")
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_without_a_reason_records_no_details() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+
+        assert_ok!(remove(&service, newsletter, &subscription, None).await);
+
+        assert!(datastore.events().last().unwrap().details().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_another_newsletters_subscription_is_not_found() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let other = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let unknown = Subscription::pending(subscription.subscriber().clone(), newsletter);
+
+        for (id, of) in [(other, &subscription), (newsletter, &unknown)] {
+            let refused = remove(&service, id, of, None).await;
+
+            assert_matches!(refused, Err(RemoveError::NotFound));
+        }
+        assert_eq!(datastore.saved()[0].status(), SubscriptionStatus::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn removing_from_an_unknown_or_purged_newsletter_is_not_found() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        datastore.purge_newsletter(&newsletter);
+        let events = datastore.events().len();
+
+        for id in [newsletter, NewsletterId::new()] {
+            let refused = remove(&service, id, &subscription, None).await;
+
+            assert_matches!(refused, Err(RemoveError::NotFound));
+        }
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn removal_is_allowed_from_a_deleted_newsletter() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
+
+        let removed = assert_ok!(remove(&service, newsletter, &subscription, None).await);
+
+        assert_eq!(removed.status, AdminSubscriptionStatus::Removed);
+    }
+
+    #[tokio::test]
+    async fn removing_twice_records_one_event() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let first = assert_ok!(remove(&service, newsletter, &subscription, Some("spam")).await);
+        let events = datastore.events().len();
+
+        let second = assert_ok!(remove(&service, newsletter, &subscription, Some("again")).await);
+
+        assert_eq!(second, first);
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    /// A Removal that read the Subscription as Confirmed, but lost the race to an Unsubscribe:
+    /// the datastore's re-read under its lock answers with the stored ending, and the Removal
+    /// reports it without writing or retrying.
+    #[tokio::test]
+    async fn a_removal_that_loses_the_race_reports_the_winners_ending_and_records_nothing() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let events = datastore.events().len();
+        datastore.end_concurrently_before_next_write(SubscriptionStatus::Unsubscribed);
+
+        let removed = assert_ok!(remove(&service, newsletter, &subscription, None).await);
+
+        assert_eq!(removed.status, AdminSubscriptionStatus::Unsubscribed);
+        assert_eq!(removed.ended_at, datastore.saved()[0].ended_at().copied());
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn an_unsubscribe_that_loses_the_race_to_a_purge_reports_closed() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let events = datastore.events().len();
+        datastore.end_concurrently_before_next_write(SubscriptionStatus::Closed);
+
+        let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
+
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Closed);
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn an_ending_written_over_an_ended_subscription_is_already_ended() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let mut stale = confirmed_ursula(&service, &email_sender, newsletter).await;
+        assert_ok!(service.unsubscribe(&unsubscribe_token(&stale)).await);
+        let stored = datastore.saved()[0].clone();
+        let events = datastore.events().len();
+        stale.end(SubscriptionStatus::Removed, Utc::now()).unwrap();
+
+        let outcome = assert_ok!(
+            datastore
+                .end_subscription(&stale, &event(&stale, AuditAction::SubscriptionRemoved))
+                .await
+        );
+
+        assert_eq!(
+            outcome,
+            EndOutcome::AlreadyEnded(
+                SubscriptionStatus::Unsubscribed,
+                *stored.ended_at().unwrap()
+            )
+        );
+        assert_eq!(datastore.saved(), vec![stored]);
+        assert_eq!(datastore.events().len(), events);
+    }
+
+    #[tokio::test]
+    async fn the_unsubscribe_link_carries_a_token_that_unsubscribes() {
+        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+
+        let link = service.unsubscribe_link(&subscription);
+
+        let raw = link
+            .strip_prefix(&format!("{UNSUBSCRIBE_URL}?token="))
+            .unwrap();
+        let token = UnsubscribeToken::parse(raw).unwrap();
+        let unsubscribed = assert_ok!(service.unsubscribe(&token).await);
+        assert_eq!(unsubscribed.status, SubscriptionStatus::Unsubscribed);
+        assert_eq!(
+            datastore.saved()[0].status(),
+            SubscriptionStatus::Unsubscribed
+        );
     }
 }

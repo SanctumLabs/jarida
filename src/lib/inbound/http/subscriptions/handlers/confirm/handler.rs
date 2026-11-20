@@ -59,7 +59,10 @@ mod tests {
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
-    use crate::inbound::http::test_support::{UnusedAccessService, UnusedNewsletterService};
+    use crate::inbound::http::test_support::{
+        UnusedAccessService, UnusedNewsletterService,
+        unimplemented_unsubscribe_and_removal_operations,
+    };
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::Utc;
@@ -103,6 +106,8 @@ mod tests {
                 StubService::Fails => Err(anyhow!("connection refused").into()),
             }
         }
+
+        unimplemented_unsubscribe_and_removal_operations!();
     }
 
     /// GETs the confirm route with `query` against `service`; returns the status and body.

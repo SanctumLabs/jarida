@@ -5,7 +5,7 @@ use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::ports::subscription_datastore::{
-    NewsletterSummary, SubscriptionDatastorePort,
+    EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
 };
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::email::EmailAddress;
@@ -275,6 +275,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             id: NewsletterId::from(row.id),
             name: NewsletterName::new(&row.name).with_context(context)?,
             status: newsletter_status(&row.status)?,
+            purged: row.status == "purged",
         }))
     }
 
@@ -640,6 +641,32 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             .context("failed to commit the subscription status")?;
 
         Ok(())
+    }
+
+    // Task 4
+    async fn find_subscription(
+        &self,
+        _id: &SubscriptionId,
+    ) -> Result<Option<Subscription>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 4"))
+    }
+
+    // Task 4
+    async fn find_latest_subscription_by_email(
+        &self,
+        _newsletter_id: &NewsletterId,
+        _email: &EmailAddress,
+    ) -> Result<Option<Subscription>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 4"))
+    }
+
+    // Task 4
+    async fn end_subscription(
+        &self,
+        _subscription: &Subscription,
+        _event: &AuditEvent,
+    ) -> Result<EndOutcome, anyhow::Error> {
+        Err(anyhow!("implemented in Task 4"))
     }
 }
 
