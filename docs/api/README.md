@@ -137,7 +137,7 @@ Login and refresh answer with the tokens:
 - **Accepting an Invite** sets the password (12 to 128 characters) and makes the Account Active;
   the Admin then logs in. An unknown, used, revoked or expired token gets `400 invalid or expired
   invite`. The token is in the link of the Invite email (`auth.invite_url`, with `?token=<token>`
-  appended).
+  appended; `https` is required in production).
 
 ## Admin
 
@@ -285,7 +285,7 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 | `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
 | `storage.upload_expiry_minutes` | `15` | How long a pre-signed upload stays valid. |
 | `subscriptions.unsubscribe_secret_key` | none | Required. At least 32 bytes. Signs Unsubscribe Tokens. |
-| `subscriptions.unsubscribe_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment: the page an unsubscribe link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
+| `subscriptions.unsubscribe_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page an unsubscribe link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 
 `local.yaml` and `docker.yaml` point storage at the MinIO of `compose.yaml` with its development
 credentials. Production sets, and startup fails without:

@@ -1,3 +1,4 @@
+use super::environment::Environment;
 use super::validation::{validate_secret, validate_token_url};
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -20,8 +21,9 @@ pub struct SubscriptionSettings {
     /// already sent.
     pub unsubscribe_secret_key: SecretString,
     /// The page where a Subscriber confirms they want to Unsubscribe; the token is appended to it
-    /// as a query parameter. An absolute `http` or `https` URL with no fragment; production sets
-    /// it with `APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL`.
+    /// as a query parameter. An absolute `http` or `https` URL with no fragment, `https` in
+    /// production; production sets it
+    /// with `APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL`.
     pub unsubscribe_url: String,
 }
 
@@ -35,9 +37,11 @@ impl SubscriptionSettings {
     }
 
     /// Returns `unsubscribe_url`, or an error when it is not an absolute `http` or `https` URL,
-    /// or has a fragment, which would swallow the token appended after it.
-    pub fn validated_unsubscribe_url(&self) -> anyhow::Result<String> {
+    /// or has a fragment, which would swallow the token appended after it. In production it must
+    /// be `https`.
+    pub fn validated_unsubscribe_url(&self, environment: Environment) -> anyhow::Result<String> {
         validate_token_url(
+            environment,
             "subscriptions.unsubscribe_url",
             &self.unsubscribe_url,
             "https://example.com/unsubscribe",
@@ -80,6 +84,41 @@ mod tests {
     }
 
     #[test]
+    fn production_refuses_an_http_unsubscribe_url() {
+        let err = settings(&"a".repeat(32), "http://example.com/unsubscribe")
+            .validated_unsubscribe_url(Environment::Production)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "subscriptions.unsubscribe_url must use https in production"
+        );
+    }
+
+    #[test]
+    fn production_accepts_an_https_unsubscribe_url() {
+        let url = "https://example.com/unsubscribe";
+        assert_eq!(
+            settings(&"a".repeat(32), url)
+                .validated_unsubscribe_url(Environment::Production)
+                .unwrap(),
+            url
+        );
+    }
+
+    #[test]
+    fn local_and_docker_accept_an_http_unsubscribe_url() {
+        let url = "http://127.0.0.1:8900/docs/unsubscribe";
+        for environment in [Environment::Local, Environment::Docker] {
+            assert_eq!(
+                settings(&"a".repeat(32), url)
+                    .validated_unsubscribe_url(environment)
+                    .unwrap(),
+                url
+            );
+        }
+    }
+
+    #[test]
     fn the_unsubscribe_url_must_be_absolute_without_fragment() {
         let secret = "a".repeat(32);
         for url in [
@@ -87,7 +126,9 @@ mod tests {
             "http://127.0.0.1:8900/docs/unsubscribe",
         ] {
             assert_eq!(
-                settings(&secret, url).validated_unsubscribe_url().unwrap(),
+                settings(&secret, url)
+                    .validated_unsubscribe_url(Environment::Local)
+                    .unwrap(),
                 url
             );
         }
@@ -98,7 +139,7 @@ mod tests {
             "ftp://example.com/u",
         ] {
             let err = settings(&secret, url)
-                .validated_unsubscribe_url()
+                .validated_unsubscribe_url(Environment::Local)
                 .unwrap_err();
             assert!(
                 err.to_string().starts_with(
@@ -108,7 +149,7 @@ mod tests {
             );
         }
         let err = settings(&secret, "https://example.com/unsubscribe#now")
-            .validated_unsubscribe_url()
+            .validated_unsubscribe_url(Environment::Local)
             .unwrap_err();
         assert_eq!(
             err.to_string(),

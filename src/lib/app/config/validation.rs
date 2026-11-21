@@ -1,3 +1,4 @@
+use super::environment::Environment;
 use anyhow::bail;
 use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
@@ -16,9 +17,11 @@ pub(super) fn validate_secret(
 }
 
 /// Returns `url`, or an error naming `setting` when it is not an absolute `http` or `https` URL,
-/// or has a fragment, which would swallow the token appended after it. `example` appears in the
-/// error for a URL that does not parse.
+/// or has a fragment, which would swallow the token appended after it. In production it must also
+/// be `https`, because the token is a long-lived bearer credential that `http` would send in the
+/// clear. `example` appears in the error for a URL that does not parse.
 pub(super) fn validate_token_url(
+    environment: Environment,
     setting: &str,
     url: &str,
     example: &str,
@@ -30,6 +33,9 @@ pub(super) fn validate_token_url(
     };
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("{expected}, not {}", parsed.scheme());
+    }
+    if environment == Environment::Production && parsed.scheme() != "https" {
+        bail!("{setting} must use https in production");
     }
     if parsed.fragment().is_some() {
         bail!("{setting} must not have a fragment: the token is appended as a query parameter");

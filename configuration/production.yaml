@@ -10,7 +10,8 @@ database:
 # Set the signing key (at least 32 bytes) with APP_AUTH__SECRET_KEY; never commit it.
 # Startup fails when it is missing or too short.
 # Set APP_AUTH__INVITE_URL to the page where invitees accept their Invite (an absolute https URL
-# with no fragment); otherwise Invite emails link to base.yaml's local development address.
+# with no fragment); otherwise startup fails, because base.yaml's local development address is
+# http, which production refuses.
 auth:
   expiration_in_minutes: 15
   refresh_expiration_in_days: 7
@@ -19,7 +20,7 @@ auth:
 # APP_SUBSCRIPTIONS__UNSUBSCRIBE_SECRET_KEY; never commit it. Startup fails when it is missing or
 # too short. Rotating it invalidates every unsubscribe link already sent. Set
 # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL, which is required, to the page the link opens (an absolute
-# https URL with no fragment). Startup fails when it is missing.
+# https URL with no fragment). Startup fails when it is missing or is not https.
 
 redis:
   url: "redis://:your-strong-password@127.0.0.1:6379"

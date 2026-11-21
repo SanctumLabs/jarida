@@ -84,7 +84,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
     let invite_url = configuration
         .auth
-        .validated_invite_url()
+        .validated_invite_url(configuration.environment)
         .map_err(std::io::Error::other)?;
     let email_sender = email_sender(
         &configuration.email,
@@ -110,7 +110,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     );
     let unsubscribe_url = configuration
         .subscriptions
-        .validated_unsubscribe_url()
+        .validated_unsubscribe_url(configuration.environment)
         .map_err(std::io::Error::other)?;
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
@@ -221,7 +221,7 @@ pub fn access_service(
     let invites = email_sender(
         &configuration.email,
         &configuration.application.base_url,
-        &auth.validated_invite_url()?,
+        &auth.validated_invite_url(configuration.environment)?,
     )?;
     Ok(AccessService::new(
         AccessDatastore::new(postgres),

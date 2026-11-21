@@ -4,6 +4,7 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
 
+use super::environment::Environment;
 use super::validation::{validate_secret, validate_token_url};
 
 /// How Admin sessions and invites behave.
@@ -21,8 +22,8 @@ pub struct AuthSettings {
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub invite_expiry_hours: u32,
     /// The page where an invitee accepts their Invite; the token is appended to it as a query
-    /// parameter. An absolute `http` or `https` URL with no fragment; production sets it with
-    /// `APP_AUTH__INVITE_URL`.
+    /// parameter. An absolute `http` or `https` URL with no fragment, `https` in production;
+    /// production sets it with `APP_AUTH__INVITE_URL`.
     pub invite_url: String,
     /// How many failed logins an email address can have per period.
     #[serde(deserialize_with = "deserialize_number_from_string")]
@@ -39,9 +40,11 @@ impl AuthSettings {
     }
 
     /// Returns `invite_url`, or an error when it is not an absolute `http` or `https` URL, or has
-    /// a fragment, which would swallow the token appended after it.
-    pub fn validated_invite_url(&self) -> anyhow::Result<String> {
+    /// a fragment, which would swallow the token appended after it. In production it must be
+    /// `https`.
+    pub fn validated_invite_url(&self, environment: Environment) -> anyhow::Result<String> {
         validate_token_url(
+            environment,
             "auth.invite_url",
             &self.invite_url,
             "https://admin.example.com/invite",
@@ -121,7 +124,42 @@ mod tests {
         ] {
             assert_eq!(
                 settings_with_invite_url(url)
-                    .validated_invite_url()
+                    .validated_invite_url(Environment::Local)
+                    .unwrap(),
+                url
+            );
+        }
+    }
+
+    #[test]
+    fn production_refuses_an_http_invite_url() {
+        let err = settings_with_invite_url("http://admin.example.com/invite")
+            .validated_invite_url(Environment::Production)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth.invite_url must use https in production"
+        );
+    }
+
+    #[test]
+    fn production_accepts_an_https_invite_url() {
+        let url = "https://admin.example.com/invite";
+        assert_eq!(
+            settings_with_invite_url(url)
+                .validated_invite_url(Environment::Production)
+                .unwrap(),
+            url
+        );
+    }
+
+    #[test]
+    fn local_and_docker_accept_an_http_invite_url() {
+        let url = "http://127.0.0.1:8900/docs/invite";
+        for environment in [Environment::Local, Environment::Docker] {
+            assert_eq!(
+                settings_with_invite_url(url)
+                    .validated_invite_url(environment)
                     .unwrap(),
                 url
             );
@@ -137,7 +175,7 @@ mod tests {
             "ftp://example.com/invite",
         ] {
             let err = settings_with_invite_url(url)
-                .validated_invite_url()
+                .validated_invite_url(Environment::Local)
                 .unwrap_err();
             assert!(
                 err.to_string()
@@ -150,7 +188,7 @@ mod tests {
     #[test]
     fn an_invite_url_with_a_fragment_is_refused() {
         let err = settings_with_invite_url("https://admin.example.com/invite#accept")
-            .validated_invite_url()
+            .validated_invite_url(Environment::Local)
             .unwrap_err();
         assert_eq!(
             err.to_string(),
