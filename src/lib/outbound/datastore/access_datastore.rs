@@ -10,7 +10,8 @@ use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_violation_of;
-use crate::outbound::datastore::{audit, tokens};
+use crate::outbound::datastore::audit;
+use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -23,7 +24,7 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 ///
 /// Accounts live in `accounts`, their Password Credentials in `credentials`, Invites in
 /// `invites`, Sessions in `sessions` and their Refresh Tokens in `refresh_tokens`. Invite and
-/// Refresh Tokens are stored only as their SHA-256 digests ([`tokens::digest`]).
+/// Refresh Tokens are stored only as their SHA-256 digests ([`digest`]).
 ///
 /// Every write that takes an [`AuditEvent`] runs in one transaction that first records the
 /// event ([`audit::record`], which also tags the transaction with the Actor for the Change
@@ -272,7 +273,7 @@ impl AccessDatastore {
             Uuid::new_v4(),
             session_id,
             account_id,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             expires_at,
         )
         .execute(&mut **tx)
@@ -450,7 +451,7 @@ impl AccessDatastorePort for AccessDatastore {
             VALUES ($1, $2, $3, $4, $5)"#,
             InviteId::new().as_uuid(),
             account.id().as_uuid(),
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             invited_by.as_uuid(),
             expires_at,
         )
@@ -498,7 +499,7 @@ impl AccessDatastorePort for AccessDatastore {
             JOIN accounts a ON a.id = i.account_id
             WHERE i.token_hash = $1
               AND i.used_at IS NULL AND i.revoked_at IS NULL AND $2 < i.expires_at"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             now,
         )
         .fetch_optional(self.client.pool())
@@ -771,7 +772,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM refresh_tokens t
             JOIN sessions s ON s.id = t.session_id
             WHERE t.token_hash = $1"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
         )
         .fetch_optional(self.client.pool())
         .await
@@ -794,7 +795,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
     ) -> Result<RotateOutcome, anyhow::Error> {
         let mut tx = self.begin().await?;
-        let old_hash = tokens::digest(old.as_ref());
+        let old_hash = digest(old.as_ref());
 
         // Lock the Session first, as revoking it does, so a rotation and a revocation of one
         // Session run one at a time, and so do two rotations.
