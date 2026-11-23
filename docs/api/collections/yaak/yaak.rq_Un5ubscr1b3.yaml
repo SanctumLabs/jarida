@@ -1,0 +1,44 @@
+type: http_request
+model: http_request
+id: rq_Un5ubscr1b3
+createdAt: 2026-11-20T10:00:00.000000
+updatedAt: 2026-11-20T10:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_46NRQub8kq
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "token": "<subscription id>.<mac>"
+    }
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: POST
+name: Unsubscribe
+sortPriority: -1792394466652.0
+url: ${[ BASE_URL ]}/api/v1/subscriptions/unsubscribe
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

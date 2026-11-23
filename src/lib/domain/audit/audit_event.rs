@@ -31,6 +31,8 @@ pub enum AuditAction {
     NewsletterImageRemoved,
     SubscriptionRequested,
     SubscriptionConfirmed,
+    SubscriptionUnsubscribed,
+    SubscriptionRemoved,
 }
 
 impl AuditAction {
@@ -57,6 +59,8 @@ impl AuditAction {
             AuditAction::NewsletterImageRemoved => "newsletter.image_removed",
             AuditAction::SubscriptionRequested => "subscription.requested",
             AuditAction::SubscriptionConfirmed => "subscription.confirmed",
+            AuditAction::SubscriptionUnsubscribed => "subscription.unsubscribed",
+            AuditAction::SubscriptionRemoved => "subscription.removed",
         }
     }
 }
@@ -208,6 +212,11 @@ mod tests {
             ),
             (AuditAction::SubscriptionRequested, "subscription.requested"),
             (AuditAction::SubscriptionConfirmed, "subscription.confirmed"),
+            (
+                AuditAction::SubscriptionUnsubscribed,
+                "subscription.unsubscribed",
+            ),
+            (AuditAction::SubscriptionRemoved, "subscription.removed"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);

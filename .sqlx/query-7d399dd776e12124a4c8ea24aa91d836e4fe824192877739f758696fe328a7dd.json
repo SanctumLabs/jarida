@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE subscriptions SET status = $1, ended_at = $2, updated_at = now()\n            WHERE id = $3 AND status IN ('pending', 'confirmed')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7d399dd776e12124a4c8ea24aa91d836e4fe824192877739f758696fe328a7dd"
+}

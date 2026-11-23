@@ -19,6 +19,7 @@ dependencies = [
  "derive_more",
  "env_logger",
  "fake",
+ "hmac",
  "jsonwebtoken",
  "once_cell",
  "quickcheck",

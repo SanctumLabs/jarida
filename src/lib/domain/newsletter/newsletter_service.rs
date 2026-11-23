@@ -821,12 +821,16 @@ mod tests {
                 let n = &stored.newsletter;
                 if !stored.purged && is_purgeable(n, purgeable_before) && collides(n) {
                     stored.purged = true;
-                    audit.push(AuditEvent::at(
-                        claim.occurred_at(),
-                        claim.actor().clone(),
-                        AuditAction::NewsletterPurged,
-                        Resource::newsletter(n.id()),
-                    ));
+                    audit.push(
+                        AuditEvent::at(
+                            claim.occurred_at(),
+                            claim.actor().clone(),
+                            AuditAction::NewsletterPurged,
+                            Resource::newsletter(n.id()),
+                        )
+                        // The fake stores no Subscriptions, so a purge closes none.
+                        .with_detail("closed_subscriptions", "0"),
+                    );
                 }
             }
             self.audit.extend(audit);

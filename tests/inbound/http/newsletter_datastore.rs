@@ -9,11 +9,18 @@ use jarida_lib::domain::access::ports::access_datastore::AccessDatastorePort;
 use jarida_lib::domain::access::values::PasswordHash;
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
+use jarida_lib::domain::newsletter::entities::subscriber::Subscriber;
+use jarida_lib::domain::newsletter::entities::subscription::Subscription;
 use jarida_lib::domain::newsletter::ports::dto::newsletter::Page;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
     StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
+use jarida_lib::domain::newsletter::ports::subscription_datastore::{
+    EndOutcome, SubscriptionDatastorePort,
+};
+use jarida_lib::domain::newsletter::values::confirmation_token::ConfirmationToken;
+use jarida_lib::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use jarida_lib::domain::newsletter::values::description::Description;
 use jarida_lib::domain::newsletter::values::image_content_type::ImageContentType;
 use jarida_lib::domain::newsletter::values::image_kind::ImageKind;
@@ -21,10 +28,13 @@ use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::object_key::ObjectKey;
 use jarida_lib::domain::newsletter::values::slug::Slug;
+use jarida_lib::domain::newsletter::values::subscriber_name::SubscriberName;
+use jarida_lib::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use jarida_lib::domain::shared::ids::AccountId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::newsletter_datastore::NewsletterDatastore;
+use jarida_lib::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -1238,5 +1248,312 @@ async fn an_upload_start_waits_for_an_in_flight_delete_and_is_then_refused() {
         .await,
         0
     );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+fn subscription_store(db: &TestDb) -> SubscriptionDatastore {
+    SubscriptionDatastore::new(
+        PostgresClient::new(&db.db_settings()).expect("Failed to build a client"),
+    )
+}
+
+fn reader(raw_email: &str) -> Subscriber {
+    Subscriber::new(
+        SubscriberName::new("A Reader").unwrap(),
+        EmailAddress::new(raw_email).unwrap(),
+    )
+}
+
+/// Stores a Pending Subscription of `subscriber` to `newsletter`.
+async fn subscribe(db: &TestDb, subscriber: &Subscriber, newsletter: &Newsletter) -> Subscription {
+    subscribe_after(db, subscriber, newsletter, 0).await
+}
+
+/// As [subscribe], for a Subscriber who was sent `sent` Confirmation Requests so far.
+async fn subscribe_after(
+    db: &TestDb,
+    subscriber: &Subscriber,
+    newsletter: &Newsletter,
+    sent: usize,
+) -> Subscription {
+    let subscription = Subscription::pending(subscriber.clone(), *newsletter.id());
+    assert_ok!(
+        subscription_store(db)
+            .insert_subscription(
+                &subscription,
+                &ConfirmationToken::generate(),
+                None,
+                sent,
+                &AuditEvent::now(
+                    Actor::Subscriber(*subscriber.id()),
+                    AuditAction::SubscriptionRequested,
+                    Resource::subscription(subscription.id()),
+                )
+            )
+            .await
+    );
+    subscription
+}
+
+async fn confirm_subscription(db: &TestDb, subscription: &Subscription) {
+    let mut confirmed = subscription.clone();
+    confirmed
+        .confirm(&Utc::now(), &ConfirmationWindow::from_hours(24).unwrap())
+        .unwrap();
+    assert_ok!(
+        subscription_store(db)
+            .update_subscription_status(
+                &confirmed,
+                &AuditEvent::now(
+                    Actor::Subscriber(*subscription.subscriber().id()),
+                    AuditAction::SubscriptionConfirmed,
+                    Resource::subscription(subscription.id()),
+                )
+            )
+            .await
+    );
+}
+
+async fn end_subscription(db: &TestDb, subscription: &Subscription, status: SubscriptionStatus) {
+    let mut ended = subscription.clone();
+    ended.end(status, Utc::now()).unwrap();
+    let (actor, action) = match status {
+        SubscriptionStatus::Removed => (
+            Actor::Cli {
+                os_user: "ops".to_string(),
+            },
+            AuditAction::SubscriptionRemoved,
+        ),
+        _ => (
+            Actor::Subscriber(*subscription.subscriber().id()),
+            AuditAction::SubscriptionUnsubscribed,
+        ),
+    };
+    let event = AuditEvent::now(actor, action, Resource::subscription(subscription.id()));
+    assert_matches!(
+        subscription_store(db)
+            .end_subscription(&ended, &event)
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+}
+
+/// (status, ended_at) of a stored Subscription.
+async fn subscription_state(
+    db: &TestDb,
+    subscription: &Subscription,
+) -> (String, Option<DateTime<Utc>>) {
+    let row = sqlx::query("SELECT status, ended_at FROM subscriptions WHERE id = $1")
+        .bind(subscription.id().as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .unwrap();
+    (row.get("status"), row.get("ended_at"))
+}
+
+/// Deletes `newsletter`, which is stored Published, more than 30 days ago, so a claim of its name
+/// purges it.
+async fn delete_long_ago(store: &NewsletterDatastore, by: AccountId, newsletter: &mut Newsletter) {
+    newsletter
+        .delete(by, (Utc::now() - TimeDelta::days(31)).trunc_subsecs(6))
+        .unwrap();
+    assert_ok!(
+        store
+            .update(
+                newsletter,
+                NewsletterStatus::Published,
+                purgeable_before(),
+                &event(by, AuditAction::NewsletterDeleted, newsletter)
+            )
+            .await
+    );
+}
+
+/// Purging closes the Pending and Confirmed Subscriptions in the claim's transaction. Ended ones
+/// keep their status and `ended_at`, and the `newsletter.purged` event counts what closed.
+#[tokio::test]
+async fn purging_closes_pending_and_confirmed_subscriptions() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let mut old = published(by, "Weekly Rust", Utc::now() - TimeDelta::days(40));
+    assert_ok!(insert(&store, by, &old).await);
+    let pending = subscribe(&db, &reader("pending@example.com"), &old).await;
+    let confirmed = subscribe(&db, &reader("confirmed@example.com"), &old).await;
+    confirm_subscription(&db, &confirmed).await;
+    let unsubscribed = subscribe(&db, &reader("unsubscribed@example.com"), &old).await;
+    end_subscription(&db, &unsubscribed, SubscriptionStatus::Unsubscribed).await;
+    let removed = subscribe(&db, &reader("removed@example.com"), &old).await;
+    end_subscription(&db, &removed, SubscriptionStatus::Removed).await;
+    let unsubscribed_before = subscription_state(&db, &unsubscribed).await;
+    let removed_before = subscription_state(&db, &removed).await;
+    assert_some!(unsubscribed_before.1);
+
+    delete_long_ago(&store, by, &mut old).await;
+    assert_ok!(insert(&store, by, &draft(by, "weekly RUST")).await);
+
+    assert_eq!(status_of(&db.pool(), &old).await, "purged");
+    for closed in [&pending, &confirmed] {
+        let (status, ended_at) = subscription_state(&db, closed).await;
+        assert_eq!(status, "closed");
+        assert_some!(ended_at);
+    }
+    assert_eq!(
+        subscription_state(&db, &unsubscribed).await,
+        unsubscribed_before
+    );
+    assert_eq!(subscription_state(&db, &removed).await, removed_before);
+    let details: Vec<String> = sqlx::query_scalar(
+        "SELECT details::text FROM audit_events WHERE action = 'newsletter.purged'",
+    )
+    .fetch_all(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(details.len(), 1);
+    let details: serde_json::Value = serde_json::from_str(&details[0]).unwrap();
+    assert_eq!(details["closed_subscriptions"], "2");
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// A purge of a Newsletter with no live Subscriptions still records the count, 0.
+#[tokio::test]
+async fn purging_a_newsletter_without_subscriptions_records_zero_closed() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let mut old = published(by, "Weekly Rust", Utc::now() - TimeDelta::days(40));
+    assert_ok!(insert(&store, by, &old).await);
+    delete_long_ago(&store, by, &mut old).await;
+    assert_ok!(insert(&store, by, &draft(by, "weekly rust")).await);
+
+    let details: String = sqlx::query_scalar(
+        "SELECT details::text FROM audit_events WHERE action = 'newsletter.purged'",
+    )
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(details["closed_subscriptions"], "0");
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// The Subscriber of a purged Newsletter can subscribe, with the same email address, to the new
+/// Newsletter that took its name.
+#[tokio::test]
+async fn a_purged_newsletters_subscriber_can_subscribe_to_a_new_newsletter_with_the_same_name() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let mut old = published(by, "Weekly Rust", Utc::now() - TimeDelta::days(40));
+    assert_ok!(insert(&store, by, &old).await);
+    let first = subscribe(&db, &reader("reader@example.com"), &old).await;
+    delete_long_ago(&store, by, &mut old).await;
+
+    let mut new = draft(by, "weekly RUST");
+    assert_ok!(insert(&store, by, &new).await);
+    new.publish(by, Utc::now().trunc_subsecs(6)).unwrap();
+    assert_ok!(
+        store
+            .update(
+                &new,
+                NewsletterStatus::Draft,
+                purgeable_before(),
+                &event(by, AuditAction::NewsletterPublished, &new)
+            )
+            .await
+    );
+    assert_eq!(status_of(&db.pool(), &old).await, "purged");
+    assert_eq!(subscription_state(&db, &first).await.0, "closed");
+
+    let second = subscribe_after(&db, first.subscriber(), &new, 1).await;
+
+    assert_eq!(subscription_state(&db, &second).await.0, "pending");
+    assert_eq!(subscription_state(&db, &first).await.0, "closed");
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// An Unsubscribe that reaches the Newsletter while a real purge is in flight waits for it, then
+/// finds the Subscription Closed: it ends once, as `closed`, and records no
+/// `subscription.unsubscribed`. A blocker holds the Subscription's row so the claim stops inside
+/// purge, holding the Newsletter's lock.
+#[tokio::test]
+async fn an_unsubscribe_racing_a_purge_ends_once() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let mut old = published(by, "Weekly Rust", Utc::now() - TimeDelta::days(40));
+    assert_ok!(insert(&store, by, &old).await);
+    let pending = subscribe(&db, &reader("reader@example.com"), &old).await;
+    delete_long_ago(&store, by, &mut old).await;
+
+    let mut blocker = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT id FROM subscriptions WHERE id = $1 FOR UPDATE")
+        .bind(pending.id().as_uuid())
+        .execute(&mut *blocker)
+        .await
+        .expect("Failed to lock the subscription.");
+
+    let claimer = draft(by, "weekly RUST");
+    let claim = tokio::spawn({
+        let store = store.clone();
+        let claimer = claimer.clone();
+        async move { insert(&store, by, &claimer).await }
+    });
+    wait_until_blocked(&db, "FROM subscriptions", &claim).await;
+
+    let mut unsubscribing = pending.clone();
+    unsubscribing
+        .end(SubscriptionStatus::Unsubscribed, Utc::now())
+        .unwrap();
+    let ending = tokio::spawn({
+        let store = subscription_store(&db);
+        let unsubscribing = unsubscribing.clone();
+        async move {
+            store
+                .end_subscription(
+                    &unsubscribing,
+                    &AuditEvent::now(
+                        Actor::Subscriber(*unsubscribing.subscriber().id()),
+                        AuditAction::SubscriptionUnsubscribed,
+                        Resource::subscription(unsubscribing.id()),
+                    ),
+                )
+                .await
+        }
+    });
+    wait_until_blocked(&db, "FROM newsletters WHERE id = $1 FOR", &ending).await;
+
+    blocker
+        .rollback()
+        .await
+        .expect("Failed to release the lock.");
+
+    assert_ok!(claim.await.expect("the claim task panicked"));
+    assert_matches!(
+        ending.await.expect("the ending task panicked"),
+        Ok(EndOutcome::AlreadyEnded(SubscriptionStatus::Closed, _))
+    );
+    assert_eq!(status_of(&db.pool(), &old).await, "purged");
+    assert_eq!(subscription_state(&db, &pending).await.0, "closed");
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM audit_events WHERE action = 'subscription.unsubscribed'"
+        )
+        .await,
+        0
+    );
+    let details: String = sqlx::query_scalar(
+        "SELECT details::text FROM audit_events WHERE action = 'newsletter.purged'",
+    )
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(details["closed_subscriptions"], "1");
     assert_no_unmatched_changes(&db.pool()).await;
 }

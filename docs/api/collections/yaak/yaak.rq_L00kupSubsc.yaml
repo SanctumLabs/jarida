@@ -1,0 +1,48 @@
+type: http_request
+model: http_request
+id: rq_L00kupSubsc
+createdAt: 2026-11-20T10:00:00.000000
+updatedAt: 2026-11-20T10:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_46NRQub8kq
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "email": "testing123@example.com"
+    }
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: POST
+name: Lookup Subscription
+sortPriority: -1792394466651.0
+url: ${[ BASE_URL ]}/api/v1/admin/newsletters/${[ NEWSLETTER_ID ]}/subscriptions/lookup
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

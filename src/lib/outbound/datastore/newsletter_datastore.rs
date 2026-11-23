@@ -186,7 +186,9 @@ impl NewsletterDatastore {
 
     /// Frees the name and Slug of a Permanently Deleted Newsletter by setting its status to
     /// `purged`, recording a `newsletter.purged` Audit Event first. The purge is part of the claim
-    /// that `claim` records, so it has the claim's actor and time.
+    /// that `claim` records, so it has the claim's actor and time. Its Pending and Confirmed
+    /// Subscriptions close in the same transaction, and the event counts them as
+    /// `closed_subscriptions`. The caller holds the Newsletter's row lock.
     #[tracing::instrument(
         name = "Purge a newsletter in the database",
         skip_all,
@@ -197,13 +199,43 @@ impl NewsletterDatastore {
         id: Uuid,
         claim: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
+        // The caller holds the Newsletter's row lock, and every write to its Subscriptions takes
+        // that lock first, so no Subscription can end, confirm or appear between this read and the
+        // update. Locking the rows too makes the count we record the count we change.
+        let live = sqlx::query_scalar!(
+            r#"SELECT id FROM subscriptions
+            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')
+            ORDER BY id
+            FOR UPDATE"#,
+            id,
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock the subscriptions of newsletter {id}"))?;
+
         let event = AuditEvent::at(
             claim.occurred_at(),
             claim.actor().clone(),
             AuditAction::NewsletterPurged,
             Resource::newsletter(&NewsletterId::from(id)),
-        );
+        )
+        .with_detail("closed_subscriptions", live.len().to_string());
         audit::record(tx, &event).await?;
+
+        let closed = sqlx::query!(
+            r#"UPDATE subscriptions SET status = 'closed', ended_at = now(), updated_at = now()
+            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')"#,
+            id,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to close the subscriptions of newsletter {id}"))?
+        .rows_affected();
+        anyhow::ensure!(
+            closed == live.len() as u64,
+            "closed {closed} subscriptions of newsletter {id}, but recorded {}",
+            live.len()
+        );
 
         sqlx::query!(
             r#"UPDATE newsletters SET status = 'purged', updated_at = now() WHERE id = $1"#,
