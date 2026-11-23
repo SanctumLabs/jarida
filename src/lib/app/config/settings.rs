@@ -17,6 +17,9 @@ use serde::Deserialize;
 /// loaded once at application startup and shared via state.
 #[derive(Debug, Deserialize, Clone)]
 pub struct Settings {
+    /// The environment the settings were loaded for. `configuration_files` sets it from
+    /// `APP_ENVIRONMENT`, so it is never absent and cannot be left to a default.
+    pub environment: Environment,
     pub application: AppSettings,
     pub auth: AuthSettings,
     pub password_hashing: PasswordHashingSettings,
@@ -69,6 +72,8 @@ fn configuration_files(
         .add_source(config::File::from(
             directory.join(format!("{}.yaml", environment.as_str())),
         ))
+        .set_override("environment", environment.as_str())
+        .expect("a string is a valid override value")
 }
 
 #[cfg(test)]
@@ -99,11 +104,240 @@ mod tests {
     }
 
     #[test]
+    fn local_and_docker_carry_the_unsubscribe_settings() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let settings = load(environment).unwrap();
+            let subscriptions = settings.subscriptions.clone();
+            assert!(subscriptions.validated_unsubscribe_secret().is_ok());
+            assert_eq!(
+                subscriptions
+                    .validated_unsubscribe_url(settings.environment)
+                    .unwrap(),
+                "http://127.0.0.1:8900/docs/unsubscribe"
+            );
+        }
+    }
+
+    /// Production's YAML with every secret and URL overridden, so only a field a test overrides
+    /// again can be wrong.
+    fn load_production(
+        unsubscribe_url: &str,
+        invite_url: &str,
+    ) -> Result<Settings, config::ConfigError> {
+        configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")?
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")?
+            .set_override("auth.invite_url", invite_url)?
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )?
+            .set_override("subscriptions.unsubscribe_url", unsubscribe_url)?
+            .set_override("email.resend.api_key", "a-resend-api-key")?
+            .set_override("storage.access_key_id", "a-storage-access-key-id")?
+            .set_override("storage.secret_access_key", "a-storage-secret-key")?
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")?
+            .build()?
+            .try_deserialize()
+    }
+
+    const HTTPS_UNSUBSCRIBE: &str = "https://example.com/unsubscribe";
+    const HTTPS_INVITE: &str = "https://admin.example.com/invite";
+
+    #[test]
+    fn settings_carry_the_environment_they_were_loaded_for() {
+        assert_eq!(
+            load(Environment::Local).unwrap().environment,
+            Environment::Local
+        );
+        assert_eq!(
+            load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE)
+                .unwrap()
+                .environment,
+            Environment::Production
+        );
+    }
+
+    #[test]
+    fn production_refuses_an_http_unsubscribe_url() {
+        let settings = load_production("http://example.com/unsubscribe", HTTPS_INVITE).unwrap();
+        let err = settings
+            .subscriptions
+            .validated_unsubscribe_url(settings.environment)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "subscriptions.unsubscribe_url must use https in production"
+        );
+    }
+
+    #[test]
+    fn production_accepts_an_https_unsubscribe_url() {
+        let settings = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE).unwrap();
+        assert_eq!(
+            settings
+                .subscriptions
+                .validated_unsubscribe_url(settings.environment)
+                .unwrap(),
+            HTTPS_UNSUBSCRIBE
+        );
+    }
+
+    #[test]
+    fn production_refuses_an_http_invite_url() {
+        let settings =
+            load_production(HTTPS_UNSUBSCRIBE, "http://admin.example.com/invite").unwrap();
+        let err = settings
+            .auth
+            .validated_invite_url(settings.environment)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth.invite_url must use https in production"
+        );
+    }
+
+    #[test]
+    fn production_refuses_the_http_invite_url_it_inherits_from_base() {
+        // base.yaml's invite_url is the local development address; production must override it.
+        let settings = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override("subscriptions.unsubscribe_url", HTTPS_UNSUBSCRIBE)
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap();
+        assert!(
+            settings
+                .auth
+                .validated_invite_url(settings.environment)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn production_accepts_an_https_invite_url() {
+        let settings = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE).unwrap();
+        assert_eq!(
+            settings
+                .auth
+                .validated_invite_url(settings.environment)
+                .unwrap(),
+            HTTPS_INVITE
+        );
+    }
+
+    #[test]
+    fn local_and_docker_accept_their_http_token_urls() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let settings = load(environment).unwrap();
+            assert!(
+                settings
+                    .subscriptions
+                    .validated_unsubscribe_url(settings.environment)
+                    .is_ok()
+            );
+            assert!(
+                settings
+                    .auth
+                    .validated_invite_url(settings.environment)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn production_refuses_to_load_without_an_unsubscribe_secret() {
+        let error = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("unsubscribe_secret_key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn production_refuses_to_load_without_an_unsubscribe_url() {
+        let error = configuration_files(&directory(), Environment::Production)
+            .set_override("database.password", "p")
+            .unwrap()
+            .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override("email.resend.api_key", "a-resend-api-key")
+            .unwrap()
+            .set_override("storage.access_key_id", "a-storage-access-key-id")
+            .unwrap()
+            .set_override("storage.secret_access_key", "a-storage-secret-key")
+            .unwrap()
+            .set_override("storage.cdn_base_url", "https://cdn.example.com/media")
+            .unwrap()
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap_err();
+
+        assert!(error.to_string().contains("unsubscribe_url"), "{error}");
+    }
+
+    #[test]
     fn production_refuses_to_load_without_a_database_password() {
         let error = configuration_files(&directory(), Environment::Production)
             // The other secrets production takes from APP_ variables, so the database password is
             // the only field missing and the error names it.
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
+            )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
             .unwrap()
@@ -159,6 +393,16 @@ mod tests {
             .set_override("database.password", "p")
             .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_secret_key",
+                "a-production-unsubscribe-key-of-32-bytes",
+            )
+            .unwrap()
+            .set_override(
+                "subscriptions.unsubscribe_url",
+                "https://example.com/unsubscribe",
+            )
             .unwrap()
             .set_override("email.resend.api_key", "a-resend-api-key")
             .unwrap()

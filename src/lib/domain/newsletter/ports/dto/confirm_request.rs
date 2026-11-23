@@ -33,6 +33,10 @@ pub enum ConfirmError {
     #[error(transparent)]
     Expired(#[from] SubscriptionExpired),
 
+    /// The Subscription has Ended (Unsubscribed, Removed or Closed). It cannot be Confirmed.
+    #[error("this subscription has ended")]
+    Ended,
+
     #[error(transparent)]
     Unknown(#[from] anyhow::Error), // to be extended as new error scenarios are introduced
 }

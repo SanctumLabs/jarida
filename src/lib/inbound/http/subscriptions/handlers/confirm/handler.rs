@@ -20,11 +20,15 @@ impl From<ParseConfirmHttpRequestError> for ApiError {
 /// also oblige us to send a `WWW-Authenticate` challenge). An Expired Subscription is a 410: the
 /// token is known, but what it confirmed is gone for good, and Subscribing again is the way on.
 /// A Deleted Newsletter is a 410 too: the Newsletter is gone, though a Restore would bring it back.
+/// An Ended Subscription is a 410 as well: it is over for good, and an old Confirmation Token must
+/// not revive it.
 impl From<ConfirmError> for ApiError {
     fn from(e: ConfirmError) -> Self {
         match e {
             ConfirmError::UnknownToken => Self::NotFound(e.to_string()),
-            ConfirmError::NewsletterDeleted | ConfirmError::Expired(_) => Self::Gone(e.to_string()),
+            ConfirmError::NewsletterDeleted | ConfirmError::Expired(_) | ConfirmError::Ended => {
+                Self::Gone(e.to_string())
+            }
             ConfirmError::Unknown(cause) => cause.into(),
         }
     }
@@ -57,7 +61,10 @@ mod tests {
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
-    use crate::inbound::http::test_support::{UnusedAccessService, UnusedNewsletterService};
+    use crate::inbound::http::test_support::{
+        UnusedAccessService, UnusedNewsletterService,
+        unimplemented_unsubscribe_and_removal_operations,
+    };
     use actix_web::{App, test, web};
     use anyhow::anyhow;
     use chrono::Utc;
@@ -69,6 +76,7 @@ mod tests {
         UnknownToken,
         NewsletterDeleted,
         Expired,
+        Ended,
         Fails,
     }
 
@@ -98,9 +106,12 @@ mod tests {
                     expired_at: Utc::now(),
                 }
                 .into()),
+                StubService::Ended => Err(ConfirmError::Ended),
                 StubService::Fails => Err(anyhow!("connection refused").into()),
             }
         }
+
+        unimplemented_unsubscribe_and_removal_operations!();
     }
 
     /// GETs the confirm route with `query` against `service`; returns the status and body.
@@ -154,6 +165,14 @@ mod tests {
             body.contains("this newsletter is no longer available"),
             "{body}"
         );
+    }
+
+    #[actix_web::test]
+    async fn confirming_an_ended_subscription_is_410() {
+        let (status, body) = get_confirm(StubService::Ended, VALID_QUERY).await;
+
+        assert_eq!(status, 410);
+        assert!(body.contains("this subscription has ended"), "{body}");
     }
 
     #[actix_web::test]

@@ -8,6 +8,7 @@ use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use chrono::{DateTime, Utc};
 
 /// What Subscribe and Confirm need to know about a Newsletter: whether it accepts them, and what
@@ -18,6 +19,19 @@ pub struct NewsletterSummary {
     pub name: NewsletterName,
     /// A Permanently Deleted Newsletter is [NewsletterStatus::Deleted].
     pub status: NewsletterStatus,
+    /// Whether the Newsletter was purged: Permanently Deleted, its name and slug freed, and its
+    /// Subscriptions Closed. Admin operations treat it as gone.
+    pub purged: bool,
+}
+
+/// What [SubscriptionDatastorePort::end_subscription] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndOutcome {
+    /// The ending was stored, with its Audit Event.
+    Ended,
+    /// The Subscription had already Ended when written, with this status at this time. Nothing
+    /// was stored, the Audit Event included.
+    AlreadyEnded(SubscriptionStatus, DateTime<Utc>),
 }
 
 /// `SubscriptionDatastorePort` represents a store of Subscriptions and their Subscribers.
@@ -136,4 +150,33 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         subscription: &Subscription,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), ConfirmError>> + Send;
+
+    /// Asynchronously find the [Subscription] `id`, whatever its status, if it exists.
+    fn find_subscription(
+        &self,
+        id: &SubscriptionId,
+    ) -> impl Future<Output = Result<Option<Subscription>, anyhow::Error>> + Send;
+
+    /// Asynchronously find the latest [Subscription] to the Newsletter `newsletter_id` of the
+    /// Subscriber with `email`, whatever its status: the latest by Subscribed At, then by id.
+    fn find_latest_subscription_by_email(
+        &self,
+        newsletter_id: &NewsletterId,
+        email: &EmailAddress,
+    ) -> impl Future<Output = Result<Option<Subscription>, anyhow::Error>> + Send;
+
+    /// Asynchronously store the ending of `subscription`: its Ended status and `ended_at`, as the
+    /// entity holds them.
+    ///
+    /// Whatever the Newsletter's status, it MUST take its locks in the order every ending takes:
+    /// record `event`, then the Newsletter, then the Subscriber, then the Subscription. Under the
+    /// Subscription's lock it MUST re-read the stored status and write only a Pending or
+    /// Confirmed Subscription. If the Subscription has already Ended (a concurrent Unsubscribe,
+    /// Removal or purge committed first), it stores nothing, `event` included, and returns
+    /// [EndOutcome::AlreadyEnded] with the stored status and ended time.
+    fn end_subscription(
+        &self,
+        subscription: &Subscription,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<EndOutcome, anyhow::Error>> + Send;
 }

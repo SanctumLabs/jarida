@@ -68,6 +68,12 @@ subscriptions:
   # At most this many Confirmation Requests per Subscriber in any rolling period of this length.
   confirmation_requests_per_period: 3
   confirmation_request_period_minutes: 60
+  # `unsubscribe_secret_key` has no default: local.yaml and docker.yaml carry development keys,
+  # and production sets APP_SUBSCRIPTIONS__UNSUBSCRIBE_SECRET_KEY. Rotating it invalidates every
+  # unsubscribe link already sent.
+  # `unsubscribe_url` has no default either: the page an unsubscribe link opens, with the token
+  # appended. local.yaml and docker.yaml carry the development address, and production sets
+  # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL.
 
 newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.

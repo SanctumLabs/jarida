@@ -3,8 +3,12 @@ use crate::conf::test_storage::{BUCKET, TestStorage, spawn_storage};
 use jarida_lib::app::application::Application;
 use jarida_lib::app::config::email_settings::{EmailProvider, ResendSettings};
 use jarida_lib::app::config::settings::{Settings, get_configuration};
+use jarida_lib::domain::newsletter::entities::id::SubscriptionId;
+use jarida_lib::domain::newsletter::ports::unsubscribe_tokens::UnsubscribeTokensPort;
 use jarida_lib::infra::telemetry::logging::{get_logger_subscriber, init_logger_subscriber};
+use jarida_lib::outbound::tokens::hmac_unsubscribe_tokens::HmacUnsubscribeTokens;
 use once_cell::sync::Lazy;
+use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -108,6 +112,21 @@ impl TestApp {
                 )
             })
             .collect()
+    }
+
+    /// The Unsubscribe Token for `subscription_id`, signed with the key the application under
+    /// test runs with: the token the application's own unsubscribe link carries. Unsubscribe
+    /// Tokens are never stored, so a test builds one.
+    pub fn unsubscribe_token(&self, subscription_id: Uuid) -> String {
+        let secret = self
+            .configuration
+            .subscriptions
+            .validated_unsubscribe_secret()
+            .expect("The test configuration has no valid unsubscribe secret.");
+        HmacUnsubscribeTokens::new(secret)
+            .issue(&SubscriptionId::from(subscription_id))
+            .as_str()
+            .to_string()
     }
 
     /// The Invite Tokens in the Invite emails sent so far, oldest first. Invite Tokens are stored

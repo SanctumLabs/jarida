@@ -10,11 +10,14 @@ use jarida_lib::domain::newsletter::entities::subscriber::Subscriber;
 use jarida_lib::domain::newsletter::entities::subscription::Subscription;
 use jarida_lib::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use jarida_lib::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
-use jarida_lib::domain::newsletter::ports::subscription_datastore::SubscriptionDatastorePort;
+use jarida_lib::domain::newsletter::ports::subscription_datastore::{
+    EndOutcome, SubscriptionDatastorePort,
+};
 use jarida_lib::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use jarida_lib::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::subscriber_name::SubscriberName;
+use jarida_lib::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use jarida_lib::domain::shared::ids::NewsletterId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
@@ -905,4 +908,507 @@ async fn subscriptions_and_newsletters_are_found_with_their_newsletter() {
         .expect("the newsletter");
     assert_eq!(summary.name.as_ref(), "Weekly Rust");
     assert_eq!(summary.status, NewsletterStatus::Published);
+}
+
+/// The Audit Event of the Unsubscribe of `subscription`.
+fn unsubscribed(subscription: &Subscription) -> AuditEvent {
+    AuditEvent::now(
+        Actor::Subscriber(*subscription.subscriber().id()),
+        AuditAction::SubscriptionUnsubscribed,
+        Resource::subscription(subscription.id()),
+    )
+}
+
+/// The Audit Event of the Removal of `subscription` by the Account that owns `newsletter`.
+fn removed(subscription: &Subscription, newsletter: &Newsletter) -> AuditEvent {
+    AuditEvent::now(
+        Actor::Account(*newsletter.created_by()),
+        AuditAction::SubscriptionRemoved,
+        Resource::subscription(subscription.id()),
+    )
+}
+
+/// `subscription` as it ends now with `status`.
+fn ended(subscription: &Subscription, status: SubscriptionStatus) -> Subscription {
+    let mut ended = subscription.clone();
+    ended.end(status, chrono::Utc::now()).unwrap();
+    ended
+}
+
+/// The stored `ended_at` of `subscription`.
+async fn ended_at_of(
+    db: &TestDb,
+    subscription: &Subscription,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT ended_at FROM subscriptions WHERE id = $1")
+        .bind(subscription.id().as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .expect("Failed to fetch ended_at.")
+}
+
+/// Ending writes the status and `ended_at` as the entity holds them, with exactly one Audit Event,
+/// whatever Newsletter status or Subscription status it ends from; reads return the real
+/// `ended_at`.
+#[tokio::test]
+async fn ending_writes_status_and_ended_at_with_one_event() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let unsubscribing = ended(&pending, SubscriptionStatus::Unsubscribed);
+
+    assert_matches!(
+        store
+            .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+
+    assert_eq!(status_of(&db, &pending).await, "unsubscribed");
+    let stored_at = ended_at_of(&db, &pending).await.expect("ended_at is set");
+    assert_eq!(
+        stored_at.timestamp_micros(),
+        unsubscribing.ended_at().unwrap().timestamp_micros()
+    );
+    assert_eq!(
+        events_of(&db, "subscription.unsubscribed").await,
+        vec![(
+            "subscriber".to_string(),
+            Some(pending.subscriber().id().as_uuid()),
+            "subscription".to_string(),
+            pending.id().as_uuid().to_string(),
+            "{}".to_string(),
+        )]
+    );
+    let found = store
+        .find_subscription(pending.id())
+        .await
+        .unwrap()
+        .expect("the subscription");
+    assert_eq!(found.status(), SubscriptionStatus::Unsubscribed);
+    assert_eq!(found.ended_at(), Some(&stored_at));
+
+    // A Removal of a Confirmed Subscription of a Deleted Newsletter, with its reason.
+    let newsletters = TestNewsletters::new(&db).await;
+    let mut other = newsletters.published("Haskell Digest").await;
+    let other_pending = subscribe(&store, pending.subscriber(), &other, 1).await;
+    let mut confirmed_subscription = other_pending.clone();
+    confirmed_subscription
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+    assert_ok!(
+        store
+            .update_subscription_status(
+                &confirmed_subscription,
+                &confirmed(&confirmed_subscription)
+            )
+            .await
+    );
+    newsletters.delete(&mut other).await;
+    let removing = ended(&confirmed_subscription, SubscriptionStatus::Removed);
+    assert_matches!(
+        store
+            .end_subscription(
+                &removing,
+                &removed(&removing, &other).with_detail("reason", "spam")
+            )
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+    assert_eq!(status_of(&db, &removing).await, "removed");
+    assert!(ended_at_of(&db, &removing).await.is_some());
+    let events = events_of(&db, "subscription.removed").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "account");
+    assert_eq!(events[0].4, r#"{"reason": "spam"}"#);
+
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// Ending an ended Subscription stores nothing, its Audit Event included, and reports the stored
+/// status and time.
+#[tokio::test]
+async fn ending_an_ended_subscription_writes_nothing() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let unsubscribing = ended(&pending, SubscriptionStatus::Unsubscribed);
+    assert_matches!(
+        store
+            .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+    let stored_at = ended_at_of(&db, &pending).await.unwrap();
+    let events_before = count(&db, "SELECT count(*) FROM audit_events").await;
+    let changes_before = count(&db, "SELECT count(*) FROM change_records").await;
+
+    // A second ending that read the Subscription before the first committed.
+    let removing = ended(&pending, SubscriptionStatus::Removed);
+    let outcome = store
+        .end_subscription(&removing, &removed(&removing, &newsletter))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        EndOutcome::AlreadyEnded(SubscriptionStatus::Unsubscribed, stored_at)
+    );
+    assert_eq!(status_of(&db, &pending).await, "unsubscribed");
+    assert_eq!(ended_at_of(&db, &pending).await, Some(stored_at));
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM audit_events").await,
+        events_before
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM change_records").await,
+        changes_before
+    );
+    assert_eq!(events_of(&db, "subscription.removed").await.len(), 0);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// A Confirm of an ended Subscription is refused as Ended, not answered as success, and writes
+/// nothing.
+#[tokio::test]
+async fn confirming_an_unsubscribed_subscription_is_ended() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let unsubscribing = ended(&pending, SubscriptionStatus::Unsubscribed);
+    assert_matches!(
+        store
+            .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+
+    // A Confirm that read the Subscription Pending before the ending committed.
+    let mut confirming = pending.clone();
+    confirming
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+    assert_matches!(
+        store
+            .update_subscription_status(&confirming, &confirmed(&confirming))
+            .await,
+        Err(ConfirmError::Ended)
+    );
+
+    assert_eq!(status_of(&db, &pending).await, "unsubscribed");
+    assert_eq!(events_of(&db, "subscription.confirmed").await.len(), 0);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// Stands in for a Confirm in flight: its transaction has taken the Subscriber's row and the
+/// Subscription's, and written Confirmed, but not committed.
+async fn begin_confirm(db: &TestDb, subscription: &Subscription) -> Transaction<'static, Postgres> {
+    let subscriber = subscription.subscriber().id().as_uuid();
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT set_config('jarida.actor', 'subscriber:' || $1::text, true)")
+        .bind(subscriber)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to tag the transaction with its actor.");
+    sqlx::query("SELECT id FROM subscribers WHERE id = $1 FOR UPDATE")
+        .bind(subscriber)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to lock the subscriber.");
+    sqlx::query("SELECT id FROM subscriptions WHERE id = $1 FOR UPDATE")
+        .bind(subscription.id().as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to lock the subscription.");
+    sqlx::query("UPDATE subscriptions SET status = 'confirmed', updated_at = now() WHERE id = $1")
+        .bind(subscription.id().as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to confirm the subscription.");
+    sqlx::query(
+        "INSERT INTO audit_events \
+            (id, occurred_at, actor_kind, actor_subscriber_id, action, resource_type, resource_id) \
+         VALUES ($1, now(), 'subscriber', $2, 'subscription.confirmed', 'subscription', $3::text)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(subscriber)
+    .bind(subscription.id().as_uuid())
+    .execute(&mut *tx)
+    .await
+    .expect("Failed to record the audit event.");
+    tx
+}
+
+/// An Unsubscribe that read the Subscription Pending waits for a Confirm in flight, then ends the
+/// Confirmed Subscription: the ending wins and records its event.
+#[tokio::test]
+async fn an_unsubscribe_waits_for_an_in_flight_confirm_then_wins() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let confirming = begin_confirm(&db, &pending).await;
+
+    let unsubscribing = ended(&pending, SubscriptionStatus::Unsubscribed);
+    let ending = tokio::spawn({
+        let store = store.clone();
+        let unsubscribing = unsubscribing.clone();
+        async move {
+            store
+                .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+                .await
+        }
+    });
+    wait_until_blocked(&db, "FROM subscribers WHERE id = $1 FOR UPDATE", &ending).await;
+    assert_eq!(status_of(&db, &pending).await, "pending");
+
+    confirming
+        .commit()
+        .await
+        .expect("Failed to commit the confirm.");
+
+    assert_matches!(
+        ending.await.expect("the ending task panicked"),
+        Ok(EndOutcome::Ended)
+    );
+    assert_eq!(status_of(&db, &pending).await, "unsubscribed");
+    assert!(ended_at_of(&db, &pending).await.is_some());
+    assert_eq!(events_of(&db, "subscription.confirmed").await.len(), 1);
+    assert_eq!(events_of(&db, "subscription.unsubscribed").await.len(), 1);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// An Unsubscribe and a Removal that both read the Subscription live run one after the other: one
+/// ends it and records its event, the other reports the stored ending and records nothing.
+#[tokio::test]
+async fn two_concurrent_endings_record_one_event() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+
+    let mut holder = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT id FROM subscribers WHERE id = $1 FOR UPDATE")
+        .bind(pending.subscriber().id().as_uuid())
+        .execute(&mut *holder)
+        .await
+        .expect("Failed to lock the subscriber.");
+
+    let unsubscribing = ended(&pending, SubscriptionStatus::Unsubscribed);
+    let removing = ended(&pending, SubscriptionStatus::Removed);
+    let unsubscribe = tokio::spawn({
+        let store = store.clone();
+        let unsubscribing = unsubscribing.clone();
+        async move {
+            store
+                .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+                .await
+        }
+    });
+    let remove = tokio::spawn({
+        let store = store.clone();
+        let removing = removing.clone();
+        let newsletter = newsletter.clone();
+        async move {
+            store
+                .end_subscription(&removing, &removed(&removing, &newsletter))
+                .await
+        }
+    });
+    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%FROM subscribers WHERE id = $1 FOR UPDATE%' \
+               AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&db.pool())
+        .await
+        .expect("Failed to read pg_stat_activity.");
+        if blocked >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both endings should wait on the subscriber, {blocked} did"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    holder.commit().await.expect("Failed to release the lock.");
+    let outcomes = [
+        unsubscribe
+            .await
+            .expect("the unsubscribe task panicked")
+            .unwrap(),
+        remove.await.expect("the removal task panicked").unwrap(),
+    ];
+
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, EndOutcome::Ended))
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    let stored = status_of(&db, &pending).await;
+    let stored_at = ended_at_of(&db, &pending).await.unwrap();
+    let loser = outcomes
+        .iter()
+        .find_map(|o| match o {
+            EndOutcome::AlreadyEnded(status, at) => Some((*status, *at)),
+            EndOutcome::Ended => None,
+        })
+        .expect("one ending lost");
+    assert_eq!((loser.0.as_str(), loser.1), (stored.as_str(), stored_at));
+    let recorded = events_of(&db, "subscription.unsubscribed").await.len()
+        + events_of(&db, "subscription.removed").await.len();
+    assert_eq!(recorded, 1);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// The table itself refuses an ending status without `ended_at`, `ended_at` without an ending
+/// status, and a status that is not one of the five.
+#[tokio::test]
+async fn the_database_refuses_an_ended_status_without_ended_at() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let update = |status: &'static str, ended_at: &'static str| {
+        let sql = format!(
+            "UPDATE subscriptions SET status = '{status}', ended_at = {ended_at} WHERE id = $1"
+        );
+        let id = pending.id().as_uuid();
+        let pool = db.pool();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .execute(&pool)
+                .await
+        }
+    };
+
+    assert_err!(update("unsubscribed", "NULL").await);
+    assert_err!(update("closed", "NULL").await);
+    assert_err!(update("confirmed", "now()").await);
+    assert_err!(update("pending", "now()").await);
+    assert_err!(update("expired", "NULL").await);
+    assert_eq!(status_of(&db, &pending).await, "pending");
+
+    // The owner writes outside the app, so the successful update names its actor like a
+    // migration does, and leaves no unmatched change.
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT set_config('jarida.actor', 'migration:test-ended-status', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to tag the transaction with its actor.");
+    sqlx::query("UPDATE subscriptions SET status = 'removed', ended_at = now() WHERE id = $1")
+        .bind(pending.id().as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to end the subscription.");
+    tx.commit().await.expect("Failed to commit.");
+    assert_eq!(status_of(&db, &pending).await, "removed");
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// The latest Subscription by email is the newest by Subscribed At whatever its status, and only
+/// of the asked Newsletter.
+#[tokio::test]
+async fn latest_by_email_picks_the_newest_subscription() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletters = TestNewsletters::new(&db).await;
+    let rust = newsletters.published("Weekly Rust").await;
+    let haskell = newsletters.published("Haskell Digest").await;
+    let first = subscribe(&store, &ursula(), &rust, 0).await;
+    let unsubscribing = ended(&first, SubscriptionStatus::Unsubscribed);
+    assert_matches!(
+        store
+            .end_subscription(&unsubscribing, &unsubscribed(&unsubscribing))
+            .await,
+        Ok(EndOutcome::Ended)
+    );
+    let email = first.subscriber().email();
+
+    // Only the ended one so far: it is still the latest.
+    let latest = store
+        .find_latest_subscription_by_email(rust.id(), email)
+        .await
+        .unwrap()
+        .expect("the ended subscription");
+    assert_eq!(latest.id(), first.id());
+    assert_eq!(latest.status(), SubscriptionStatus::Unsubscribed);
+    assert!(latest.ended_at().is_some());
+
+    // Subscribing again makes the new Pending one the latest.
+    let second = Subscription::pending(first.subscriber().clone(), *rust.id());
+    assert_ok!(
+        store
+            .insert_subscription(
+                &second,
+                &ConfirmationToken::generate(),
+                Some(first.id()),
+                1,
+                &requested(&second)
+            )
+            .await
+    );
+    let latest = store
+        .find_latest_subscription_by_email(rust.id(), email)
+        .await
+        .unwrap()
+        .expect("the newest subscription");
+    assert_eq!(latest.id(), second.id());
+    assert_eq!(latest.status(), SubscriptionStatus::Pending);
+    assert_eq!(latest.ended_at(), None);
+    assert_eq!(latest.subscriber().email(), email);
+
+    // Other Newsletters, other emails and unknown ids find nothing.
+    assert!(
+        store
+            .find_latest_subscription_by_email(haskell.id(), email)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = EmailAddress::new("nobody@example.com").unwrap();
+    assert!(
+        store
+            .find_latest_subscription_by_email(rust.id(), &other)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .find_subscription(&jarida_lib::domain::newsletter::entities::id::SubscriptionId::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_no_unmatched_changes(&db).await;
 }

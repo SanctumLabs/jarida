@@ -1,4 +1,8 @@
+use serde::Deserialize;
+
 /// Supported execution environments for the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
 pub enum Environment {
     Local,
     Docker,

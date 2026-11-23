@@ -9,3 +9,4 @@ mod newsletters;
 mod object_storage;
 mod subscription_datastore;
 mod subscriptions;
+mod unsubscribe;
