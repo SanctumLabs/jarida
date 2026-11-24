@@ -100,7 +100,8 @@ The design has failed, even if it technically works, if any of these happen:
 
 - **Sign-up.** `POST /api/v1/publishers/sign-up` with `{email, password, display_name}` always answers `202`, whatever happens.
   - **Email not in use:** creates an `Unverified` Publisher Account, its Credential, and an empty Publisher Profile holding the display name, then emails a verification link.
-  - **Email already used by an Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in or reset your password."
+  - **Email used by an `Unverified` Publisher Account:** creates nothing and re-sends a fresh verification link, the same as resend. *My call.*
+  - **Email used by any other Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in or reset your password."
   - Either way, the response does not reveal which case happened.
 - **Password rules** are the existing ones from project 1.
 - **Verification Token.**
@@ -110,7 +111,9 @@ The design has failed, even if it technically works, if any of these happen:
 - **Verify.** `POST /api/v1/publishers/verify-email` with `{token}`. Two steps, as with unsubscribe: the email link opens a frontend page, and the page posts the token.
   - It moves the Account to `Active`.
   - Answers: `200`; `404` for an unknown or used token; `410` for an expired one.
-- **Resend.** `POST /api/v1/publishers/resend-verification` with `{email}` always answers `202`. *My call:* it is rate-limited per address, like the Confirmation Request Limit (3 an hour), with new settings for the limit.
+- **Resend.** `POST /api/v1/publishers/resend-verification` with `{email}` always answers `202`. *My calls:*
+  - It issues a new token only for an `Unverified` Publisher Account, and does nothing (no email) in every other case.
+  - Sign-up and resend share one rate limit per address, like the Confirmation Request Limit (3 an hour), with new settings for the limit.
 
 ### Publisher Profile and review
 
@@ -142,7 +145,7 @@ The design has failed, even if it technically works, if any of these happen:
 - `GET /api/v1/publisher/profile` and `PATCH /api/v1/publisher/profile` read and edit the Profile.
   - A PATCH that changes `legal_name` or `organisation` while `verified` moves the status to `awaiting_re_review`.
   - Other edits never change the Review Status.
-  - A PATCH while `suspended` is allowed but changes no status.
+  - A PATCH while `suspended` is allowed but changes no status. A legal name or organisation change is flagged for re-review on reinstate.
 - `POST /api/v1/publisher/profile/review` requests review.
   - Allowed from `not_submitted` (to `awaiting_review`) or `rejected` (to `awaiting_review`).
   - The required review fields must be present, otherwise `400` naming what is missing.
@@ -153,8 +156,10 @@ The design has failed, even if it technically works, if any of these happen:
 - `GET /api/v1/admin/publishers/{id}` returns the Profile, the Account's email and created time, and the Publisher's Newsletters (all statuses).
 - `POST /api/v1/admin/publishers/{id}/verify` is allowed from `awaiting_review` or `awaiting_re_review`, to `verified`.
 - `POST /api/v1/admin/publishers/{id}/reject` with `{reason}` is allowed from the same two statuses, to `rejected`. The reason is required, at most 1000 characters, and is sent to the Publisher. A rejection during re-review leaves their live Newsletters live. *My call:* rejecting a re-review keeps them live but blocks publishing more; suspension is the lever if they must come down.
-- `POST /api/v1/admin/publishers/{id}/suspend` with `{reason}` is allowed from `verified` or `awaiting_re_review`, to `suspended`. In the same transaction it unpublishes every Published Newsletter the Publisher owns. Subscribers are kept.
-- `POST /api/v1/admin/publishers/{id}/reinstate` goes from `suspended` to `verified`. *My call:* the Newsletters stay unpublished, and the Publisher republishes the ones they want.
+- `POST /api/v1/admin/publishers/{id}/suspend` with `{reason}` is allowed from `verified`, `awaiting_re_review` or `rejected`, to `suspended`. *My call:* `rejected` is included, so a Publisher rejected out of re-review with Newsletters still live can be taken down. The Profile stores `status_before_suspend`. In the same transaction it unpublishes every Published Newsletter the Publisher owns. Subscribers are kept.
+- `POST /api/v1/admin/publishers/{id}/reinstate` goes from `suspended` back to `status_before_suspend`. *My calls:*
+  - If the legal name or organisation changed while suspended, it goes to `awaiting_re_review` instead.
+  - Its Newsletters stay unpublished, and the Publisher republishes the ones they want.
 - A transition from the wrong status answers `409`.
 
 **Notifications.** These are emails through a new `PublisherNotifierPort`, implemented by the same senders as Invites (Resend and Log):
@@ -183,8 +188,9 @@ Re-review submission sends nothing. *My call.*
 - **Owners and Admins:** publish, unpublish and republish anything.
 - **Verified Publisher:** all three, on their own Newsletters.
 - **`awaiting_re_review` Publisher:** may unpublish, but may not publish or republish. *My call:* "can't publish anything that isn't already live" also covers republishing.
-- **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish (`403`, "your publisher profile must be verified first").
-- **`suspended` Publisher:** may not publish, republish, create or edit (`403`). They may log in and read.
+- **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish (`403`, "your publisher profile must be verified first"). *My call:* a `rejected` Publisher with Newsletters still live may unpublish them, since taking content down is always safe, but can't republish.
+- **`suspended` Publisher:** read-only. Create, edit, publish, republish, unpublish, delete and restore all answer `403`. They may log in and read.
+- *My call:* Owners and Admins keep full override, including republishing a suspended Publisher's Newsletter. It is deliberate, and audited as the Admin.
 
 **Routes.**
 - *My call:* the existing newsletter handlers are also mounted under `/api/v1/publisher/newsletters/...`. It is the same use cases with the same DTOs.
