@@ -1,0 +1,296 @@
+# Publisher accounts: design
+
+Status: draft for approval. Roadmap: the Publisher half of "Subscriber and Publisher accounts". Subscriber accounts stay in SanctumLabs/jarida#16.
+
+Related issues:
+- SanctumLabs/jarida#36: identity documents, deferred.
+- SanctumLabs/jarida#37: several roles on one Account, deferred.
+- SanctumLabs/jarida#13: posts and scheduling.
+
+## Intent
+
+Today only Admins run Newsletters. They are invited by an Owner, and any Admin can manage every Newsletter. People who want to run their own Newsletter have to ask an Admin.
+
+A **Publisher** is someone who signs up, gets checked by an Admin, and then runs their own Newsletters without help: creating, editing, publishing, unpublishing, republishing, deleting and restoring them. A Publisher manages only their own Newsletters, never anyone else's, and may have as many as they like.
+
+Posts, their schedule and their sending frequency are part of the same picture, but they belong to Newsletter Issue delivery (SanctumLabs/jarida#13). That project needs the outbox (SanctumLabs/jarida#11). This project gives Posts an owner and a publish state to build on.
+
+## Goals
+
+1. **Self-service sign-up.** Anyone can sign up as a Publisher with an email address and a password, then must verify the email address before logging in.
+2. **Publisher Profile and Admin review.** A Publisher submits a Profile. An Admin reviews it and verifies or rejects it, and the Publisher is emailed the outcome. A rejected Publisher can fix their Profile and ask for review again.
+3. **Ownership.** Every Newsletter has an owning Account.
+   - A Publisher can manage only the Newsletters they own.
+   - Owners and Admins can manage any Newsletter.
+4. **Publishing rights.**
+   - A Publisher can create and edit Draft Newsletters from the moment their email address is verified.
+   - Only a Verified Publisher who is not Suspended can publish.
+5. **Unpublish.** A Published Newsletter can be unpublished and later republished.
+   - Its Subscribers are kept.
+   - While it is unpublished, nothing is sent and it is hidden from the public.
+   - It can be edited.
+6. **Re-review.** When a Verified Publisher changes their legal name or organisation, they go back for review. Their live Newsletters stay live meanwhile.
+7. **Suspension.** An Admin can suspend a Verified Publisher, which unpublishes all their Newsletters while keeping the Subscribers, and can lift the suspension later.
+
+## Non-goals
+
+| Deferred | Where it goes |
+|---|---|
+| Posts, scheduling and sending frequency | SanctumLabs/jarida#13 |
+| Identity documents for review | SanctumLabs/jarida#36 |
+| One Account holding several roles (Admin and Publisher at once) | SanctumLabs/jarida#37 |
+| Subscriber logins | SanctumLabs/jarida#16 |
+| OAuth and magic-link login | Later |
+| Publisher-to-Publisher transfer of a Newsletter | Not asked for |
+| A frontend | None in this project |
+
+## Anti-goals
+
+The design has failed, even if it technically works, if any of these happen:
+
+- A Publisher can see, edit or act on another Publisher's Newsletter, or on an Admin's.
+- A Publisher who hasn't been verified, or who is Rejected or Suspended, gets a Newsletter in front of the public.
+- Sign-up or verification reveals whether an email address already has an Account.
+- An unpublished Newsletter sends anything, can be subscribed to, or loses Subscribers.
+- A Publisher change escapes the audit trail.
+
+## Decisions (agreed with the user)
+
+**Accounts and review**
+- A Publisher is a third Role on the existing Account (approach 1 below). Login, sessions, refresh tokens, password hashing, lockout and the audit trail are all reused.
+- Anyone can sign up. The email address must be verified.
+- An Admin reviews profile details only. Documents are deferred to SanctumLabs/jarida#36.
+- The Admin checks identity and details, then verifies or rejects. The Publisher is notified of the outcome.
+- A rejected Publisher keeps their Drafts, which stay unpublishable. They can fix their Profile and request review again, with no limit on how many times.
+- Before review, a Publisher whose email address is verified can create and edit Draft Newsletters, but cannot publish.
+- On a Verified Publisher, only changes to **legal name** or **organisation** trigger re-review. Their live Newsletters stay live, and re-review requests go to the front of the Admin review queue.
+
+**Unpublishing**
+- Unpublishing keeps the Subscribers and does not delete the Newsletter. Nothing is sent while it is unpublished.
+- On republish, sending resumes. Posts scheduled during the unpublished period go out then; that behaviour belongs to SanctumLabs/jarida#13.
+- An unpublished Newsletter can be edited: name, description and images.
+- To the public, an unpublished Newsletter looks like a Draft: it is not listed, and get and subscribe answer `404`.
+- A Pending Subscriber can still confirm, and Unsubscribe still works.
+- Every unpublish and republish is audited.
+
+**Admin powers and notifications**
+- Admins can suspend a Verified Publisher, and can still manage any Newsletter.
+- Notifications are emails, sent the same way Invites are.
+
+## Approaches
+
+1. **Publisher as a third Role on the existing Account. Chosen.** `Role::Publisher` sits beside Owner and Admin.
+   - It reuses everything project 1 built.
+   - Trade-off: one person can't be both an Admin and a Publisher on one login (SanctumLabs/jarida#37).
+2. **Separate Publisher accounts and logins.** This keeps Publishers fully apart from Admins, but duplicates the login stack: hashing, lockout, refresh tokens and audit. Every security fix would have to land twice. Rejected.
+3. **One Account with several roles.** This is the most flexible, but every permission check and the existing one-role code would change for a case nobody has asked for. Deferred to SanctumLabs/jarida#37.
+
+## Design
+
+### Account and Role
+
+- **Role.** `Role` gains `Publisher` (`publisher`).
+  - `can_manage_admins` is false for Publishers.
+  - `can_manage_newsletters` is replaced by an ownership-aware check (see Permissions).
+  - Publishers cannot invite or remove Accounts.
+- **Account Status** gains `Unverified`: signed up, email address not yet verified, may not log in. Publisher Accounts move from `Unverified` to `Active` when the email address is verified. `Removed` still means an Owner removed the Account. Admin and Owner Accounts never use `Unverified`.
+- **Login.** Publishers use the existing `POST /api/v1/auth/login`, `refresh` and `logout`, with the same lockout rules. An `Unverified` Account gets the same response as a wrong password, so login reveals nothing.
+
+### Sign-up and email verification
+
+- **Sign-up.** `POST /api/v1/publishers/sign-up` with `{email, password, display_name}` always answers `202`, whatever happens.
+  - **Email not in use:** creates an `Unverified` Publisher Account, its Credential, and an empty Publisher Profile holding the display name, then emails a verification link.
+  - **Email already used by an Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in or reset your password."
+  - Either way, the response does not reveal which case happened.
+- **Password rules** are the existing ones from project 1.
+- **Verification Token.**
+  - An opaque single-use token, built and stored the same way Invite Tokens are.
+  - It expires after `publishers.verification_expiry_hours`, default 24. *My call.*
+  - The link is `<publishers.verification_url>?token=…`. That setting is validated the same way as `invite_url`, including https in production.
+- **Verify.** `POST /api/v1/publishers/verify-email` with `{token}`. Two steps, as with unsubscribe: the email link opens a frontend page, and the page posts the token.
+  - It moves the Account to `Active`.
+  - Answers: `200`; `404` for an unknown or used token; `410` for an expired one.
+- **Resend.** `POST /api/v1/publishers/resend-verification` with `{email}` always answers `202`. *My call:* it is rate-limited per address, like the Confirmation Request Limit (3 an hour), with new settings for the limit.
+
+### Publisher Profile and review
+
+**Profile fields.** One Profile per Publisher Account:
+
+| Field | Required? | Notes |
+|---|---|---|
+| `display_name` | required | Shown publicly beside their Newsletters later |
+| `legal_name` | required for review | |
+| `organisation` | optional | |
+| `website` | optional | Absolute http(s) URL |
+| `description` | required for review | What they will publish |
+| `country` | optional | ISO 3166-1 alpha-2 |
+
+*My call:* the length limits follow the Newsletter values (names up to 100, description up to 2000). Each field is a value object.
+
+**Review Status.** Kept on the Profile, separate from the Account Status:
+
+| Status | Meaning |
+|---|---|
+| `not_submitted` | Signed up; the Profile has never been sent for review |
+| `awaiting_review` | First review requested |
+| `verified` | An Admin approved it. May publish. |
+| `rejected` | An Admin rejected it, with a reason. Drafts only. |
+| `awaiting_re_review` | Was Verified, then changed legal name or organisation. Live Newsletters stay live. |
+| `suspended` | An Admin suspended a Verified Publisher, with a reason |
+
+**Publisher endpoints.** All require a logged-in, `Active` Publisher.
+- `GET /api/v1/publisher/profile` and `PATCH /api/v1/publisher/profile` read and edit the Profile.
+  - A PATCH that changes `legal_name` or `organisation` while `verified` moves the status to `awaiting_re_review`.
+  - Other edits never change the Review Status.
+  - A PATCH while `suspended` is allowed but changes no status.
+- `POST /api/v1/publisher/profile/review` requests review.
+  - Allowed from `not_submitted` (to `awaiting_review`) or `rejected` (to `awaiting_review`).
+  - The required review fields must be present, otherwise `400` naming what is missing.
+  - From any other status it answers `409`.
+
+**Admin review endpoints.** Owners and Admins only; authentication runs first, as on every admin route.
+- `GET /api/v1/admin/publishers?status=…` returns the review queue. `awaiting_re_review` comes first, then `awaiting_review`, each oldest first.
+- `GET /api/v1/admin/publishers/{id}` returns the Profile, the Account's email and created time, and the Publisher's Newsletters (all statuses).
+- `POST /api/v1/admin/publishers/{id}/verify` is allowed from `awaiting_review` or `awaiting_re_review`, to `verified`.
+- `POST /api/v1/admin/publishers/{id}/reject` with `{reason}` is allowed from the same two statuses, to `rejected`. The reason is required, at most 1000 characters, and is sent to the Publisher. A rejection during re-review leaves their live Newsletters live. *My call:* rejecting a re-review keeps them live but blocks publishing more; suspension is the lever if they must come down.
+- `POST /api/v1/admin/publishers/{id}/suspend` with `{reason}` is allowed from `verified` or `awaiting_re_review`, to `suspended`. In the same transaction it unpublishes every Published Newsletter the Publisher owns. Subscribers are kept.
+- `POST /api/v1/admin/publishers/{id}/reinstate` goes from `suspended` to `verified`. *My call:* the Newsletters stay unpublished, and the Publisher republishes the ones they want.
+- A transition from the wrong status answers `409`.
+
+**Notifications.** These are emails through a new `PublisherNotifierPort`, implemented by the same senders as Invites (Resend and Log):
+- verification link
+- "already have an account"
+- verified
+- rejected, with the reason
+- suspended, with the reason
+- reinstated
+
+Re-review submission sends nothing. *My call.*
+
+### Newsletter ownership and permissions
+
+**Ownership.**
+- `newsletters.owner_id uuid NOT NULL REFERENCES accounts(id)`. The migration sets it to `created_by` for existing rows.
+- Created Newsletters are owned by their creator.
+- Ownership never changes in this project.
+
+**Permissions.** One domain rule, `may_manage(account, newsletter)`:
+- Owner and Admin may manage any Newsletter.
+- A Publisher may manage only Newsletters whose `owner_id` is their Account, and only while their Account is `Active`.
+- For a Newsletter the caller may not manage, every operation answers **`404`**, never `403`, so a Publisher cannot learn that someone else's Newsletter exists.
+
+**Publishing rights** apply on top of management:
+- **Owners and Admins:** publish, unpublish and republish anything.
+- **Verified Publisher:** all three, on their own Newsletters.
+- **`awaiting_re_review` Publisher:** may unpublish, but may not publish or republish. *My call:* "can't publish anything that isn't already live" also covers republishing.
+- **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish (`403`, "your publisher profile must be verified first").
+- **`suspended` Publisher:** may not publish, republish, create or edit (`403`). They may log in and read.
+
+**Routes.**
+- *My call:* the existing newsletter handlers are also mounted under `/api/v1/publisher/newsletters/...`. It is the same use cases with the same DTOs.
+- The service applies the permission rule, so the same code serves both scopes, but Publishers never call `/admin/...`.
+- Admin routes stay Owner and Admin only, so a Publisher token gets `403` there.
+
+**Names and slugs** stay unique across all Newsletters, whoever owns them, as today. *My call:* slugs are public and global, so names can't be per-Publisher.
+
+### Unpublish
+
+- **Status.** `NewsletterStatus` gains `Unpublished`.
+- **Transitions:**
+  - `Published → Unpublished` (unpublish)
+  - `Unpublished → Published` (republish)
+  - `Draft → Published` (publish, as today)
+- **Delete** is allowed from Draft, Published and Unpublished.
+- **Restore** returns the Newsletter to the status it had when it was deleted. This replaces today's "Published if `published_at` is set". *My call:* the status is stored as `status_before_delete`.
+- **Endpoints:** `POST …/{id}/unpublish`, and `POST …/{id}/publish` serves both publish and republish.
+  - Unpublishing an Unpublished Newsletter is a no-op `200`, the same as publishing twice.
+  - Unpublishing a Draft or Deleted Newsletter answers `409`.
+- **Public view.** It is hidden from the public list, and get and subscribe answer `404`.
+- **Subscriptions** are untouched: Confirm still works, Unsubscribe still works, and Removal still works.
+- **Images and edits** are allowed while unpublished, as on a Draft.
+- **Locking.** Unpublish takes `FOR NO KEY UPDATE` on the Newsletter row, like every other Newsletter write, so it serialises with Subscribe and Confirm.
+- **Audit:** `newsletter.unpublished`, and `newsletter.published` for a republish, with details `{republish: "true"}`.
+
+### Audit
+
+Every new write records an Audit Event first, in the same transaction, with `jarida.actor` set.
+
+**Actors:**
+- The Publisher Account for their own actions.
+- The Admin for review actions.
+- The Publisher's own new Account for sign-up. *My call:* the Account is created in the same transaction as its event.
+
+**New actions:**
+- `publisher.signed_up`
+- `publisher.email_verified`
+- `publisher.profile_updated` (with the changed fields)
+- `publisher.review_requested`
+- `publisher.verified`
+- `publisher.rejected` (with the reason)
+- `publisher.suspended` (with the reason)
+- `publisher.reinstated`
+- `newsletter.unpublished`
+
+**Change Records.** New tables get `record_change()` triggers. Excluded columns: the verification token hash, and the legal name in Change Records. *My call:* the legal name is personal data; Audit Event details record which fields changed, not their values.
+
+### Settings
+
+- `publishers.verification_expiry_hours`, default 24.
+- `publishers.verification_url`, which is required, has no default, and must be https in production.
+- `publishers.verification_requests_per_period` and `publishers.verification_request_period_minutes`, defaults 3 and 60.
+
+### CONTEXT.md
+
+**New terms:** Publisher, Publisher Profile, Review Status (and its values), Verification Token, Unpublished, Re-review, Suspension and Owner (of a Newsletter). Note that "Owner (Role)" and "owner of a Newsletter" are different things. *My call:* in code, use `owner_id` or "owning Account", and keep "Owner" for the Role.
+
+**Corrections:**
+- Admins no longer "run the Newsletters" alone.
+- "Any Admin can manage every Newsletter" stays true.
+- The Newsletter lifecycle gains Unpublished.
+- Restore returns the Newsletter to its status before Delete.
+
+## Constraints
+
+**AGENTS.md conventions:**
+- layering
+- value objects parsed at the edge
+- one error enum per operation
+- `ApiV1::scope` app data
+- `query!` with `.sqlx/`
+- append-only migrations with grants
+- audit-first transactions
+- Conventional Commits
+- CONTEXT.md in the same change
+
+**Migrations:** they carry existing rows forward. `owner_id` comes from `created_by`, and `status_before_delete` for existing Deleted rows comes from `published_at`. A migration that changes rows in an audited table sets `jarida.actor`.
+
+## Tests that matter
+
+- **Isolation:** for every Newsletter endpoint, Publisher A gets `404` on Publisher B's Newsletter, and on an Admin's. Admins reach all of them.
+- **Publishing gates:**
+  - `not_submitted`, `awaiting_review` and `rejected` Publishers can create and edit Drafts but get `403` on publish.
+  - `awaiting_re_review` Publishers can unpublish but not publish or republish.
+  - Suspended Publishers can only read.
+- **Sign-up and enumeration:**
+  - Sign-up with an existing email answers `202` and creates nothing.
+  - An Unverified login looks like a bad password.
+  - Resend is rate-limited.
+  - The verification token is single-use and expires.
+- **Review flow:** sign up, verify, submit, reject (email has the reason), edit, resubmit, verify.
+- **Re-review:** a legal name change moves the Publisher to `awaiting_re_review`, a website change does not, and their live Newsletters stay Published.
+- **Suspension:** it unpublishes all their Published Newsletters in one transaction, keeps Subscribers, and Subscribe then answers `404`. Reinstating leaves them unpublished.
+- **Unpublish:**
+  - The public get and list hide it.
+  - Subscribe answers `404`, while Confirm and Unsubscribe still work.
+  - Republish brings it back.
+  - Delete then Restore returns it to Unpublished.
+  - Unpublish racing Subscribe serialises.
+- **Audit:** no unmatched Change Records across the whole flow.
+
+## Left to the builder
+
+- Module and file layout within the conventions, and the error enum names.
+- Whether the Profile lives in the `access` context or a new `publishing` context. *Lean:* `access`, beside Account.
+- Exact email copy.
+- Migration names.
+- Whether the admin review list paginates. Mirror the existing admin list.
