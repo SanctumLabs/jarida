@@ -239,7 +239,11 @@ where
                     AuditAction::AccountInvited,
                 ),
                 Some(account) => match account.status() {
-                    AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
+                    // An Unverified Account is a Publisher that signed up, never an Invite, so
+                    // it is never turned into an Admin here.
+                    AccountStatus::Active | AccountStatus::Unverified => {
+                        return Err(InviteAdminError::AlreadyActive);
+                    }
                     AccountStatus::Invited => (account, AuditAction::InviteResent),
                     AccountStatus::Removed => {
                         let mut account = account;
@@ -283,7 +287,10 @@ where
                 .ok_or(InviteAdminError::NotFound)?;
             match account.status() {
                 AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
-                AccountStatus::Removed => return Err(InviteAdminError::NotFound),
+                // An Unverified Account has no Invite to resend.
+                AccountStatus::Removed | AccountStatus::Unverified => {
+                    return Err(InviteAdminError::NotFound);
+                }
                 AccountStatus::Invited => {}
             }
             match self

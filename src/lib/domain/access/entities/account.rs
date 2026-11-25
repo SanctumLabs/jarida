@@ -23,6 +23,10 @@ pub struct AccountNotInvited;
 #[error("an active account cannot be invited again")]
 pub struct AccountAlreadyActive;
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("only an unverified account can verify its email address")]
+pub struct NotUnverified;
+
 impl Account {
     /// A new Owner, who needs no Invite and is Active at once.
     pub fn owner(email: EmailAddress) -> Self {
@@ -73,6 +77,15 @@ impl Account {
         Ok(())
     }
 
+    /// An Unverified Publisher proved they own their email address and may now log in.
+    pub fn verify_email(&mut self) -> Result<(), NotUnverified> {
+        if self.status != AccountStatus::Unverified {
+            return Err(NotUnverified);
+        }
+        self.status = AccountStatus::Active;
+        Ok(())
+    }
+
     /// Invite the Account again: an Invited one stays Invited (with a new Invite), a Removed one
     /// becomes Invited. Invitations are for Admins, so the Account comes back as an Admin, even
     /// if it was an Owner. An Active one has nothing to be invited to.
@@ -94,6 +107,7 @@ impl Account {
 mod tests {
     use super::Account;
     use crate::domain::access::values::{AccountStatus, Role};
+    use crate::domain::shared::ids::AccountId;
     use crate::domain::shared::values::email::EmailAddress;
 
     fn email() -> EmailAddress {
@@ -175,5 +189,38 @@ mod tests {
         assert!(Account::owner(email()).is_active());
         assert_eq!(Account::owner(email()).role(), Role::Owner);
         assert_eq!(invited().status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn an_unverified_account_is_not_active() {
+        let account = Account::restore(
+            AccountId::new(),
+            email(),
+            Role::Publisher,
+            AccountStatus::Unverified,
+        );
+        assert!(!account.is_active());
+    }
+
+    #[test]
+    fn verifying_the_email_activates_an_unverified_account() {
+        let mut account = Account::restore(
+            AccountId::new(),
+            email(),
+            Role::Publisher,
+            AccountStatus::Unverified,
+        );
+        account.verify_email().unwrap();
+        assert_eq!(account.status(), AccountStatus::Active);
+        assert!(account.is_active());
+    }
+
+    #[test]
+    fn only_an_unverified_account_verifies_its_email() {
+        for mut account in [invited(), Account::owner(email())] {
+            let before = account.status();
+            assert!(account.verify_email().is_err());
+            assert_eq!(account.status(), before);
+        }
     }
 }

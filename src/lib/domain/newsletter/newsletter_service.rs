@@ -78,7 +78,7 @@ where
 }
 
 fn may_manage_newsletters(caller: &AuthenticatedAccount) -> bool {
-    caller.account.role().can_manage_newsletters()
+    caller.account.role().is_staff()
 }
 
 fn event(
