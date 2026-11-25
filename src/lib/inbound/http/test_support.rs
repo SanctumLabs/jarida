@@ -24,7 +24,8 @@ use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, Confi
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
-    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UnpublishError, UpdateNewsletter,
+    UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
@@ -403,6 +404,14 @@ macro_rules! unimplemented_newsletter_admin_operations {
             unimplemented!("this test never publishes a newsletter")
         }
 
+        async fn unpublish(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, UnpublishError> {
+            unimplemented!("this test never unpublishes a newsletter")
+        }
+
         async fn delete(
             &self,
             _: &AuthenticatedAccount,
@@ -662,6 +671,24 @@ impl NewsletterServicePort for StubNewsletterService {
         }
     }
 
+    async fn unpublish(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, UnpublishError> {
+        self.record(format!("unpublish {}", id.as_uuid()));
+        match self.admin {
+            NewsletterOutcome::Succeeds => {
+                let mut newsletter = self.found(Some(id));
+                newsletter.unpublish().ok();
+                Ok(newsletter)
+            }
+            NewsletterOutcome::Forbidden => Err(UnpublishError::Forbidden),
+            NewsletterOutcome::NotFound => Err(UnpublishError::NotFound),
+            _ => Err(self.unexpected("unpublish").into()),
+        }
+    }
+
     async fn delete(
         &self,
         _: &AuthenticatedAccount,
@@ -889,6 +916,7 @@ impl StubAccessService {
             caller: AuthenticatedAccount {
                 account,
                 session_id: SessionId::new(),
+                publisher: None,
             },
             outcome,
             listed: Vec::new(),
@@ -1125,6 +1153,7 @@ pub(crate) fn newsletter_fixture(
     use chrono::Utc;
 
     let name = NewsletterName::new(name).unwrap();
+    let creator = AccountId::new();
     let stamp = || Stamp {
         at: Utc::now(),
         by: AccountId::new(),
@@ -1134,8 +1163,10 @@ pub(crate) fn newsletter_fixture(
         name.clone(),
         Slug::from_name(&name),
         Description::new("Notes on writing").unwrap(),
-        AccountId::new(),
+        creator,
+        creator,
         status,
+        (status == NewsletterStatus::Deleted).then_some(NewsletterStatus::Published),
         (status != NewsletterStatus::Draft).then(stamp),
         (status == NewsletterStatus::Deleted).then(stamp),
         icon.map(|k| ObjectKey::new(k.to_string()).unwrap()),
@@ -1153,6 +1184,7 @@ pub(crate) fn deleted_fixture(name: &str, days_ago: i64) -> Newsletter {
     use chrono::{TimeDelta, Utc};
 
     let name = NewsletterName::new(name).unwrap();
+    let creator = AccountId::new();
     let stamp = |at| Stamp {
         at,
         by: AccountId::new(),
@@ -1162,8 +1194,10 @@ pub(crate) fn deleted_fixture(name: &str, days_ago: i64) -> Newsletter {
         name.clone(),
         Slug::from_name(&name),
         Description::new("Notes on writing").unwrap(),
-        AccountId::new(),
+        creator,
+        creator,
         NewsletterStatus::Deleted,
+        Some(NewsletterStatus::Draft),
         None,
         Some(stamp(Utc::now() - TimeDelta::days(days_ago))),
         None,

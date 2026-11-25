@@ -108,6 +108,22 @@ pub enum PublishNewsletterError {
 }
 
 #[derive(Debug, Error)]
+pub enum UnpublishError {
+    #[error("no such newsletter")]
+    NotFound,
+
+    #[error("the caller may not unpublish newsletters")]
+    Forbidden,
+
+    /// The Newsletter is a Draft or Deleted, so there is nothing to take down.
+    #[error("the newsletter is not published")]
+    NotPublished,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
 pub enum DeleteNewsletterError {
     #[error("the caller may not manage newsletters")]
     Forbidden,

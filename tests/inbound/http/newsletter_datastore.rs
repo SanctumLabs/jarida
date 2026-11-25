@@ -327,6 +327,7 @@ async fn names_collide_ignoring_case_and_space() {
             .update(
                 &renamed,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &renamed)
             )
@@ -340,6 +341,7 @@ async fn names_collide_ignoring_case_and_space() {
             .update(
                 &recased,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &recased)
             )
@@ -551,6 +553,7 @@ async fn renaming_to_the_name_of_an_expired_deleted_newsletter_purges_it() {
             .update(
                 &renamed,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &renamed)
             )
@@ -580,6 +583,7 @@ async fn update_stores_the_new_state() {
             .update(
                 &newsletter,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterPublished, &newsletter)
             )
@@ -596,6 +600,7 @@ async fn update_stores_the_new_state() {
             .update(
                 &newsletter,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, &newsletter)
             )
@@ -624,6 +629,7 @@ async fn update_refuses_a_stale_status() {
             .update(
                 &stale,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &stale)
             )
@@ -645,6 +651,7 @@ async fn update_refuses_a_stale_status() {
             .update(
                 &unknown,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &unknown)
             )
@@ -860,6 +867,7 @@ async fn images_of_a_deleted_newsletter_cannot_change() {
             .update(
                 &newsletter,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, &newsletter)
             )
@@ -938,7 +946,7 @@ async fn published_newsletters_list_newest_first_and_paginate() {
     assert!(third.is_empty());
 
     // Admins see every Newsletter that is not purged, newest first.
-    let admins = store.list_for_admins().await.unwrap();
+    let admins = store.list_for_admins(None).await.unwrap();
     assert_eq!(admins.len(), 5);
     assert_eq!(admins[0].name().as_ref(), "Hidden deleted");
     assert_eq!(admins[4].name().as_ref(), "B oldest");
@@ -991,7 +999,7 @@ async fn purged_newsletters_are_never_found() {
 
     assert_eq!(status_of(&db.pool(), &expired).await, "purged");
     assert_none!(store.find(expired.id()).await.unwrap());
-    let admins = store.list_for_admins().await.unwrap();
+    let admins = store.list_for_admins(None).await.unwrap();
     assert!(admins.iter().all(|n| n.id() != expired.id()));
     assert_eq!(admins.len(), 1);
     let public = store
@@ -1005,6 +1013,7 @@ async fn purged_newsletters_are_never_found() {
             .update(
                 &expired,
                 NewsletterStatus::Deleted,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterRestored, &expired)
             )
@@ -1025,7 +1034,9 @@ async fn the_database_rejects_a_deleted_newsletter_without_deleted_at() {
         Slug::new("weekly-rust").unwrap(),
         Description::new("About it").unwrap(),
         by,
+        by,
         NewsletterStatus::Deleted,
+        Some(NewsletterStatus::Draft),
         None,
         None,
         None,
@@ -1362,6 +1373,7 @@ async fn delete_long_ago(store: &NewsletterDatastore, by: AccountId, newsletter:
             .update(
                 newsletter,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, newsletter)
             )
@@ -1457,6 +1469,7 @@ async fn a_purged_newsletters_subscriber_can_subscribe_to_a_new_newsletter_with_
             .update(
                 &new,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterPublished, &new)
             )

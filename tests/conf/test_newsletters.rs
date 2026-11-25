@@ -122,6 +122,7 @@ impl TestNewsletters {
             .update(
                 newsletter,
                 read_status,
+                None,
                 Self::purgeable_before(),
                 &self.event(action, newsletter),
             )

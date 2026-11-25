@@ -9,6 +9,9 @@ pub enum NewsletterStatus {
     Draft,
     /// Listed publicly and open to Subscribes.
     Published,
+    /// Taken down from Published: invisible to the public and open to no new Subscribes, with its
+    /// Subscribers kept. It can be Published again.
+    Unpublished,
     Deleted,
 }
 
@@ -21,6 +24,7 @@ impl NewsletterStatus {
         match self {
             NewsletterStatus::Draft => "draft",
             NewsletterStatus::Published => "published",
+            NewsletterStatus::Unpublished => "unpublished",
             NewsletterStatus::Deleted => "deleted",
         }
     }
@@ -33,6 +37,7 @@ impl TryFrom<&str> for NewsletterStatus {
         match raw {
             "draft" => Ok(Self::Draft),
             "published" => Ok(Self::Published),
+            "unpublished" => Ok(Self::Unpublished),
             "deleted" => Ok(Self::Deleted),
             other => Err(NewsletterStatusError(other.to_string())),
         }
@@ -55,10 +60,16 @@ mod tests {
         for status in [
             NewsletterStatus::Draft,
             NewsletterStatus::Published,
+            NewsletterStatus::Unpublished,
             NewsletterStatus::Deleted,
         ] {
             assert_eq!(NewsletterStatus::try_from(status.as_str()).unwrap(), status);
         }
+    }
+
+    #[test]
+    fn unpublished_is_stored_as_unpublished() {
+        assert_eq!(NewsletterStatus::Unpublished.as_str(), "unpublished");
     }
 
     #[test]

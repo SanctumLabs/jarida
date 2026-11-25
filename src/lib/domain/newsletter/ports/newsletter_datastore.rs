@@ -1,3 +1,4 @@
+use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
@@ -7,6 +8,7 @@ use crate::domain::newsletter::values::image_kind::ImageKind;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::slug::Slug;
+use crate::domain::shared::ids::AccountId;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
@@ -29,6 +31,11 @@ pub enum UpdateNewsletterStoreError {
     /// The Newsletter is no longer in the status the caller read: a concurrent write changed it.
     #[error("the newsletter changed while it was being updated")]
     StatusChanged,
+
+    /// The Owner's Publisher standing is no longer the one the caller acted on: a concurrent
+    /// review, suspension or reinstatement changed it.
+    #[error("the publisher's standing changed while the newsletter was being updated")]
+    StandingChanged,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -94,11 +101,20 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Slug, SaveNewsletterError>> + Send;
 
     /// Asynchronously store the current state of an existing Newsletter, which the caller changed
-    /// from the state it read with status `read_status`. Purges as [Self::insert] does when the
-    /// name collides.
+    /// from the state it read with status `read_status`: everything [Newsletter] holds but its
+    /// Slug, `created_by` and images, including its `owner_id` and `status_before_delete`. Purges
+    /// as [Self::insert] does when the name collides.
+    ///
+    /// A Publisher's Publish or Unpublish passes `expected_standing`, the standing the Publisher
+    /// was authenticated with. The datastore then re-checks it against the stored Publisher
+    /// Profile of the Newsletter's Owner, under a lock that a change of that Profile waits for,
+    /// so the write cannot land after a suspension that the caller did not see.
     ///
     /// # Errors
     ///
+    /// - MUST return [UpdateNewsletterStoreError::StandingChanged] when `expected_standing` is
+    ///   given and the Owner has no Publisher Profile or its Review Status differs, atomically with
+    ///   writing. Nothing is persisted then.
     /// - MUST return [UpdateNewsletterStoreError::StatusChanged] unless the stored status equals
     ///   `read_status`, atomically with writing. Nothing is persisted then.
     /// - MUST return [UpdateNewsletterStoreError::NameTaken] if another Newsletter that is not
@@ -107,6 +123,7 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         &self,
         newsletter: &Newsletter,
         read_status: NewsletterStatus,
+        expected_standing: Option<&PublisherStanding>,
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), UpdateNewsletterStoreError>> + Send;
@@ -132,9 +149,11 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         page: Page,
     ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
 
-    /// Asynchronously list every Newsletter that is not purged, in any status, newest first.
+    /// Asynchronously list every Newsletter that is not purged, in any status, newest first; only
+    /// those whose `owner_id` is `owner`, when it is given.
     fn list_for_admins(
         &self,
+        owner: Option<&AccountId>,
     ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
 
     /// Asynchronously record that an upload of `kind` for the Newsletter was issued under `key`:
@@ -142,8 +161,8 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     ///
     /// # Errors
     ///
-    /// - MUST return [StartImageUploadStoreError::Deleted] unless the Newsletter is Draft or
-    ///   Published, judged under a lock that waits for an uncommitted Delete. Nothing is persisted
+    /// - MUST return [StartImageUploadStoreError::Deleted] unless the Newsletter is Draft,
+    ///   Published or Unpublished, judged under a lock that waits for an uncommitted Delete. Nothing is persisted
     ///   then.
     fn start_image_upload(
         &self,

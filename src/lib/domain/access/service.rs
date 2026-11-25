@@ -516,6 +516,8 @@ where
         Ok(AuthenticatedAccount {
             account,
             session_id: claims.session_id,
+            // Task 5 loads a Publisher's standing here; until then no Account is a Publisher.
+            publisher: None,
         })
     }
 
@@ -1640,7 +1642,8 @@ mod tests {
             authenticated,
             AuthenticatedAccount {
                 account: account.clone(),
-                session_id
+                session_id,
+                publisher: None,
             }
         );
         assert_eq!(authenticated.actor(), Actor::Account(account.id()));
@@ -1695,6 +1698,7 @@ mod tests {
         AuthenticatedAccount {
             account,
             session_id: SessionId::new(),
+            publisher: None,
         }
     }
 

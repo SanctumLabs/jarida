@@ -1679,6 +1679,7 @@ mod tests {
                 AccountStatus::Active,
             ),
             session_id: SessionId::new(),
+            publisher: None,
         }
     }
 

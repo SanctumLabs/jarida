@@ -49,7 +49,7 @@ A Newsletter taken down from Published, by its Owner, an Admin, or because its P
 _Avoid_: archived, hidden, taken offline
 
 **Restore**:
-Someone who may manage the Newsletter bringing a Deleted Newsletter back within its Restore Window, to the status it had before it was Deleted (Draft, Published or Unpublished). Its Subscriptions return with it.
+Someone who may manage the Newsletter bringing a Deleted Newsletter back within its Restore Window, to the status it had before it was Deleted (Draft, Published or Unpublished). Its Subscriptions return with it. Restoring a Newsletter to Published publishes it again, so a Publisher may do it only while they may Publish.
 _Avoid_: undelete, recover, reinstate
 
 **Permanently Deleted**:

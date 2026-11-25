@@ -1,3 +1,5 @@
+use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
+use crate::domain::access::values::ReviewStatus;
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
@@ -73,14 +75,28 @@ impl TryFrom<NewsletterRow> for Newsletter {
 
     fn try_from(row: NewsletterRow) -> Result<Self, Self::Error> {
         let context = || format!("newsletter {} is stored with invalid data", row.id);
+        let status = NewsletterStatus::try_from(row.status.as_str()).with_context(context)?;
+        let published = stamp(row.published_at, row.published_by).with_context(context)?;
+        // Until `owner_id` and `status_before_delete` are stored (Task 3): every Newsletter is
+        // owned by its creator, and a Deleted one returns to Published if it ever was, as the
+        // migration that adds the column backfills it.
+        let owner_id = AccountId::from(row.created_by);
+        let status_before_delete =
+            (status == NewsletterStatus::Deleted).then_some(if published.is_some() {
+                NewsletterStatus::Published
+            } else {
+                NewsletterStatus::Draft
+            });
         Ok(Newsletter::restore_from_storage(
             NewsletterId::from(row.id),
             NewsletterName::new(&row.name).with_context(context)?,
             Slug::new(&row.slug).with_context(context)?,
             Description::new(&row.description).with_context(context)?,
             AccountId::from(row.created_by),
-            NewsletterStatus::try_from(row.status.as_str()).with_context(context)?,
-            stamp(row.published_at, row.published_by).with_context(context)?,
+            owner_id,
+            status,
+            status_before_delete,
+            published,
             stamp(row.deleted_at, row.deleted_by).with_context(context)?,
             row.icon
                 .map(ObjectKey::new)
@@ -247,6 +263,33 @@ impl NewsletterDatastore {
         Ok(())
     }
 
+    /// Fails unless `newsletter` is one the current schema can hold: owned by its creator, never
+    /// Unpublished, and Deleted only from Draft or Published. Storing the rest comes with the
+    /// columns for it.
+    fn ensure_storable(newsletter: &Newsletter) -> Result<(), anyhow::Error> {
+        if newsletter.owner_id() != newsletter.created_by()
+            || newsletter.status() == NewsletterStatus::Unpublished
+            || newsletter.status_before_delete() == Some(NewsletterStatus::Unpublished)
+        {
+            return Err(anyhow!(
+                "storing owners and unpublished newsletters is implemented in Task 3"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Locks the Publisher Profile of `owner` so that a change to it waits for this transaction,
+    /// and reads its Review Status, if there is one. The caller takes it before any Newsletter
+    /// row.
+    async fn publisher_standing_for_update(
+        _tx: &mut Transaction<'_, Postgres>,
+        _owner: &AccountId,
+    ) -> Result<Option<ReviewStatus>, anyhow::Error> {
+        Err(anyhow!(
+            "re-checking a publisher's standing is implemented in Task 3"
+        ))
+    }
+
     /// One attempt to store `newsletter` under the first free Slug.
     async fn try_insert(
         &self,
@@ -359,6 +402,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<Slug, SaveNewsletterError> {
+        Self::ensure_storable(newsletter)?;
         for _ in 0..SLUG_ATTEMPTS {
             match self.try_insert(newsletter, purgeable_before, event).await {
                 Ok(slug) => return Ok(slug),
@@ -388,11 +432,22 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         read_status: NewsletterStatus,
+        expected_standing: Option<&PublisherStanding>,
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), UpdateNewsletterStoreError> {
+        Self::ensure_storable(newsletter)?;
         let mut tx = self.begin().await?;
         let name_key = newsletter.name().key();
+
+        // The Owner's Profile is locked before any Newsletter row.
+        if let Some(expected) = expected_standing {
+            let stored =
+                Self::publisher_standing_for_update(&mut tx, newsletter.owner_id()).await?;
+            if stored != Some(expected.review_status) {
+                return Err(UpdateNewsletterStoreError::StandingChanged);
+            }
+        }
 
         // The Newsletter and every other one that holds the name, locked in one statement in id
         // order.
@@ -535,7 +590,15 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     }
 
     #[tracing::instrument(name = "List newsletters for admins in the database", skip_all)]
-    async fn list_for_admins(&self) -> Result<Vec<Newsletter>, anyhow::Error> {
+    async fn list_for_admins(
+        &self,
+        owner: Option<&AccountId>,
+    ) -> Result<Vec<Newsletter>, anyhow::Error> {
+        if owner.is_some() {
+            return Err(anyhow!(
+                "listing the newsletters of one owner is implemented in Task 3"
+            ));
+        }
         let rows = sqlx::query_as!(
             NewsletterRow,
             r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
@@ -582,7 +645,10 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         .fetch_optional(&mut *tx)
         .await
         .with_context(|| format!("failed to lock newsletter {}", id.as_uuid()))?;
-        if !matches!(status.as_deref(), Some("draft" | "published")) {
+        if !matches!(
+            status.as_deref(),
+            Some("draft" | "published" | "unpublished")
+        ) {
             return Err(StartImageUploadStoreError::Deleted);
         }
 
