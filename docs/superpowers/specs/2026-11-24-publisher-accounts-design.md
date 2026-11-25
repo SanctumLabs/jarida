@@ -17,7 +17,7 @@ Posts, their schedule and their sending frequency are part of the same picture, 
 
 ## Goals
 
-1. **Self-service sign-up.** Anyone can sign up as a Publisher with an email address and a password, then must verify the email address before logging in.
+1. **Self-service sign-up.** Anyone can sign up as a Publisher with an email address and a display name, then verifies the email address and sets a password from the verification link before logging in.
 2. **Publisher Profile and Admin review.** A Publisher submits a Profile. An Admin reviews it and verifies or rejects it, and the Publisher is emailed the outcome. A rejected Publisher can fix their Profile and ask for review again.
 3. **Ownership.** Every Newsletter has an owning Account.
    - A Publisher can manage only the Newsletters they own.
@@ -100,19 +100,20 @@ The design has failed, even if it technically works, if any of these happen:
 
 ### Sign-up and email verification
 
-- **Sign-up.** `POST /api/v1/publishers/sign-up` with `{email, password, display_name}` always answers `202`, whatever happens.
-  - **Email not in use:** creates an `Unverified` Publisher Account, its Credential, and an empty Publisher Profile holding the display name, then emails a verification link.
+- **Sign-up.** `POST /api/v1/publishers/sign-up` with `{email, display_name}` always answers `202`, whatever happens.
+  - **Email not in use:** creates an `Unverified` Publisher Account with no Credential, and an empty Publisher Profile holding the display name, then emails a verification link.
   - **Email used by an `Unverified` Publisher Account:** creates nothing and re-sends a fresh verification link, the same as resend. *My call.*
   - **Email used by any other Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in or reset your password."
   - Either way, the response does not reveal which case happened.
+- **No password at sign-up.** The password is set at verification, as with accepting an invite. Whoever signs up with someone else's address never holds a password for that Account, so a later verification by the real owner cannot hand an attacker a working login (account pre-hijacking). *User decision.*
 - **Password rules** are the existing ones from project 1.
 - **Verification Token.**
   - An opaque single-use token, built and stored the same way Invite Tokens are.
   - It expires after `publishers.verification_expiry_hours`, default 24. *My call.*
   - The link is `<publishers.verification_url>?token=…`. That setting is validated the same way as `invite_url`, including https in production.
-- **Verify.** `POST /api/v1/publishers/verify-email` with `{token}`. Two steps, as with unsubscribe: the email link opens a frontend page, and the page posts the token.
-  - It moves the Account to `Active`.
-  - Answers: `200`; `404` for an unknown or used token; `410` for an expired one.
+- **Verify.** `POST /api/v1/publishers/verify-email` with `{token, password}`. Two steps, as with accepting an invite: the email link opens a frontend page, the person chooses a password, and the page posts both.
+  - It creates the Credential and moves the Account to `Active` in one transaction.
+  - Answers: `200`; `400` for a password that breaks the rules; `404` for an unknown or used token; `410` for an expired one. A rejected password leaves the token unused.
 - **Resend.** `POST /api/v1/publishers/resend-verification` with `{email}` always answers `202`. *My calls:*
   - It issues a new token only for an `Unverified` Publisher Account, and does nothing (no email) in every other case.
   - Sign-up and resend share one rate limit per address, like the Confirmation Request Limit (3 an hour), with new settings for the limit.

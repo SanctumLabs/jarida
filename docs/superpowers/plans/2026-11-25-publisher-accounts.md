@@ -242,8 +242,8 @@
     - `send_suspended(&EmailAddress, &Reason)`
     - `send_reinstated(&EmailAddress)`
   - `PublisherServicePort` methods:
-    - `sign_up(SignUp { email, password, display_name }) -> Result<(), SignUpError>`, with `SignUpError::{Unknown}`. Every other outcome is `Ok`.
-    - `verify_email(&VerificationToken) -> Result<(), VerifyEmailError>`, with `VerifyEmailError::{UnknownToken, Expired, Unknown}`.
+    - `sign_up(SignUp { email, display_name }) -> Result<(), SignUpError>`, with `SignUpError::{Unknown}`. Every other outcome is `Ok`.
+    - `verify_email(&VerificationToken, Password) -> Result<(), VerifyEmailError>`, with `VerifyEmailError::{UnknownToken, Expired, Unknown}`. It creates the Credential and activates the Account in one transaction (ruling R15: no password at sign-up).
     - `resend_verification(&EmailAddress) -> Result<(), ResendVerificationError>`, with `ResendVerificationError::{Unknown}`.
   - Datastore port additions:
     - `insert_publisher(account, credential, profile, token, event)`
@@ -382,7 +382,7 @@
 
 - [ ] **Step 1: Write the failing handler tests.**
   - `sign_up_responses_are_identical`: compare status, headers (except `date`) and body for a new email and for an existing one.
-  - `a_weak_password_is_400`.
+  - `a_weak_password_at_verify_email_is_400` (sign-up takes no password).
   - `verify_email_maps_unknown_404_and_expired_410`.
   - `profile_routes_need_a_publisher`.
   - `request_review_lists_missing_fields_as_400`.
