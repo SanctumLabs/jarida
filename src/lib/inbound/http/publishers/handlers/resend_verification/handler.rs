@@ -7,25 +7,33 @@ use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
 use actix_web::web;
-
-impl From<ResendVerificationError> for ApiError {
-    fn from(e: ResendVerificationError) -> Self {
-        match e {
-            ResendVerificationError::Unknown(cause) => cause.into(),
-        }
-    }
-}
+use tracing::Instrument;
 
 /// Sends an Unverified Publisher a fresh verification link, and answers `202 Accepted` with the
 /// same body as a sign-up, whatever the address is. A malformed address is `400`. The
 /// `EmailAddressError` conversion is next to the invite handler.
+///
+/// The resend runs detached from the request, and the `202` is sent without waiting for it: only
+/// an Unverified Publisher's address replaces its token in a transaction, so a response that
+/// waited would take longer for those addresses than for the rest and tell a caller who times it
+/// which they are. A failure therefore never reaches the caller: it is logged, without the
+/// address. The domain has no runtime to spawn on, so this lives here.
 #[tracing::instrument(name = "Publisher resend verification request", skip_all)]
 pub async fn resend_verification<P: PublisherServicePort>(
     request: web::Json<ResendVerificationRequestDto>,
     publisher_service: web::Data<P>,
 ) -> Result<ApiSuccess<MessageResponseDto>, ApiError> {
     let email = request.try_into_domain()?;
-    publisher_service.resend_verification(&email).await?;
+    actix_web::rt::spawn(
+        async move {
+            if let Err(ResendVerificationError::Unknown(e)) =
+                publisher_service.resend_verification(&email).await
+            {
+                tracing::error!(error = ?e, "a verification resend failed");
+            }
+        }
+        .instrument(tracing::Span::current()),
+    );
 
     Ok(ApiSuccess::new(
         StatusCode::ACCEPTED,
@@ -65,6 +73,7 @@ mod tests {
             answer.body["data"]["message"],
             "if this address can be used, a verification link is on its way"
         );
+        service.finished(1).await;
         assert_eq!(service.calls(), ["resend_verification someone@example.com"]);
     }
 
@@ -79,12 +88,37 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn an_unknown_failure_is_500_without_its_cause() {
-        let service = StubPublisherService::new(PublisherOutcome::Fails);
+    async fn a_failure_still_answers_the_same_202() {
+        // The failure is logged by the detached call; the caller learns nothing from it.
+        let failing = StubPublisherService::new(PublisherOutcome::Fails);
+        let succeeding = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let body = r#"{"email": "someone@example.com"}"#;
 
-        let answer = resend(&service, r#"{"email": "someone@example.com"}"#).await;
+        let failed = resend(&failing, body).await;
+        let succeeded = resend(&succeeding, body).await;
 
-        assert_eq!(answer.status, 500);
-        assert!(!answer.body.to_string().contains(STUB_CAUSE));
+        assert_eq!(failed.status, 202);
+        assert_eq!(failed.body, succeeded.body);
+        assert!(!failed.body.to_string().contains(STUB_CAUSE));
+        failing.finished(1).await;
+        succeeding.finished(1).await;
+    }
+
+    #[actix_web::test]
+    async fn the_202_answers_before_the_resend_finishes() {
+        let (service, gate) = StubPublisherService::gated(PublisherOutcome::Succeeds);
+
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resend(&service, r#"{"email": "someone@example.com"}"#),
+        )
+        .await
+        .expect("the response waited for the resend");
+
+        assert_eq!(answer.status, 202);
+        assert_eq!(service.done.available_permits(), 0, "the resend finished");
+        gate.add_permits(1);
+        service.finished(1).await;
+        assert_eq!(service.calls(), ["resend_verification someone@example.com"]);
     }
 }

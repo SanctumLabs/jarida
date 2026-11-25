@@ -8,6 +8,7 @@ use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
 use actix_web::web;
+use tracing::Instrument;
 
 /// Sign-up and resend answer with this whatever happened, so the answer cannot tell anyone
 /// whether the address has an Account.
@@ -20,24 +21,30 @@ impl From<ParseSignUpHttpRequestError> for ApiError {
     }
 }
 
-impl From<SignUpError> for ApiError {
-    fn from(e: SignUpError) -> Self {
-        match e {
-            SignUpError::Unknown(cause) => cause.into(),
-        }
-    }
-}
-
 /// Signs someone up as a Publisher, and answers `202 Accepted` with the same body whether the
 /// address was new, belongs to an Unverified Publisher, belongs to any other Account, or is over
 /// its verification request limit.
+///
+/// The sign-up runs detached from the request, and the `202` is sent without waiting for it.
+/// Each case does different work after the address is looked up (a new address inserts an
+/// Account in a transaction, an Unverified one replaces its token, any other writes nothing),
+/// so a response that waited would take longer or shorter by case and tell a caller who times it
+/// whether the address has an Account. A failure therefore never reaches the caller: it is
+/// logged, without the address. The domain has no runtime to spawn on, so this lives here.
 #[tracing::instrument(name = "Publisher sign-up request", skip_all)]
 pub async fn sign_up<P: PublisherServicePort>(
     request: web::Json<SignUpRequestDto>,
     publisher_service: web::Data<P>,
 ) -> Result<ApiSuccess<MessageResponseDto>, ApiError> {
     let sign_up = request.try_into_domain()?;
-    publisher_service.sign_up(&sign_up).await?;
+    actix_web::rt::spawn(
+        async move {
+            if let Err(SignUpError::Unknown(e)) = publisher_service.sign_up(&sign_up).await {
+                tracing::error!(error = ?e, "a publisher sign-up failed");
+            }
+        }
+        .instrument(tracing::Span::current()),
+    );
 
     Ok(ApiSuccess::new(
         StatusCode::ACCEPTED,
@@ -107,6 +114,7 @@ mod tests {
             new.body["data"]["message"],
             "if this address can be used, a verification link is on its way"
         );
+        service.finished(2).await;
         assert_eq!(
             service.calls(),
             [
@@ -142,20 +150,46 @@ mod tests {
         .await;
 
         assert_eq!(answer.status, 202);
+        service.finished(1).await;
         assert_eq!(service.calls(), ["sign_up new@example.com Ada"]);
     }
 
     #[actix_web::test]
-    async fn an_unknown_failure_is_500_without_its_cause() {
-        let service = StubPublisherService::new(PublisherOutcome::Fails);
+    async fn a_failure_still_answers_the_same_202() {
+        // The failure is logged by the detached call; the caller learns nothing from it.
+        let failing = StubPublisherService::new(PublisherOutcome::Fails);
+        let succeeding = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let body = r#"{"email": "new@example.com", "display_name": "Ada"}"#;
 
-        let answer = send(
-            &service,
-            r#"{"email": "new@example.com", "display_name": "Ada"}"#,
+        let failed = send(&failing, body).await;
+        let succeeded = send(&succeeding, body).await;
+
+        assert_eq!(failed.status, 202);
+        assert_eq!(failed.body, succeeded.body);
+        assert_eq!(headers(&failed), headers(&succeeded));
+        assert!(!failed.body.to_string().contains(STUB_CAUSE));
+        failing.finished(1).await;
+        succeeding.finished(1).await;
+    }
+
+    #[actix_web::test]
+    async fn the_202_answers_before_the_sign_up_finishes() {
+        let (service, gate) = StubPublisherService::gated(PublisherOutcome::Succeeds);
+
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send(
+                &service,
+                r#"{"email": "new@example.com", "display_name": "Ada"}"#,
+            ),
         )
-        .await;
+        .await
+        .expect("the response waited for the sign-up");
 
-        assert_eq!(answer.status, 500);
-        assert!(!answer.body.to_string().contains(STUB_CAUSE));
+        assert_eq!(answer.status, 202);
+        assert_eq!(service.done.available_permits(), 0, "the sign-up finished");
+        gate.add_permits(1);
+        service.finished(1).await;
+        assert_eq!(service.calls(), ["sign_up new@example.com Ada"]);
     }
 }

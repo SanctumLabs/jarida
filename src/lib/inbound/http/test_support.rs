@@ -1435,6 +1435,10 @@ pub(crate) enum PublisherOutcome {
 /// `Ok` whether or not the address has an Account. The other operations answer with `outcome`;
 /// on `Succeeds` the Profile operations answer with `profile` (an edit applies its changes to a
 /// copy). Each call is recorded in `calls`, never with a password.
+///
+/// The handlers run sign-up and resend detached from the request, so a test waits for them with
+/// [`Self::finished`]. With a `gate` ([`Self::gated`]), sign-up and resend wait for the test to
+/// add a permit to it before they finish.
 #[derive(Debug, Clone)]
 pub(crate) struct StubPublisherService {
     pub outcome: PublisherOutcome,
@@ -1444,6 +1448,10 @@ pub(crate) struct StubPublisherService {
     /// What `get_publisher` shows.
     pub detail: crate::domain::access::ports::dto::publisher::PublisherDetail,
     pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// One permit per sign-up or resend that finished.
+    pub done: std::sync::Arc<tokio::sync::Semaphore>,
+    /// When set, each sign-up or resend takes a permit from it before finishing.
+    pub gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl StubPublisherService {
@@ -1463,15 +1471,43 @@ impl StubPublisherService {
             queue: Vec::new(),
             profile,
             calls: Default::default(),
+            done: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            gate: None,
         }
+    }
+
+    /// A stub whose sign-ups and resends block until the test adds a permit to the gate.
+    pub fn gated(outcome: PublisherOutcome) -> (Self, std::sync::Arc<tokio::sync::Semaphore>) {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let mut stub = Self::new(outcome);
+        stub.gate = Some(gate.clone());
+        (stub, gate)
     }
 
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
+    /// Wait until `n` sign-ups or resends have finished, failing after five seconds.
+    pub async fn finished(&self, n: u32) {
+        let finished =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.done.acquire_many(n))
+                .await
+                .expect("the detached service calls did not finish")
+                .unwrap();
+        finished.forget();
+    }
+
     fn record(&self, call: String) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    /// The end of a sign-up or resend: wait for the gate if there is one, then signal `done`.
+    async fn finish_detached(&self) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        self.done.add_permits(1);
     }
 
     /// A review operation's answer: the Profile in `now`, or the `outcome`'s refusal.
@@ -1515,6 +1551,7 @@ impl crate::domain::access::ports::publisher_service::PublisherServicePort
         req: &crate::domain::access::ports::dto::publisher::SignUp,
     ) -> Result<(), crate::domain::access::ports::dto::publisher::SignUpError> {
         self.record(format!("sign_up {} {}", req.email, req.display_name));
+        self.finish_detached().await;
         match self.outcome {
             PublisherOutcome::Fails => Err(self.unexpected("sign_up").into()),
             _ => Ok(()),
@@ -1541,6 +1578,7 @@ impl crate::domain::access::ports::publisher_service::PublisherServicePort
         email: &EmailAddress,
     ) -> Result<(), crate::domain::access::ports::dto::publisher::ResendVerificationError> {
         self.record(format!("resend_verification {email}"));
+        self.finish_detached().await;
         match self.outcome {
             PublisherOutcome::Fails => Err(self.unexpected("resend_verification").into()),
             _ => Ok(()),

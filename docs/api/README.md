@@ -167,7 +167,9 @@ These routes take no bearer token.
   - the address of any other Account gets an email saying someone tried to sign up with it, and
     nothing is created.
 
-  A malformed email or display name (1 to 100 characters) is `400`.
+  A malformed email or display name (1 to 100 characters) is `400`. The `202` is sent before the
+  sign-up is carried out, so how long the answer takes tells nothing either; a failure is logged,
+  never answered. The verification email can therefore arrive a moment after the `202`.
 - **The verification email** carries a link to `publishers.verification_url` with
   `?token=<Verification Token>` appended (`&token=` when the URL already has a query). The page it
   opens asks the Publisher to choose a password, then posts the token and the password to
@@ -178,8 +180,9 @@ These routes take no bearer token.
   `{"message": "your email address is verified; you can log in"}`, `400` for a password that
   breaks the rules (the token stays usable), `404 unknown verification token` for an unknown,
   malformed or used token, and `410` for an expired one.
-- **Resending** answers `202` with the same body as sign-up, whatever the address. Only an
-  Unverified Publisher's address gets a new verification email; it replaces the old token.
+- **Resending** answers `202` with the same body as sign-up, whatever the address, and like
+  sign-up answers before the work is done. Only an Unverified Publisher's address gets a new
+  verification email; it replaces the old token.
 - Sign-up and resend share one limit per address: at most 3 verification requests in any 60
   minutes (`publishers.verification_requests_per_period`,
   `publishers.verification_request_period_minutes`). A request over the limit still answers

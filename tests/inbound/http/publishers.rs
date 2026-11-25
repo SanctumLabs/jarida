@@ -677,6 +677,9 @@ async fn the_whole_flow_leaves_no_unmatched_changes() {
         202,
     )
     .await;
+    // Sign-up runs detached from its 202, so wait for its email before resending, as a person
+    // would: otherwise the resend could run first and find no Account.
+    app.verification_token(PUBLISHER_EMAIL, 1).await;
     data(
         &app,
         Method::POST,
