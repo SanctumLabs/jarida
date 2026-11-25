@@ -1,0 +1,48 @@
+type: http_request
+model: http_request
+id: rq_Upd8MyNews
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "description": "Notes on the month"
+    }
+bodyType: application/json
+description: '200; 400; 403 while suspended; 404 if not theirs; 409 for a taken name or a Deleted Newsletter.'
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: PATCH
+name: 'Update Newsletter'
+sortPriority: -1792394466691.0
+url: ${[ BASE_URL ]}/api/v1/publisher/newsletters/${[ NEWSLETTER_ID ]}
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

@@ -8,6 +8,7 @@ mod newsletter_images;
 mod newsletters;
 mod object_storage;
 mod publisher_datastore;
+mod publishers;
 mod subscription_datastore;
 mod subscriptions;
 mod unsubscribe;

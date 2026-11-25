@@ -25,7 +25,7 @@ _Avoid_: email (on its own), contact, login
 ### Newsletters
 
 **Newsletter Name**:
-What a Newsletter is called: 1 to 100 characters, with no line breaks or other control characters, because it appears in email subjects. Unique among Newsletters that are not Permanently Deleted, ignoring letter case.
+What a Newsletter is called: 1 to 100 characters, with no line breaks or other control characters, because it appears in email subjects. Unique among Newsletters that are not Permanently Deleted, ignoring letter case. Uniqueness spans every Newsletter, whoever owns it, so a Publisher refused a taken name learns that a Newsletter with that name exists; this leak of the name alone is accepted.
 _Avoid_: title, label
 
 **Slug**:
@@ -217,6 +217,10 @@ _Avoid_: permissions, publisher status
 **Suspension**:
 An Admin taking a Verified, awaiting_re_review or rejected Publisher out of action, with a reason. Their Published Newsletters are Unpublished, their Subscribers are kept, and they may only read. Reinstating returns the Profile to the Review Status it had, and its Newsletters stay Unpublished for the Publisher to republish.
 _Avoid_: ban, block, disable, removal (that is an Owner removing an Account)
+
+**Reinstate**:
+An Admin lifting a Suspension. The Profile returns to the Review Status it had before, or to awaiting_re_review if its Legal Name or Organisation changed while Suspended. The Publisher's Newsletters stay Unpublished until they republish them.
+_Avoid_: restore (that is for a Deleted Newsletter), unsuspend, unban
 
 **Verification Token**:
 The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Presenting it, with the password the Publisher chooses then, makes the Account Active. Sign-up takes no password, so whoever signs up with an address cannot hold its login.

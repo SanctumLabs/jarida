@@ -1,0 +1,40 @@
+type: http_request
+model: http_request
+id: rq_R31nstatPu
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_AdmPubl1sh
+authentication: {}
+authenticationType: null
+body: {}
+bodyType: null
+description: 'From suspended back to the status before, or awaiting_re_review if the legal name or organisation changed. Newsletters stay Unpublished. 200; 404; 409.'
+headers:
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: POST
+name: 'Reinstate Publisher'
+sortPriority: -1792394466678.0
+url: ${[ BASE_URL ]}/api/v1/admin/publishers/${[ PUBLISHER_ID ]}/reinstate
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

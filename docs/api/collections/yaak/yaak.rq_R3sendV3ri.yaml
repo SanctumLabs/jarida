@@ -1,0 +1,44 @@
+type: http_request
+model: http_request
+id: rq_R3sendV3ri
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_Publ1sh3rs
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "email": "ada@example.com"
+    }
+bodyType: application/json
+description: 'Always 202 (400 for a malformed email). Sends a new link only to an Unverified Publisher.'
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: POST
+name: 'Resend Verification'
+sortPriority: -1792394466698.0
+url: ${[ BASE_URL ]}/api/v1/publishers/resend-verification
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto
