@@ -1,12 +1,10 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::CreateNewsletterError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::newsletters::handlers::create_newsletter::create_newsletter_request_dto::{
     CreateNewsletterRequestDto, ParseCreateNewsletterHttpRequestError,
 };
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -31,13 +29,11 @@ impl From<CreateNewsletterError> for ApiError {
 
 /// Creates a Draft Newsletter.
 #[tracing::instrument(name = "Create newsletter request", skip_all)]
-pub async fn create_newsletter<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn create_newsletter<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     request: web::Json<CreateNewsletterRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let request = request.try_into_domain()?;
     let newsletter = newsletter_service.create(&caller, request).await?;
 

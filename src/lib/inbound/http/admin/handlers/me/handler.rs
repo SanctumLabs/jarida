@@ -1,20 +1,11 @@
-use crate::domain::access::ports::admin_service::AdminServicePort;
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::handlers::dto::account_response_dto::AccountResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
-use actix_web::web;
 
 /// The Account behind the bearer token.
-pub async fn me<A: AuthenticationServicePort + AdminServicePort>(
-    token: BearerToken,
-    access_service: web::Data<A>,
-) -> Result<ApiSuccess<AccountResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
-
+pub async fn me(Caller(caller): Caller) -> Result<ApiSuccess<AccountResponseDto>, ApiError> {
     Ok(ApiSuccess::new(
         StatusCode::OK,
         AccountResponseDto::from(&caller.account),

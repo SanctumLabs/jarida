@@ -75,6 +75,17 @@ subscriptions:
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL.
 
+publishers:
+  # How long a Verification Token can wait to be used.
+  verification_expiry_hours: 24
+  # At most this many verification requests (sign-ups and resends) per address in any rolling
+  # period of this length.
+  verification_requests_per_period: 3
+  verification_request_period_minutes: 60
+  # `verification_url` has no default: the page a verification link opens, with the token
+  # appended. local.yaml and docker.yaml carry the development address, and production sets
+  # APP_PUBLISHERS__VERIFICATION_URL.
+
 newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.
   restore_window_days: 30

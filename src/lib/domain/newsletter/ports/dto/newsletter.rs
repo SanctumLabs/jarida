@@ -62,7 +62,8 @@ impl Page {
 
 #[derive(Debug, Error)]
 pub enum CreateNewsletterError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     /// Another Newsletter that is not Permanently Deleted has this Newsletter Name, ignoring
@@ -76,7 +77,8 @@ pub enum CreateNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum UpdateNewsletterError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -94,7 +96,8 @@ pub enum UpdateNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum PublishNewsletterError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status does not allow it (Publishing rights).
+    #[error("your publisher profile must be verified first")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -112,7 +115,8 @@ pub enum UnpublishError {
     #[error("no such newsletter")]
     NotFound,
 
-    #[error("the caller may not unpublish newsletters")]
+    /// The caller is a Publisher whose Review Status does not allow it (Publishing rights).
+    #[error("your publisher profile must be verified first")]
     Forbidden,
 
     /// The Newsletter is a Draft or Deleted, so there is nothing to take down.
@@ -125,7 +129,8 @@ pub enum UnpublishError {
 
 #[derive(Debug, Error)]
 pub enum DeleteNewsletterError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -140,7 +145,9 @@ pub enum DeleteNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum RestoreNewsletterError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes, or the Newsletter would
+    /// go live again and they may not Publish.
+    #[error("your publisher profile must be verified first")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -158,18 +165,12 @@ pub enum RestoreNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum ListNewslettersError {
-    #[error("the caller may not manage newsletters")]
-    Forbidden,
-
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
 }
 
 #[derive(Debug, Error)]
 pub enum GetNewsletterError {
-    #[error("the caller may not manage newsletters")]
-    Forbidden,
-
     #[error("no such newsletter")]
     NotFound,
 
@@ -179,7 +180,8 @@ pub enum GetNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum ImageUploadError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -201,7 +203,8 @@ pub enum ImageUploadError {
 
 #[derive(Debug, Error)]
 pub enum ConfirmImageError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     #[error("no such newsletter")]
@@ -224,7 +227,8 @@ pub enum ConfirmImageError {
 
 #[derive(Debug, Error)]
 pub enum RemoveImageError {
-    #[error("the caller may not manage newsletters")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
 
     #[error("no such newsletter")]

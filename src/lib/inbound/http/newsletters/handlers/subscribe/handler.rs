@@ -63,7 +63,7 @@ mod tests {
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{
-        UnusedAccessService, UnusedNewsletterService,
+        UnusedAccessService, UnusedNewsletterService, UnusedPublisherService,
         unimplemented_unsubscribe_and_removal_operations,
     };
     use actix_web::{App, test, web};
@@ -133,6 +133,7 @@ mod tests {
             web::Data::new(service),
             web::Data::new(UnusedAccessService),
             web::Data::new(UnusedNewsletterService),
+            web::Data::new(UnusedPublisherService),
         )))
         .await;
         let response = test::call_service(&app, subscribe_request(uri, body).to_request()).await;
@@ -234,6 +235,7 @@ mod tests {
             web::Data::new(StubService::TooManyConfirmationRequests),
             web::Data::new(UnusedAccessService),
             web::Data::new(UnusedNewsletterService),
+            web::Data::new(UnusedPublisherService),
         )))
         .await;
         let request = subscribe_request(

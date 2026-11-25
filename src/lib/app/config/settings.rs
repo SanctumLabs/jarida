@@ -6,6 +6,7 @@ use crate::app::config::email_settings::EmailSettings;
 use crate::app::config::environment::Environment;
 use crate::app::config::newsletter_settings::NewsletterSettings;
 use crate::app::config::password_hashing_settings::PasswordHashingSettings;
+use crate::app::config::publisher_settings::PublisherSettings;
 use crate::app::config::storage_settings::StorageSettings;
 use crate::app::config::subscription_settings::SubscriptionSettings;
 use crate::app::config::telemetry_settings::TelemetrySettings;
@@ -27,6 +28,7 @@ pub struct Settings {
     pub cors: CorsSettings,
     pub email: EmailSettings,
     pub newsletters: NewsletterSettings,
+    pub publishers: PublisherSettings,
     pub storage: StorageSettings,
     pub subscriptions: SubscriptionSettings,
     pub telemetry: TelemetrySettings,
@@ -133,6 +135,7 @@ mod tests {
                 "a-production-unsubscribe-key-of-32-bytes",
             )?
             .set_override("subscriptions.unsubscribe_url", unsubscribe_url)?
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)?
             .set_override("email.resend.api_key", "a-resend-api-key")?
             .set_override("storage.access_key_id", "a-storage-access-key-id")?
             .set_override("storage.secret_access_key", "a-storage-secret-key")?
@@ -143,6 +146,7 @@ mod tests {
 
     const HTTPS_UNSUBSCRIBE: &str = "https://example.com/unsubscribe";
     const HTTPS_INVITE: &str = "https://admin.example.com/invite";
+    const HTTPS_VERIFICATION: &str = "https://example.com/verify-email";
 
     #[test]
     fn settings_carry_the_environment_they_were_loaded_for() {
@@ -203,6 +207,8 @@ mod tests {
         let settings = configuration_files(&directory(), Environment::Production)
             .set_override("database.password", "p")
             .unwrap()
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)
+            .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()
             .set_override(
@@ -260,13 +266,84 @@ mod tests {
                     .validated_invite_url(settings.environment)
                     .is_ok()
             );
+            assert_eq!(
+                settings
+                    .publishers
+                    .validated_verification_url(settings.environment)
+                    .unwrap(),
+                "http://127.0.0.1:8900/docs/verify-email"
+            );
         }
+    }
+
+    #[test]
+    fn every_environment_gives_publishers_the_default_verification_rules() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let publishers = load(environment).unwrap().publishers;
+            assert_eq!(publishers.verification_expiry_hours, 24);
+            assert_eq!(publishers.verification_requests_per_period, 3);
+            assert_eq!(publishers.verification_request_period_minutes, 60);
+            assert!(publishers.verification_expiry().is_ok());
+            assert!(publishers.verification_request_limit().is_ok());
+        }
+        let publishers = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE)
+            .unwrap()
+            .publishers;
+        assert_eq!(publishers.verification_expiry_hours, 24);
+    }
+
+    #[test]
+    fn production_refuses_an_http_verification_url() {
+        let settings = configuration_files(&directory(), Environment::Production)
+            .set_override(
+                "publishers.verification_url",
+                "http://example.com/verify-email",
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .get::<crate::app::config::publisher_settings::PublisherSettings>("publishers")
+            .unwrap();
+        let err = settings
+            .validated_verification_url(Environment::Production)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "publishers.verification_url must use https in production"
+        );
+    }
+
+    #[test]
+    fn production_accepts_an_https_verification_url() {
+        let settings = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE).unwrap();
+        assert_eq!(
+            settings
+                .publishers
+                .validated_verification_url(settings.environment)
+                .unwrap(),
+            HTTPS_VERIFICATION
+        );
+    }
+
+    #[test]
+    fn production_refuses_to_load_without_a_verification_url() {
+        // base.yaml has no verification_url and production.yaml sets none, so production must
+        // set APP_PUBLISHERS__VERIFICATION_URL.
+        let error = configuration_files(&directory(), Environment::Production)
+            .build()
+            .unwrap()
+            .get::<crate::app::config::publisher_settings::PublisherSettings>("publishers")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("verification_url"), "{error}");
     }
 
     #[test]
     fn production_refuses_to_load_without_an_unsubscribe_secret() {
         let error = configuration_files(&directory(), Environment::Production)
             .set_override("database.password", "p")
+            .unwrap()
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)
             .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()
@@ -299,6 +376,8 @@ mod tests {
         let error = configuration_files(&directory(), Environment::Production)
             .set_override("database.password", "p")
             .unwrap()
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)
+            .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()
             .set_override(
@@ -327,6 +406,8 @@ mod tests {
         let error = configuration_files(&directory(), Environment::Production)
             // The other secrets production takes from APP_ variables, so the database password is
             // the only field missing and the error names it.
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)
+            .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()
             .set_override(
@@ -391,6 +472,8 @@ mod tests {
     fn production_storage_has_no_endpoint_and_no_default_credentials() {
         let error = configuration_files(&directory(), Environment::Production)
             .set_override("database.password", "p")
+            .unwrap()
+            .set_override("publishers.verification_url", HTTPS_VERIFICATION)
             .unwrap()
             .set_override("auth.secret_key", "a-production-signing-key-of-32-bytes")
             .unwrap()

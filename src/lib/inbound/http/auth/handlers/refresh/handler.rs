@@ -51,7 +51,8 @@ mod tests {
     use crate::domain::access::values::{AccessToken, IssuedAccessToken, RefreshToken};
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{
-        UnusedNewsletterService, UnusedSubscriptionService, unused_admin_service,
+        UnusedNewsletterService, UnusedPublisherService, UnusedSubscriptionService,
+        unused_admin_service,
     };
     use actix_web::{App, test, web};
 
@@ -102,6 +103,7 @@ mod tests {
             web::Data::new(UnusedSubscriptionService),
             web::Data::new(StubService),
             web::Data::new(UnusedNewsletterService),
+            web::Data::new(UnusedPublisherService),
         )))
         .await;
         let request = test::TestRequest::post()

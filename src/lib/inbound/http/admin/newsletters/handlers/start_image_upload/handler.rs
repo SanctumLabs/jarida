@@ -1,13 +1,11 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::ImageUploadError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::newsletters::handlers::dto::image_upload_dto::ImageUploadResponseDto;
 use crate::inbound::http::admin::newsletters::handlers::image_kind;
 use crate::inbound::http::admin::newsletters::handlers::start_image_upload::start_image_upload_request_dto::{
     ParseStartImageUploadHttpRequestError, StartImageUploadRequestDto,
 };
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -35,14 +33,12 @@ impl From<ImageUploadError> for ApiError {
 /// Starts uploading the Icon or Banner of a Newsletter: answers with the pre-signed request the
 /// client makes to object storage.
 #[tracing::instrument(name = "Start image upload request", skip_all)]
-pub async fn start_image_upload<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn start_image_upload<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     path: web::Path<(String, String)>,
     request: web::Json<StartImageUploadRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<ImageUploadResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let (id, kind) = path.into_inner();
     let kind = image_kind(&kind)?;
     let id = newsletter_id(&id)?;

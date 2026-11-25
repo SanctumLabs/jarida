@@ -1,11 +1,9 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::admin::InviteAdminError;
 use crate::domain::shared::values::email::EmailAddressError;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::handlers::dto::account_response_dto::AccountResponseDto;
 use crate::inbound::http::admin::handlers::invite_admin::invite_admin_request_dto::InviteAdminRequestDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -29,12 +27,11 @@ impl From<EmailAddressError> for ApiError {
 }
 
 /// Invites an Email Address to be an Admin, for an Owner.
-pub async fn invite_admin<A: AuthenticationServicePort + AdminServicePort>(
-    token: BearerToken,
+pub async fn invite_admin<A: AdminServicePort>(
+    Caller(caller): Caller,
     request: web::Json<InviteAdminRequestDto>,
     access_service: web::Data<A>,
 ) -> Result<ApiSuccess<AccountResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let email = request.try_into_domain()?;
     let account = access_service.invite_admin(&caller, &email).await?;
 

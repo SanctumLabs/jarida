@@ -1,12 +1,10 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::UpdateNewsletterError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
 use crate::inbound::http::admin::newsletters::handlers::update_newsletter::update_newsletter_request_dto::{
     ParseUpdateNewsletterHttpRequestError, UpdateNewsletterRequestDto,
 };
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -35,14 +33,12 @@ impl From<UpdateNewsletterError> for ApiError {
 
 /// Changes the Newsletter Name and Description of a Newsletter.
 #[tracing::instrument(name = "Update newsletter request", skip_all)]
-pub async fn update_newsletter<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn update_newsletter<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     id: web::Path<String>,
     request: web::Json<UpdateNewsletterRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let id = newsletter_id(&id)?;
     let request = request.try_into_domain()?;
     let newsletter = newsletter_service.update(&caller, &id, request).await?;

@@ -1,5 +1,6 @@
-use crate::app::config::email_settings::{EmailProvider, EmailSettings};
+use crate::app::config::email_settings::EmailProvider;
 use crate::app::config::settings::Settings;
+use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
 use crate::domain::newsletter::newsletter_service::NewsletterService;
@@ -75,23 +76,15 @@ impl Application {
 ///
 /// # Arguments
 /// * `listener`: The pre-bound TCP listener.
-/// * `configuration`: Settings for the database the datastores connect to, the email provider and
-///   the access service (see [`access_service`]).
+/// * `configuration`: Settings for the database the datastores connect to, the email provider,
+///   the access service (see [`access_service`]) and the Publisher service (see
+///   [`publisher_service`]).
 fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
     let subscription_datastore = SubscriptionDatastore::new(postgres_client.clone());
-    let invite_url = configuration
-        .auth
-        .validated_invite_url(configuration.environment)
-        .map_err(std::io::Error::other)?;
-    let email_sender = email_sender(
-        &configuration.email,
-        &configuration.application.base_url,
-        &invite_url,
-    )
-    .map_err(std::io::Error::other)?;
+    let email_sender = email_sender(configuration).map_err(std::io::Error::other)?;
     let confirmation_window =
         ConfirmationWindow::from_hours(configuration.subscriptions.confirmation_window_hours)
             .map_err(std::io::Error::other)?;
@@ -122,8 +115,20 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
         confirmation_request_limit,
     ));
 
+    // One hasher for both services, so its limit on concurrent hashes holds across them.
+    let hasher = password_hasher(configuration).map_err(std::io::Error::other)?;
     let access_service = web::Data::new(
-        access_service(configuration, postgres_client.clone()).map_err(std::io::Error::other)?,
+        access_service_with(configuration, postgres_client.clone(), hasher.clone())
+            .map_err(std::io::Error::other)?,
+    );
+    let publisher_service = web::Data::new(
+        publisher_service(
+            configuration,
+            postgres_client.clone(),
+            hasher,
+            email_sender.clone(),
+        )
+        .map_err(std::io::Error::other)?,
     );
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client).map_err(std::io::Error::other)?,
@@ -143,6 +148,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
                 subscription_service.clone(),
                 access_service.clone(),
                 newsletter_service.clone(),
+                publisher_service.clone(),
             ))
             .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
@@ -207,32 +213,32 @@ pub fn newsletter_service(
 ///
 /// # Errors
 /// Returns an error if `auth.secret_key` is shorter than 32 bytes,
-/// `auth.expiration_in_minutes` is 0, `auth.invite_url` is not an absolute `http` or `https` URL
-/// without a fragment, or any other `auth`, `password_hashing` or `email` setting
-/// is out of range.
+/// `auth.expiration_in_minutes` is 0, `auth.invite_url` or `publishers.verification_url` is not
+/// an absolute `http` or `https` URL without a fragment, or any other `auth`,
+/// `password_hashing` or `email` setting is out of range.
 pub fn access_service(
     configuration: &Settings,
     postgres: PostgresClient,
 ) -> anyhow::Result<
     AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, EmailSender>,
 > {
+    access_service_with(configuration, postgres, password_hasher(configuration)?)
+}
+
+/// [`access_service`], hashing with `hasher`.
+fn access_service_with(
+    configuration: &Settings,
+    postgres: PostgresClient,
+    hasher: Argon2PasswordHasher,
+) -> anyhow::Result<
+    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, EmailSender>,
+> {
     let auth = &configuration.auth;
-    let hashing = &configuration.password_hashing;
-    let invites = email_sender(
-        &configuration.email,
-        &configuration.application.base_url,
-        &auth.validated_invite_url(configuration.environment)?,
-    )?;
     Ok(AccessService::new(
         AccessDatastore::new(postgres),
-        Argon2PasswordHasher::new(
-            hashing.memory_cost,
-            hashing.time_cost,
-            hashing.parallelism,
-            hashing.max_concurrent()?,
-        )?,
+        hasher,
         JwtAccessTokens::new(auth.validated_secret()?, auth.access_token_lifetime()?),
-        invites,
+        email_sender(configuration)?,
         LoginRateLimit::new(
             auth.login_failures_per_period,
             auth.login_failure_period_minutes,
@@ -242,22 +248,62 @@ pub fn access_service(
     ))
 }
 
-/// Builds the [`EmailSender`] for the configured `email.provider`.
+/// The Publisher service: Publisher Accounts and Profiles stored through `postgres`, passwords
+/// hashed with `hasher`, and verification and review emails sent by `notifier`, with the
+/// `publishers` verification rules.
 ///
 /// # Errors
-/// Returns an error if the provider is `resend` but `email.resend` is missing, or if its HTTP
-/// client cannot be built.
-fn email_sender(
-    settings: &EmailSettings,
-    app_base_url: &str,
-    invite_url: &str,
-) -> Result<EmailSender, anyhow::Error> {
+/// Returns an error if `publishers.verification_expiry_hours` is 0 or over 720, or
+/// `publishers.verification_requests_per_period` is 0, or
+/// `publishers.verification_request_period_minutes` is 0 or over 1440.
+pub fn publisher_service(
+    configuration: &Settings,
+    postgres: PostgresClient,
+    hasher: Argon2PasswordHasher,
+    notifier: EmailSender,
+) -> anyhow::Result<PublisherService<AccessDatastore, Argon2PasswordHasher, EmailSender>> {
+    let publishers = &configuration.publishers;
+    Ok(PublisherService::new(
+        AccessDatastore::new(postgres),
+        hasher,
+        notifier,
+        publishers.verification_request_limit()?,
+        publishers.verification_expiry()?,
+    ))
+}
+
+/// The argon2id hasher the `password_hashing` settings describe.
+fn password_hasher(configuration: &Settings) -> anyhow::Result<Argon2PasswordHasher> {
+    let hashing = &configuration.password_hashing;
+    Argon2PasswordHasher::new(
+        hashing.memory_cost,
+        hashing.time_cost,
+        hashing.parallelism,
+        hashing.max_concurrent()?,
+    )
+}
+
+/// Builds the [`EmailSender`] for the configured `email.provider`, with the links its emails
+/// carry: `application.base_url`, `auth.invite_url` and `publishers.verification_url`.
+///
+/// # Errors
+/// Returns an error if `auth.invite_url` or `publishers.verification_url` is not valid for the
+/// environment, if the provider is `resend` but `email.resend` is missing, or if its HTTP client
+/// cannot be built.
+fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> {
+    let settings = &configuration.email;
+    let app_base_url = configuration.application.base_url.clone();
+    let invite_url = configuration
+        .auth
+        .validated_invite_url(configuration.environment)?;
+    let verification_url = configuration
+        .publishers
+        .validated_verification_url(configuration.environment)?;
     match settings.provider {
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
-            app_base_url.to_string(),
-            invite_url.to_string(),
-            // Wired to `publishers.verification_url` in Task 8.
-            String::new(),
+            app_base_url,
+            invite_url,
+            verification_url,
         ))),
         EmailProvider::Resend => {
             let resend = settings.resend.as_ref().ok_or_else(|| {
@@ -273,10 +319,9 @@ fn email_sender(
             Ok(EmailSender::Resend(ResendEmailSender::new(
                 http_client,
                 settings.sender.clone(),
-                app_base_url.to_string(),
-                invite_url.to_string(),
-                // Wired to `publishers.verification_url` in Task 8.
-                String::new(),
+                app_base_url,
+                invite_url,
+                verification_url,
             )))
         }
     }

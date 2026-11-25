@@ -179,7 +179,7 @@ The role that manages Admins. There is always at least one Owner.
 _Avoid_: superuser, root, administrator
 
 **Admin**:
-The role for people who run the service, and an Account. An Admin may manage every Newsletter, review Publishers, and act on Subscriptions other than their own. An Owner can do everything an Admin can, so "Admin" in prose means anyone with Admin permissions, Owners included. In code, Owners and Admins together are "staff" (`Role::is_staff`).
+The role for people who run the service, and an Account. An Admin may manage every Newsletter, review Publishers, and act on Subscriptions other than their own. An Owner can do everything an Admin can, so "Admin" in prose means anyone with Admin permissions, Owners included. In code, Owners and Admins together are "staff" (`Role::is_staff`). The admin API (`/api/v1/admin/...`) is for staff only, so a Publisher is refused there whatever they ask for.
 _Avoid_: operator, moderator
 
 **Account Status**:
@@ -187,7 +187,7 @@ Where an Account is in its life: **Unverified** (a Publisher signed up and has n
 _Avoid_: state, enabled, disabled, suspended
 
 **Publisher**:
-The role for people who write their own Newsletters, and an Account. They sign up themselves, verify their Email Address and fill in a Publisher Profile. A Publisher manages only the Newsletters they own, and may publish them only once an Admin has Verified their Profile.
+The role for people who write their own Newsletters, and an Account. They sign up themselves, verify their Email Address and fill in a Publisher Profile. A Publisher manages only the Newsletters they own, and may publish them only once an Admin has Verified their Profile. They do so through the Publisher API (`/api/v1/publisher/...`), which is for Publishers only, as the admin API is for staff only.
 _Avoid_: author, writer, creator, user
 
 **Owner (of a Newsletter)**:

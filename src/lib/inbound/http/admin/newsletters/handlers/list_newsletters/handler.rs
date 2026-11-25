@@ -1,9 +1,7 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::ListNewslettersError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -13,7 +11,6 @@ use chrono::Utc;
 impl From<ListNewslettersError> for ApiError {
     fn from(e: ListNewslettersError) -> Self {
         match e {
-            ListNewslettersError::Forbidden => Self::Forbidden(e.to_string()),
             ListNewslettersError::Unknown(cause) => cause.into(),
         }
     }
@@ -22,12 +19,10 @@ impl From<ListNewslettersError> for ApiError {
 /// Every Newsletter that is not purged, in any status, for an Admin. A Deleted one whose Restore
 /// Window has passed is listed until it is purged, marked `permanently_deleted`.
 #[tracing::instrument(name = "Admin list newsletters request", skip_all)]
-pub async fn list_newsletters<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
-    access_service: web::Data<A>,
+pub async fn list_newsletters<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<Vec<AdminNewsletterResponseDto>>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let newsletters = newsletter_service.list_for_admins(&caller).await?;
     let now = Utc::now();
 
@@ -93,15 +88,6 @@ mod tests {
         assert_eq!(body["data"][0]["permanently_deleted"], true);
         assert_eq!(body["data"][1]["status"], "deleted");
         assert_eq!(body["data"][1]["permanently_deleted"], false);
-    }
-
-    #[actix_web::test]
-    async fn a_caller_who_may_not_manage_newsletters_gets_403() {
-        let service = StubNewsletterService::admin(NewsletterOutcome::Forbidden, Vec::new());
-
-        let (status, _) = send_newsletters(&service, list()).await;
-
-        assert_eq!(status, 403);
     }
 
     #[actix_web::test]

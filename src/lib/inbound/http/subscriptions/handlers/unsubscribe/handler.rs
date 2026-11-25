@@ -71,7 +71,7 @@ mod tests {
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{
         STUB_CAUSE, StubUnsubscribeService, UnsubscribeOutcome, UnusedAccessService,
-        UnusedNewsletterService,
+        UnusedNewsletterService, UnusedPublisherService,
     };
     use actix_web::{App, test, web};
 
@@ -101,6 +101,7 @@ mod tests {
             web::Data::new(service.clone()),
             web::Data::new(UnusedAccessService),
             web::Data::new(UnusedNewsletterService),
+            web::Data::new(UnusedPublisherService),
         )))
         .await;
         let response = test::call_service(&app, request.to_request()).await;
