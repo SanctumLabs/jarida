@@ -3,7 +3,7 @@ use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, VerificationToken,
 };
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -126,10 +126,10 @@ pub enum RemoveAccountStoreError {
 
 #[derive(Debug, Error)]
 pub enum SaveProfileError {
-    /// The stored Review Status is not the one the caller read: a concurrent edit or review
-    /// action changed it first. Nothing is stored.
+    /// The stored Profile is no longer the version the caller read: a concurrent edit or review
+    /// action stored it first. Nothing is stored.
     #[error("the publisher profile changed while it was being saved")]
-    StatusChanged,
+    Changed,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -449,18 +449,24 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         page: Page,
     ) -> impl Future<Output = Result<Vec<PublisherProfile>, anyhow::Error>> + Send;
 
-    /// Store `profile` and `event`. MUST lock the Profile's row and check, atomically with
-    /// writing, that the stored Review Status is still `expected_status`, the one the caller
-    /// read before changing the Profile.
+    /// Store `profile`, including its `version`, and `event`.
+    ///
+    /// `expected_version` is the version the caller read before changing the Profile, and
+    /// `profile.version` is one more ([PublisherProfile::next_version]). The whole Profile is
+    /// guarded, not only its Review Status: MUST lock the row and check, atomically with
+    /// writing, that its stored version is still `expected_version` (for example a `version`
+    /// column read under `FOR UPDATE`, then set to `profile.version`), so no write made from an
+    /// out-of-date Profile is stored, whichever fields it or the concurrent write changed.
     ///
     /// # Errors
     ///
-    /// - [SaveProfileError::StatusChanged] if it is not. Nothing is stored.
+    /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored, the
+    ///   event included.
     fn save_profile(
         &self,
         profile: &PublisherProfile,
         event: &AuditEvent,
-        expected_status: ReviewStatus,
+        expected_version: u64,
     ) -> impl Future<Output = Result<(), SaveProfileError>> + Send;
 
     /// Store the Suspended `profile` and `event`, and unpublish every Published Newsletter the
@@ -470,16 +476,17 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ///
     /// MUST lock the Profile's row, then the Publisher's Newsletters, so a publish that
     /// re-checks the Review Status under the Profile's lock either finishes first, and its
-    /// Newsletter is unpublished here, or sees the suspension. MUST check under that lock that
-    /// the stored Review Status is still `expected_status`.
+    /// Newsletter is unpublished here, or sees the suspension. Guards `expected_version` under
+    /// that lock as [Self::save_profile] does.
     ///
     /// # Errors
     ///
-    /// - [SaveProfileError::StatusChanged] if it is not. Nothing is stored.
+    /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored or
+    ///   unpublished.
     fn suspend_publisher(
         &self,
         profile: &PublisherProfile,
         event: &AuditEvent,
-        expected_status: ReviewStatus,
+        expected_version: u64,
     ) -> impl Future<Output = Result<Vec<NewsletterId>, SaveProfileError>> + Send;
 }

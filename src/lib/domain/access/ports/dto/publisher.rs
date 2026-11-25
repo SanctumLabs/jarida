@@ -1,4 +1,5 @@
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::ports::access_datastore::SaveProfileError;
 use crate::domain::access::values::{DisplayName, Password};
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
 use crate::domain::shared::values::email::EmailAddress;
@@ -49,6 +50,10 @@ pub enum ProfileError {
     #[error("only a publisher has a publisher profile")]
     Forbidden,
 
+    /// Other writes kept storing the Profile while the edit was being saved, so it was not.
+    #[error("the publisher profile kept changing; try again")]
+    Conflict,
+
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
 }
@@ -59,7 +64,8 @@ pub enum RequestReviewError {
     #[error("only a publisher can request review")]
     Forbidden,
 
-    /// Review can be requested only before a first submission or after a rejection.
+    /// Review can be requested only before a first submission or after a rejection, and only
+    /// if the Profile did not change while it was being requested.
     #[error("review can only be requested before a first submission or after a rejection")]
     WrongStatus,
 
@@ -69,6 +75,16 @@ pub enum RequestReviewError {
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
+}
+
+impl From<SaveProfileError> for RequestReviewError {
+    /// A Profile stored by another write since it was read may no longer allow review.
+    fn from(e: SaveProfileError) -> Self {
+        match e {
+            SaveProfileError::Changed => RequestReviewError::WrongStatus,
+            SaveProfileError::Unknown(e) => RequestReviewError::Unknown(e),
+        }
+    }
 }
 
 /// An Admin verifying, rejecting, suspending or reinstating a Publisher.
@@ -82,12 +98,23 @@ pub enum ReviewError {
     #[error("publisher not found")]
     NotFound,
 
-    /// The Review Status does not allow the action, or changed while it was being taken.
+    /// The Review Status does not allow the action, or the Profile changed while it was being
+    /// taken.
     #[error("the publisher profile is not in a status that allows this")]
     WrongStatus,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
+}
+
+impl From<SaveProfileError> for ReviewError {
+    /// An Admin decided on the Profile they read; one stored since is refused, not retried.
+    fn from(e: SaveProfileError) -> Self {
+        match e {
+            SaveProfileError::Changed => ReviewError::WrongStatus,
+            SaveProfileError::Unknown(e) => ReviewError::Unknown(e),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

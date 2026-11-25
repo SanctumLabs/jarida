@@ -1295,7 +1295,7 @@ mod tests {
             &self,
             _profile: &PublisherProfile,
             _event: &AuditEvent,
-            _expected_status: ReviewStatus,
+            _expected_version: u64,
         ) -> Result<(), SaveProfileError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
@@ -1304,7 +1304,7 @@ mod tests {
             &self,
             _profile: &PublisherProfile,
             _event: &AuditEvent,
-            _expected_status: ReviewStatus,
+            _expected_version: u64,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }

@@ -141,8 +141,33 @@ where
         Ok((account, profile))
     }
 
-    /// Apply a review transition and store it with its Audit Event, refusing it if the Review
-    /// Status changed since it was read. Not retried: the Admin decided on the status they saw.
+    /// Read the reviewed Publisher, apply a review transition and build its Audit Event. Returns
+    /// the version read, which the store must still find: an Admin decides on the Profile they
+    /// saw, so a review racing any other change is refused, never retried.
+    async fn prepare_review(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        action: AuditAction,
+        reason: Option<&Reason>,
+        transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
+    ) -> Result<PreparedReview, ReviewError> {
+        let (account, mut profile) = self.find_reviewed(caller, id).await?;
+        transition(&mut profile).map_err(|_| ReviewError::WrongStatus)?;
+        let read_version = profile.next_version();
+        let mut event = AuditEvent::now(caller.actor(), action, Resource::account(id));
+        if let Some(reason) = reason {
+            event = event.with_detail("reason", reason.as_ref());
+        }
+        Ok(PreparedReview {
+            account,
+            profile,
+            event,
+            read_version,
+        })
+    }
+
+    /// A review transition stored with [AccessDatastorePort::save_profile].
     async fn review(
         &self,
         caller: &AuthenticatedAccount,
@@ -151,22 +176,13 @@ where
         reason: Option<&Reason>,
         transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
     ) -> Result<(Account, PublisherProfile), ReviewError> {
-        let (account, mut profile) = self.find_reviewed(caller, id).await?;
-        let read_status = profile.review_status;
-        transition(&mut profile).map_err(|_| ReviewError::WrongStatus)?;
-        let mut event = AuditEvent::now(caller.actor(), action, Resource::account(id));
-        if let Some(reason) = reason {
-            event = event.with_detail("reason", reason.as_ref());
-        }
-        match self
-            .datastore
-            .save_profile(&profile, &event, read_status)
-            .await
-        {
-            Ok(()) => Ok((account, profile)),
-            Err(SaveProfileError::StatusChanged) => Err(ReviewError::WrongStatus),
-            Err(SaveProfileError::Unknown(e)) => Err(e.into()),
-        }
+        let review = self
+            .prepare_review(caller, id, action, reason, transition)
+            .await?;
+        self.datastore
+            .save_profile(&review.profile, &review.event, review.read_version)
+            .await?;
+        Ok((review.account, review.profile))
     }
 
     async fn send_verification(&self, email: &EmailAddress, token: &VerificationToken) {
@@ -175,6 +191,15 @@ where
             tracing::error!(error = ?e, "failed to send a verification email");
         }
     }
+}
+
+/// A review transition ready to store.
+struct PreparedReview {
+    account: Account,
+    profile: PublisherProfile,
+    event: AuditEvent,
+    /// The version the Profile was read at.
+    read_version: u64,
 }
 
 impl<D, H, N> PublisherServicePort for PublisherService<D, H, N>
@@ -299,16 +324,16 @@ where
         if !is_publisher(caller) {
             return Err(ProfileError::Forbidden);
         }
-        // An edit is not a review transition, so when a review action changes the status between
-        // the read and the save, the edit is applied again to the new status rather than refused:
-        // whether it starts re-review depends on that status.
+        // An edit is not a review transition, so when another write stores the Profile between
+        // the read and the save, the edit is applied once more to what it stored rather than
+        // refused: whether it starts re-review depends on the new status.
         for _ in 0..2 {
             let mut profile = self.own_profile(caller).await?;
-            let read_status = profile.review_status;
             let update = profile.update(changes.clone(), Utc::now());
             if update.changed_fields.is_empty() {
                 return Ok(profile);
             }
+            let read_version = profile.next_version();
             // Names only: the legal name is personal data.
             let event = AuditEvent::now(
                 caller.actor(),
@@ -318,17 +343,17 @@ where
             .with_detail("fields", update.changed_fields.join(","));
             match self
                 .datastore
-                .save_profile(&profile, &event, read_status)
+                .save_profile(&profile, &event, read_version)
                 .await
             {
                 Ok(()) => return Ok(profile),
-                Err(SaveProfileError::StatusChanged) => {
-                    tracing::debug!("the review status changed during the edit; applying again");
+                Err(SaveProfileError::Changed) => {
+                    tracing::debug!("the profile changed during the edit; applying again");
                 }
                 Err(SaveProfileError::Unknown(e)) => return Err(e.into()),
             }
         }
-        Err(anyhow::anyhow!("the publisher profile kept changing during the edit").into())
+        Err(ProfileError::Conflict)
     }
 
     #[tracing::instrument(name = "Request publisher review", skip_all)]
@@ -340,27 +365,22 @@ where
             return Err(RequestReviewError::Forbidden);
         }
         let mut profile = self.own_profile(caller).await?;
-        let read_status = profile.review_status;
         profile
             .request_review(Utc::now())
             .map_err(|refused| match refused {
                 ReviewRefused::WrongStatus => RequestReviewError::WrongStatus,
                 ReviewRefused::Missing(fields) => RequestReviewError::Missing(fields),
             })?;
+        let read_version = profile.next_version();
         let event = AuditEvent::now(
             caller.actor(),
             AuditAction::PublisherReviewRequested,
             Resource::account(&caller.account.id()),
         );
-        match self
-            .datastore
-            .save_profile(&profile, &event, read_status)
-            .await
-        {
-            Ok(()) => Ok(profile),
-            Err(SaveProfileError::StatusChanged) => Err(RequestReviewError::WrongStatus),
-            Err(SaveProfileError::Unknown(e)) => Err(e.into()),
-        }
+        self.datastore
+            .save_profile(&profile, &event, read_version)
+            .await?;
+        Ok(profile)
     }
 
     #[tracing::instrument(name = "Publisher review queue", skip_all)]
@@ -432,24 +452,20 @@ where
         id: &AccountId,
         reason: &Reason,
     ) -> Result<PublisherProfile, ReviewError> {
-        let (account, mut profile) = self.find_reviewed(caller, id).await?;
-        let read_status = profile.review_status;
-        profile.suspend().map_err(|_| ReviewError::WrongStatus)?;
-        let event = AuditEvent::now(
-            caller.actor(),
-            AuditAction::PublisherSuspended,
-            Resource::account(id),
-        )
-        .with_detail("reason", reason.as_ref());
-        let unpublished = match self
+        let review = self
+            .prepare_review(
+                caller,
+                id,
+                AuditAction::PublisherSuspended,
+                Some(reason),
+                PublisherProfile::suspend,
+            )
+            .await?;
+        let unpublished = self
             .datastore
-            .suspend_publisher(&profile, &event, read_status)
-            .await
-        {
-            Ok(unpublished) => unpublished,
-            Err(SaveProfileError::StatusChanged) => return Err(ReviewError::WrongStatus),
-            Err(SaveProfileError::Unknown(e)) => return Err(e.into()),
-        };
+            .suspend_publisher(&review.profile, &review.event, review.read_version)
+            .await?;
+        let (account, profile) = (review.account, review.profile);
         tracing::info!(
             unpublished = unpublished.len(),
             "suspended a publisher and unpublished their newsletters"
@@ -549,6 +565,20 @@ mod tests {
         replaced: bool,
     }
 
+    /// A concurrent write to one Profile: the change it makes to whatever is stored.
+    struct RacingSave {
+        account_id: AccountId,
+        change: Box<dyn FnOnce(&mut PublisherProfile) + Send>,
+    }
+
+    impl std::fmt::Debug for RacingSave {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RacingSave")
+                .field("account_id", &self.account_id)
+                .finish_non_exhaustive()
+        }
+    }
+
     #[derive(Debug, Default)]
     struct State {
         accounts: Vec<Account>,
@@ -561,8 +591,8 @@ mod tests {
         created_at: Vec<(AccountId, DateTime<Utc>)>,
         /// Each Newsletter with its owning Account.
         newsletters: Vec<(AccountId, NewsletterSummary)>,
-        /// A Review Status a concurrent write stores just before the next Profile save.
-        before_next_profile_save: Option<ReviewStatus>,
+        /// Writes a concurrent request stores, one before each of the next Profile saves.
+        racing_saves: Vec<RacingSave>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -640,27 +670,43 @@ mod tests {
                 .status
         }
 
-        /// The next Profile save finds `status` stored, as if a concurrent write committed first.
-        fn before_next_profile_save(&self, status: ReviewStatus) {
-            self.state.lock().unwrap().before_next_profile_save = Some(status);
+        /// Just before the next Profile save (the one after, for a second call), a concurrent
+        /// write applies `change` to the stored Profile of `id` and stores it, bumping its
+        /// version as every save does.
+        fn before_next_profile_save(
+            &self,
+            id: &AccountId,
+            change: impl FnOnce(&mut PublisherProfile) + Send + 'static,
+        ) {
+            self.state.lock().unwrap().racing_saves.push(RacingSave {
+                account_id: *id,
+                change: Box::new(change),
+            });
         }
 
-        /// Lock the state, apply any interleaved write, and check the stored Review Status.
-        fn check_status(
+        /// Apply any racing write, then check under the lock that the stored Profile is still the
+        /// version the caller read.
+        fn check_version(
             state: &mut State,
             id: &AccountId,
-            expected: ReviewStatus,
+            expected: u64,
         ) -> Result<(), SaveProfileError> {
+            let racer = (!state.racing_saves.is_empty()).then(|| state.racing_saves.remove(0));
             let stored = state
                 .profiles
                 .iter_mut()
                 .find(|p| p.account_id == *id)
                 .ok_or_else(|| anyhow::anyhow!("no profile to save"))?;
-            if let Some(racer) = state.before_next_profile_save.take() {
-                stored.review_status = racer;
+            if let Some(racer) = racer {
+                assert_eq!(
+                    racer.account_id, *id,
+                    "the racing write is for this profile"
+                );
+                (racer.change)(stored);
+                stored.version += 1;
             }
-            if stored.review_status != expected {
-                return Err(SaveProfileError::StatusChanged);
+            if stored.version != expected {
+                return Err(SaveProfileError::Changed);
             }
             Ok(())
         }
@@ -1066,10 +1112,10 @@ mod tests {
             &self,
             profile: &PublisherProfile,
             event: &AuditEvent,
-            expected_status: ReviewStatus,
+            expected_version: u64,
         ) -> Result<(), SaveProfileError> {
             let mut state = self.state.lock().unwrap();
-            Self::check_status(&mut state, &profile.account_id, expected_status)?;
+            Self::check_version(&mut state, &profile.account_id, expected_version)?;
             Self::store_profile(&mut state, profile);
             state.audit.push(event.clone());
             Ok(())
@@ -1079,10 +1125,10 @@ mod tests {
             &self,
             profile: &PublisherProfile,
             event: &AuditEvent,
-            expected_status: ReviewStatus,
+            expected_version: u64,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             let mut state = self.state.lock().unwrap();
-            Self::check_status(&mut state, &profile.account_id, expected_status)?;
+            Self::check_version(&mut state, &profile.account_id, expected_version)?;
             Self::store_profile(&mut state, profile);
             state.audit.push(event.clone());
             let mut unpublished = Vec::new();
@@ -1751,6 +1797,7 @@ mod tests {
         let profile = f.service.update_profile(&me, changes).await.unwrap();
 
         assert_eq!(profile, f.datastore.profile(&me.account.id()));
+        assert_eq!(profile.version, 1, "every save bumps the version");
         assert_eq!(
             profile.legal_name,
             Some(LegalName::new("Grace Brewster Hopper").unwrap())
@@ -1791,7 +1838,9 @@ mod tests {
         let f = fixture();
         let me = publisher_in(&f, 1, ReviewStatus::AwaitingReview);
         // An Admin verifies the Profile between the edit's read and its save.
-        f.datastore.before_next_profile_save(ReviewStatus::Verified);
+        f.datastore.before_next_profile_save(&me.account.id(), |p| {
+            p.verify().unwrap();
+        });
         let changes = ProfileChanges {
             legal_name: Some(LegalName::new("Grace Brewster Hopper").unwrap()),
             ..ProfileChanges::default()
@@ -1891,8 +1940,9 @@ mod tests {
         }
         // And a request racing a review action that changed the status.
         let me = publisher_in(&f, 9, ReviewStatus::Rejected);
-        f.datastore
-            .before_next_profile_save(ReviewStatus::Suspended);
+        f.datastore.before_next_profile_save(&me.account.id(), |p| {
+            p.suspend().unwrap();
+        });
         assert_matches!(
             f.service.request_review(&me).await,
             Err(RequestReviewError::WrongStatus)
@@ -2167,13 +2217,17 @@ mod tests {
 
         // A review action racing another change to the status is refused, not retried.
         let id = publisher_in(&f, 99, AwaitingReview).account.id();
-        f.datastore.before_next_profile_save(Rejected);
+        f.datastore.before_next_profile_save(&id, |p| {
+            p.reject().unwrap();
+        });
         assert_matches!(
             f.service.verify(&admin, &id).await,
             Err(ReviewError::WrongStatus)
         );
         let id = publisher_in(&f, 98, Verified).account.id();
-        f.datastore.before_next_profile_save(AwaitingReReview);
+        f.datastore.before_next_profile_save(&id, |p| {
+            p.review_status = AwaitingReReview;
+        });
         assert_matches!(
             f.service.suspend(&admin, &id, &reason()).await,
             Err(ReviewError::WrongStatus)
@@ -2204,6 +2258,14 @@ mod tests {
             );
             assert_matches!(
                 f.service.verify(&admin, &id).await,
+                Err(ReviewError::NotFound)
+            );
+            assert_matches!(
+                f.service.reject(&admin, &id, &reason()).await,
+                Err(ReviewError::NotFound)
+            );
+            assert_matches!(
+                f.service.reinstate(&admin, &id).await,
                 Err(ReviewError::NotFound)
             );
             assert_matches!(
@@ -2249,5 +2311,133 @@ mod tests {
         assert_eq!(f.datastore.profiles(), before);
         assert!(f.datastore.audit().is_empty());
         assert!(f.notifier.sent().is_empty());
+    }
+
+    fn new_legal_name() -> LegalName {
+        LegalName::new("Grace Brewster Hopper").unwrap()
+    }
+
+    /// A Publisher's own edit, as another request stores it.
+    fn edit_legal_name(profile: &mut PublisherProfile) {
+        let changes = ProfileChanges {
+            legal_name: Some(new_legal_name()),
+            ..ProfileChanges::default()
+        };
+        profile.update(changes, Utc::now());
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_both_survive() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+        let id = me.account.id();
+        // Another edit of the website lands between this edit's read and its save.
+        f.datastore.before_next_profile_save(&id, |p| {
+            p.website = Some(Website::new("https://grace.example.com").unwrap());
+        });
+        let changes = ProfileChanges {
+            legal_name: Some(new_legal_name()),
+            ..ProfileChanges::default()
+        };
+
+        let profile = f.service.update_profile(&me, changes).await.unwrap();
+
+        assert_eq!(profile.legal_name, Some(new_legal_name()));
+        assert_eq!(
+            profile.website,
+            Some(Website::new("https://grace.example.com").unwrap())
+        );
+        assert_eq!(profile.version, 2);
+        assert_eq!(f.datastore.profile(&id), profile);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_loses_every_race_is_a_conflict() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+        let id = me.account.id();
+        for _ in 0..2 {
+            f.datastore.before_next_profile_save(&id, |p| {
+                p.website = Some(Website::new("https://grace.example.com").unwrap());
+            });
+        }
+        let changes = ProfileChanges {
+            legal_name: Some(new_legal_name()),
+            ..ProfileChanges::default()
+        };
+
+        let result = f.service.update_profile(&me, changes).await;
+
+        assert_matches!(result, Err(ProfileError::Conflict));
+        assert_ne!(f.datastore.profile(&id).legal_name, Some(new_legal_name()));
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_racing_a_reinstate_survives_and_the_reinstate_is_wrong_status() {
+        let f = fixture();
+        let admin = staff(&f);
+        let id = publisher_in(&f, 1, ReviewStatus::Suspended).account.id();
+        // The suspended Publisher changes their legal name while the Admin reinstates them.
+        f.datastore.before_next_profile_save(&id, edit_legal_name);
+
+        let result = f.service.reinstate(&admin, &id).await;
+
+        assert_matches!(result, Err(ReviewError::WrongStatus));
+        let stored = f.datastore.profile(&id);
+        assert_eq!(stored.legal_name, Some(new_legal_name()));
+        assert_eq!(stored.review_status, ReviewStatus::Suspended);
+        assert!(stored.re_review_pending);
+        assert!(f.notifier.sent().is_empty());
+        // Reinstating again now sees the change and awaits re-review.
+        let reinstated = f.service.reinstate(&admin, &id).await.unwrap();
+        assert_eq!(reinstated.review_status, ReviewStatus::AwaitingReReview);
+        assert_eq!(reinstated.legal_name, Some(new_legal_name()));
+    }
+
+    #[tokio::test]
+    async fn verify_racing_a_legal_name_edit_is_wrong_status() {
+        let f = fixture();
+        let admin = staff(&f);
+        let id = publisher_in(&f, 1, ReviewStatus::AwaitingReReview)
+            .account
+            .id();
+        // The Publisher changes their legal name again while the Admin approves the one they saw.
+        f.datastore.before_next_profile_save(&id, edit_legal_name);
+
+        let result = f.service.verify(&admin, &id).await;
+
+        assert_matches!(result, Err(ReviewError::WrongStatus));
+        let stored = f.datastore.profile(&id);
+        assert_eq!(stored.review_status, ReviewStatus::AwaitingReReview);
+        assert_eq!(stored.legal_name, Some(new_legal_name()));
+        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reinstate_with_a_pending_re_review_awaits_re_review() {
+        let f = fixture();
+        let admin = staff(&f);
+        let me = publisher_in(&f, 1, ReviewStatus::Verified);
+        let id = me.account.id();
+        f.service.suspend(&admin, &id, &reason()).await.unwrap();
+        let changes = ProfileChanges {
+            legal_name: Some(new_legal_name()),
+            ..ProfileChanges::default()
+        };
+        let edited = f.service.update_profile(&me, changes).await.unwrap();
+        assert!(edited.re_review_pending);
+        let before = Utc::now();
+
+        let profile = f.service.reinstate(&admin, &id).await.unwrap();
+
+        assert_eq!(profile.review_status, ReviewStatus::AwaitingReReview);
+        assert!(!profile.re_review_pending);
+        assert_eq!(profile.status_before_suspend, None);
+        assert!(profile.review_requested_at.is_some_and(|at| at >= before));
+        assert_eq!(f.datastore.profile(&id), profile);
+        let queue = f.service.review_queue(&admin, page()).await.unwrap();
+        assert_eq!(queue, vec![profile]);
     }
 }

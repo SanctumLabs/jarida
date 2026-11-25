@@ -8,7 +8,7 @@ use crate::domain::access::ports::access_datastore::{
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, Role, VerificationToken,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, Role, VerificationToken,
 };
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -952,7 +952,7 @@ impl AccessDatastorePort for AccessDatastore {
         &self,
         _profile: &PublisherProfile,
         _event: &AuditEvent,
-        _expected_status: ReviewStatus,
+        _expected_version: u64,
     ) -> Result<(), SaveProfileError> {
         Err(anyhow!("implemented in Task 6").into())
     }
@@ -961,7 +961,7 @@ impl AccessDatastorePort for AccessDatastore {
         &self,
         _profile: &PublisherProfile,
         _event: &AuditEvent,
-        _expected_status: ReviewStatus,
+        _expected_version: u64,
     ) -> Result<Vec<NewsletterId>, SaveProfileError> {
         Err(anyhow!("implemented in Task 6").into())
     }

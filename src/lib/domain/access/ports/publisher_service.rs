@@ -62,11 +62,13 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
 
     /// Edit the caller's own Publisher Profile, returning it as stored. A legal name or
     /// organisation change on a Verified Profile starts re-review. Allowed while Suspended. An
-    /// edit that changes nothing stores nothing.
+    /// edit that changes nothing stores nothing. If another write stores the Profile between the
+    /// read and the save, the edit is applied once more to the new Profile.
     ///
     /// # Errors
     ///
     /// - [ProfileError::Forbidden] unless the caller is a Publisher.
+    /// - [ProfileError::Conflict] if another write stored the Profile both times.
     fn update_profile(
         &self,
         caller: &AuthenticatedAccount,
@@ -79,7 +81,7 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     ///
     /// - [RequestReviewError::Forbidden] unless the caller is a Publisher.
     /// - [RequestReviewError::WrongStatus] unless the Profile is not submitted or rejected, or
-    ///   if its Review Status changed meanwhile.
+    ///   if another write stored the Profile meanwhile.
     /// - [RequestReviewError::Missing] naming the fields needed for review that are empty.
     fn request_review(
         &self,
@@ -116,7 +118,8 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     ///
     /// - [ReviewError::Forbidden] unless the caller is an Owner or Admin.
     /// - [ReviewError::NotFound] if there is no such Publisher, or it was removed.
-    /// - [ReviewError::WrongStatus] from any other Review Status, or if it changed meanwhile.
+    /// - [ReviewError::WrongStatus] from any other Review Status, or if another write stored the
+    ///   Profile since it was read (it is not retried: the Admin decided on what they saw).
     fn verify(
         &self,
         caller: &AuthenticatedAccount,

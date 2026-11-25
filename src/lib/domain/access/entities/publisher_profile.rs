@@ -26,6 +26,9 @@ pub struct PublisherProfile {
     pub re_review_pending: bool,
     /// When review was last requested.
     pub review_requested_at: Option<DateTime<Utc>>,
+    /// How many times the Profile was stored: 0 when new, and one more on every save. A save
+    /// names the version it read, so a write made from an out-of-date Profile is refused.
+    pub version: u64,
 }
 
 /// What to do with an optional field.
@@ -106,7 +109,16 @@ impl PublisherProfile {
             status_before_suspend: None,
             re_review_pending: false,
             review_requested_at: None,
+            version: 0,
         }
+    }
+
+    /// Ready the Profile to be stored over the version it was read at, which it returns: that
+    /// is the version the save expects to find.
+    pub fn next_version(&mut self) -> u64 {
+        let read = self.version;
+        self.version = read + 1;
+        read
     }
 
     /// Applies the changes. Only a changed legal name or organisation matters to review: on a
