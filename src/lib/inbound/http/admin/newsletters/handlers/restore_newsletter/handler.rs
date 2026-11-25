@@ -12,7 +12,9 @@ use chrono::Utc;
 impl From<RestoreNewsletterError> for ApiError {
     fn from(e: RestoreNewsletterError) -> Self {
         match e {
-            RestoreNewsletterError::Forbidden => Self::Forbidden(e.to_string()),
+            RestoreNewsletterError::Forbidden | RestoreNewsletterError::NotVerified => {
+                Self::Forbidden(e.to_string())
+            }
             RestoreNewsletterError::NotFound => Self::NotFound(e.to_string()),
             RestoreNewsletterError::NotDeleted => Self::Conflict(e.to_string()),
             RestoreNewsletterError::PermanentlyDeleted => Self::Gone(e.to_string()),
@@ -104,12 +106,24 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn a_caller_who_may_not_manage_newsletters_gets_403() {
-        let service = StubNewsletterService::admin(NewsletterOutcome::Forbidden, Vec::new());
+    async fn a_refusal_says_why_with_403() {
+        for (outcome, message) in [
+            (
+                NewsletterOutcome::NotVerified,
+                "your publisher profile must be verified first",
+            ),
+            (
+                NewsletterOutcome::Forbidden,
+                "your publisher profile does not allow changes",
+            ),
+        ] {
+            let service = StubNewsletterService::admin(outcome.clone(), Vec::new());
 
-        let (status, _) =
-            send_newsletters(&service, restore(&uuid::Uuid::new_v4().to_string())).await;
+            let (status, body) =
+                send_newsletters(&service, restore(&uuid::Uuid::new_v4().to_string())).await;
 
-        assert_eq!(status, 403);
+            assert_eq!(status, 403, "{outcome:?}");
+            assert_eq!(body["data"]["message"], message, "{outcome:?}");
+        }
     }
 }

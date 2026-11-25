@@ -115,9 +115,15 @@ pub enum UnpublishError {
     #[error("no such newsletter")]
     NotFound,
 
-    /// The caller is a Publisher whose Review Status does not allow it (Publishing rights).
-    #[error("your publisher profile must be verified first")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known),
+    /// or whose standing changed while unpublishing.
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
+
+    /// The caller is a Publisher who may write but may not Unpublish until Verified
+    /// (not_submitted or awaiting_review; Publishing rights).
+    #[error("your publisher profile must be verified first")]
+    NotVerified,
 
     /// The Newsletter is a Draft or Deleted, so there is nothing to take down.
     #[error("the newsletter is not published")]
@@ -145,10 +151,14 @@ pub enum DeleteNewsletterError {
 
 #[derive(Debug, Error)]
 pub enum RestoreNewsletterError {
-    /// The caller is a Publisher whose Review Status allows no changes, or the Newsletter would
-    /// go live again and they may not Publish.
-    #[error("your publisher profile must be verified first")]
+    /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
+    #[error("your publisher profile does not allow changes")]
     Forbidden,
+
+    /// The Newsletter would go live again and the caller is a Publisher who may not Publish, or
+    /// whose standing changed while restoring.
+    #[error("your publisher profile must be verified first")]
+    NotVerified,
 
     #[error("no such newsletter")]
     NotFound,

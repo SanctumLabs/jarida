@@ -505,6 +505,8 @@ impl NewsletterServicePort for UnusedNewsletterService {
 pub(crate) enum NewsletterOutcome {
     Succeeds,
     Forbidden,
+    /// `unpublish` and `restore`: the Publisher may write but must be Verified first.
+    NotVerified,
     NotFound,
     NameTaken,
     Deleted,
@@ -712,6 +714,7 @@ impl NewsletterServicePort for StubNewsletterService {
                 Ok(newsletter)
             }
             NewsletterOutcome::Forbidden => Err(UnpublishError::Forbidden),
+            NewsletterOutcome::NotVerified => Err(UnpublishError::NotVerified),
             NewsletterOutcome::NotFound => Err(UnpublishError::NotFound),
             _ => Err(self.unexpected("unpublish").into()),
         }
@@ -751,6 +754,7 @@ impl NewsletterServicePort for StubNewsletterService {
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(RestoreNewsletterError::Forbidden),
+            NewsletterOutcome::NotVerified => Err(RestoreNewsletterError::NotVerified),
             NewsletterOutcome::NotFound => Err(RestoreNewsletterError::NotFound),
             NewsletterOutcome::NotDeleted => Err(RestoreNewsletterError::NotDeleted),
             NewsletterOutcome::PermanentlyDeleted => {

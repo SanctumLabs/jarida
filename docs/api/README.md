@@ -245,8 +245,10 @@ The Review Status belongs to the Publisher Profile, apart from the Account Statu
 
 "Other writes" are creating, editing, deleting and restoring Newsletters, and their images.
 Restoring a Newsletter that was Published when it was deleted publishes it again, so it needs the
-right to publish. A refused publish answers `403 your publisher profile must be verified first`;
-a `suspended` Publisher gets `403` on every write.
+right to publish. A Publisher who may write but is refused a publish, an unpublish or a restore
+that would go live gets `403 your publisher profile must be verified first`. A `suspended`
+Publisher gets `403 your publisher profile does not allow changes` on every write, unpublish and
+restore included; a publish answers them as above.
 
 | Transition | From | To | By |
 |---|---|---|---|

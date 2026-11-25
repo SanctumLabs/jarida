@@ -343,8 +343,13 @@ where
                 .find_managed(caller, id)
                 .await?
                 .ok_or(UnpublishError::NotFound)?;
-            if !may_unpublish(caller) {
+            // A Publisher who may not write at all is told so; one who may write but not take a
+            // Newsletter down (not yet Verified) is told to get Verified.
+            if !may_write(caller) {
                 return Err(UnpublishError::Forbidden);
+            }
+            if !may_unpublish(caller) {
+                return Err(UnpublishError::NotVerified);
             }
             let read_status = newsletter.status();
             match newsletter.unpublish().map_err(|refused| match refused {
@@ -477,7 +482,7 @@ where
             // Bringing back a Newsletter that was live publishes it again.
             let goes_live = target == NewsletterStatus::Published;
             if goes_live && !may_publish(caller) {
-                return Err(RestoreNewsletterError::Forbidden);
+                return Err(RestoreNewsletterError::NotVerified);
             }
             let audit = event(caller, AuditAction::NewsletterRestored, &newsletter);
             match self
@@ -510,8 +515,10 @@ where
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
         }
+        // Only a restore that goes live checks the standing, so a change took away the right to
+        // Publish, as for a publish.
         if standing_changed {
-            return Err(RestoreNewsletterError::Forbidden);
+            return Err(RestoreNewsletterError::NotVerified);
         }
         Err(changed_concurrently().into())
     }
@@ -2939,11 +2946,13 @@ mod tests {
             assert_eq!(deleted.status(), NewsletterStatus::Deleted);
             assert_eq!(restored.status(), NewsletterStatus::Draft);
 
-            // Nor may they take down one an Admin published for them.
+            // Nor may they take down one an Admin published for them: they may once Verified.
             f.service.publish(&f.admin, draft.id()).await.unwrap();
-            assert_matches!(
-                f.service.unpublish(&publisher, draft.id()).await,
-                Err(UnpublishError::Forbidden)
+            let unpublished = f.service.unpublish(&publisher, draft.id()).await;
+            assert_matches!(unpublished, Err(UnpublishError::NotVerified));
+            assert_eq!(
+                unpublished.unwrap_err().to_string(),
+                "your publisher profile must be verified first"
             );
             assert_eq!(
                 f.datastore
@@ -2970,7 +2979,11 @@ mod tests {
 
         let result = f.service.restore(&rejected, newsletter.id()).await;
 
-        assert_matches!(result, Err(RestoreNewsletterError::Forbidden));
+        assert_matches!(result, Err(RestoreNewsletterError::NotVerified));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "your publisher profile must be verified first"
+        );
         assert_eq!(
             f.datastore
                 .find(newsletter.id())
@@ -3039,17 +3052,21 @@ mod tests {
             f.service.publish(&suspended, live.id()).await,
             Err(PublishNewsletterError::Forbidden)
         );
-        assert_matches!(
-            f.service.unpublish(&suspended, live.id()).await,
-            Err(UnpublishError::Forbidden)
+        let unpublished = f.service.unpublish(&suspended, live.id()).await;
+        assert_matches!(unpublished, Err(UnpublishError::Forbidden));
+        assert_eq!(
+            unpublished.unwrap_err().to_string(),
+            "your publisher profile does not allow changes"
         );
         assert_matches!(
             f.service.delete(&suspended, live.id()).await,
             Err(DeleteNewsletterError::Forbidden)
         );
-        assert_matches!(
-            f.service.restore(&suspended, gone.id()).await,
-            Err(RestoreNewsletterError::Forbidden)
+        let restored = f.service.restore(&suspended, gone.id()).await;
+        assert_matches!(restored, Err(RestoreNewsletterError::Forbidden));
+        assert_eq!(
+            restored.unwrap_err().to_string(),
+            "your publisher profile does not allow changes"
         );
         assert_matches!(
             f.service
