@@ -16,8 +16,8 @@ use jarida_lib::domain::access::ports::access_datastore::{
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
-    AccountStatus, DisplayName, LegalName, Organisation, PasswordHash, PublisherDescription,
-    ReviewStatus, Role, VerificationToken,
+    AccountStatus, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
+    PublisherDescription, ReviewStatus, Role, VerificationToken,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
@@ -1223,6 +1223,58 @@ async fn the_review_queue_puts_re_review_first_oldest_first_and_leaves_out_remov
             .unwrap(),
         [second_review]
     );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn a_former_publisher_reinvited_as_an_admin_is_no_longer_reviewed() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+    awaiting_review(&store, &mut profile, at(10)).await;
+
+    // An Owner removes the Publisher, then invites the address back: it returns as an Admin and
+    // keeps its old Profile row.
+    let mut account = publisher.clone();
+    account.remove();
+    store
+        .remove_account(
+            &account,
+            &account_event(
+                Actor::Account(admin.id()),
+                AuditAction::AccountRemoved,
+                &account.id(),
+            ),
+        )
+        .await
+        .unwrap();
+    account.reinvite().unwrap();
+    assert_eq!(account.role(), Role::Admin);
+    store
+        .save_invite(
+            &account,
+            Some(AccountStatus::Removed),
+            &InviteToken::generate(),
+            &admin.id(),
+            Utc::now() + TimeDelta::hours(72),
+            &account_event(
+                Actor::Account(admin.id()),
+                AuditAction::AccountInvited,
+                &account.id(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    for status in [None, Some(ReviewStatus::AwaitingReview)] {
+        let queue = store
+            .list_review_queue(status, Page::new(1, 10).unwrap())
+            .await
+            .unwrap();
+        assert!(queue.is_empty(), "{status:?}: {queue:?}");
+    }
+    assert_none!(store.find_publisher_detail(&account.id()).await.unwrap());
     assert_no_unmatched_changes(&db.pool()).await;
 }
 

@@ -417,7 +417,9 @@ Owners and Admins (bearer token) review Publisher Profiles. A Publisher gets `40
 - **The review queue** (`GET /publishers` with no `status`) lists the Publishers
   `awaiting_re_review` first, then those `awaiting_review`, each oldest request first. With
   `?status=<Review Status>` it lists the Publishers in that status instead; an unknown status is
-  `400`. `page` starts at 1 and `per_page` defaults to 20. Removed Accounts are left out.
+  `400`. `page` starts at 1 and `per_page` defaults to 20. Removed Accounts are left out, and so are
+  Accounts that are no longer Publishers (a former Publisher invited back as an Admin); the
+  detail of one answers `404`.
 - **The detail** (`GET /publishers/{id}`) adds the whole Profile, the legal name included, the
   Account's `email` and `created_at`, `status_before_suspend` and `re_review_pending` (set while
   `suspended`), the Profile's `version`, and the Publisher's Newsletters in any status, as

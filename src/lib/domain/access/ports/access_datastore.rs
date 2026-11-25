@@ -443,8 +443,9 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: &AccountId,
     ) -> impl Future<Output = Result<Option<PublisherProfile>, anyhow::Error>> + Send;
 
-    /// The Publisher, as an Admin sees them, if the Account has a Publisher Profile and is not
-    /// Removed. Lists every Newsletter it owns, whatever the status.
+    /// The Publisher, as an Admin sees them, if the Account has a Publisher Profile, is still a
+    /// Publisher (an Account invited back as an Admin keeps its old Profile) and is not Removed.
+    /// Lists every Newsletter it owns, whatever the status.
     fn find_publisher_detail(
         &self,
         id: &AccountId,
@@ -453,7 +454,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// The `page` of Profiles awaiting re-review, then those awaiting review, each by
     /// `review_requested_at`, oldest first. With a `status`, the `page` of Profiles in that
     /// Review Status instead, by `review_requested_at` (oldest first, never requested last) and
-    /// then Account Id. Profiles of Removed Accounts are left out.
+    /// then Account Id. Profiles of Removed Accounts, and of Accounts that are no longer
+    /// Publishers, are left out.
     fn list_review_queue(
         &self,
         status: Option<ReviewStatus>,

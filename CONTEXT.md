@@ -207,7 +207,7 @@ A second review of a Verified Profile that changed its Legal Name or Organisatio
 _Avoid_: re-verification, recheck
 
 **Review Queue**:
-The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts are left out. An Admin may instead list the Profiles in one Review Status (`?status=`), oldest request first.
+The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts, and of Accounts that are no longer Publishers (one invited back as an Admin keeps its old Profile), are left out. An Admin may instead list the Profiles in one Review Status (`?status=`), oldest request first.
 _Avoid_: inbox, backlog, pending list
 
 **Viewed Version**:

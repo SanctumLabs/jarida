@@ -1469,7 +1469,7 @@ impl AccessDatastorePort for AccessDatastore {
                 p.re_review_pending, p.review_requested_at, p.version
             FROM publisher_profiles p
             JOIN accounts a ON a.id = p.account_id
-            WHERE p.account_id = $1 AND a.status <> 'removed'"#,
+            WHERE p.account_id = $1 AND a.role = 'publisher' AND a.status <> 'removed'"#,
             id.as_uuid(),
         )
         .fetch_optional(self.client.pool())
@@ -1541,6 +1541,7 @@ impl AccessDatastorePort for AccessDatastore {
         status: Option<ReviewStatus>,
         page: Page,
     ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+        // Only Publishers: a former Publisher invited back as an Admin keeps their Profile row.
         // With no status: waiting for an Admin, re-reviews first. With one, that status alone, so
         // the first sort key is the same for every row and the rest orders them.
         sqlx::query_as!(
@@ -1550,7 +1551,8 @@ impl AccessDatastorePort for AccessDatastore {
                 p.re_review_pending, p.review_requested_at, p.version
             FROM publisher_profiles p
             JOIN accounts a ON a.id = p.account_id
-            WHERE a.status <> 'removed'
+            WHERE a.role = 'publisher'
+              AND a.status <> 'removed'
               AND CASE
                     WHEN $1::text IS NULL
                         THEN p.review_status IN ('awaiting_re_review', 'awaiting_review')

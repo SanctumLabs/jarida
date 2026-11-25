@@ -96,7 +96,8 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
 
     /// The Profiles waiting for an Admin: awaiting re-review first, then awaiting review, each
     /// oldest request first. With a `status`, the Profiles in that Review Status instead, oldest
-    /// request first and then by Account Id. Removed Accounts are left out either way.
+    /// request first and then by Account Id. Removed Accounts, and Accounts that are no longer
+    /// Publishers, are left out either way.
     ///
     /// # Errors
     ///
@@ -113,7 +114,8 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - [GetPublisherError::Forbidden] unless the caller is an Owner or Admin.
-    /// - [GetPublisherError::NotFound] if there is no such Publisher, or it was removed.
+    /// - [GetPublisherError::NotFound] if there is no such Publisher, it was removed, or it is no
+    ///   longer a Publisher.
     fn get_publisher(
         &self,
         caller: &AuthenticatedAccount,
