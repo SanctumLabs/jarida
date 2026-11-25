@@ -17,6 +17,8 @@ ALTER TABLE accounts ADD CONSTRAINT accounts_unverified_role_check
 -- refused if another save stored the Profile since.
 CREATE TABLE publisher_profiles (
     account_id uuid PRIMARY KEY REFERENCES accounts (id),
+    -- The key under the name record_change() reads it by, so Change Records carry it as row_id.
+    id uuid GENERATED ALWAYS AS (account_id) STORED,
     display_name text NOT NULL,
     legal_name text NULL,
     organisation text NULL,
@@ -50,7 +52,8 @@ CREATE INDEX publisher_profiles_review_queue_idx ON publisher_profiles
 -- Stored as Invite Tokens are: token_hash is the SHA-256 hex digest of the Verification Token,
 -- and the token itself is never stored. A resend replaces the usable tokens of the Account.
 CREATE TABLE verification_tokens (
-    token_hash text PRIMARY KEY,
+    id uuid PRIMARY KEY,
+    token_hash text NOT NULL UNIQUE,
     account_id uuid NOT NULL REFERENCES accounts (id),
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
@@ -60,7 +63,8 @@ CREATE TABLE verification_tokens (
 CREATE INDEX verification_tokens_account_id_idx ON verification_tokens (account_id);
 
 -- The rate-limit log of sign-ups and resends. Counted per Email Address regardless of letter
--- case, over a rolling period; each write prunes the address's requests from before the period.
+-- case, over a rolling period that includes its start; each write prunes the address's requests
+-- from before the period.
 -- Not audited: it is a rate-limit log, as login_attempts is.
 CREATE TABLE verification_requests (
     email text NOT NULL,

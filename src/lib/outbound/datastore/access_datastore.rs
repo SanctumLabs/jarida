@@ -577,8 +577,9 @@ impl AccessDatastore {
         expires_at: DateTime<Utc>,
     ) -> Result<(), anyhow::Error> {
         sqlx::query!(
-            r#"INSERT INTO verification_tokens (token_hash, account_id, expires_at)
-            VALUES ($1, $2, $3)"#,
+            r#"INSERT INTO verification_tokens (id, token_hash, account_id, expires_at)
+            VALUES ($1, $2, $3, $4)"#,
+            Uuid::new_v4(),
             tokens::digest(token.as_ref()),
             id.as_uuid(),
             expires_at,
@@ -1345,10 +1346,10 @@ impl AccessDatastorePort for AccessDatastore {
         .await
         .context("failed to lock the verification requests of an address")?;
 
-        // Requests at or before the period's start no longer count, so they are forgotten.
+        // Requests before the period's start no longer count, so they are forgotten.
         sqlx::query!(
             r#"DELETE FROM verification_requests
-            WHERE lower(email) = lower($1) AND requested_at <= $2"#,
+            WHERE lower(email) = lower($1) AND requested_at < $2"#,
             email.as_ref(),
             period_start,
         )
@@ -1358,7 +1359,7 @@ impl AccessDatastorePort for AccessDatastore {
 
         let made = sqlx::query_scalar!(
             r#"SELECT count(*) AS "count!" FROM verification_requests
-            WHERE lower(email) = lower($1) AND requested_at > $2"#,
+            WHERE lower(email) = lower($1) AND requested_at >= $2"#,
             email.as_ref(),
             period_start,
         )

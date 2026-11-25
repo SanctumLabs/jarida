@@ -263,10 +263,10 @@ impl NewsletterDatastore {
         Ok(())
     }
 
-    /// Locks the Publisher Profile of `owner` `FOR SHARE`, so that a change to it (a suspension,
-    /// which locks it `FOR UPDATE` before the owner's Newsletters) waits for this transaction,
-    /// and reads its Review Status, if there is one. The caller takes it before any Newsletter
-    /// row.
+    /// Locks the Publisher Profile of `owner` `FOR SHARE`, so that a suspension or a removal of
+    /// the owner (which lock it `FOR UPDATE` before the owner's Newsletters) waits for this
+    /// transaction, and reads its Review Status. `None` if the owner has no Profile, or their
+    /// Account is no longer Active. The caller takes it before any Newsletter row.
     #[tracing::instrument(
         name = "Lock the publisher profile of a newsletter owner in the database",
         skip_all,
@@ -276,24 +276,40 @@ impl NewsletterDatastore {
         tx: &mut Transaction<'_, Postgres>,
         owner: &AccountId,
     ) -> Result<Option<ReviewStatus>, anyhow::Error> {
+        let context = || format!("failed to lock the profile of account {}", owner.as_uuid());
         let status = sqlx::query_scalar!(
             r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1 FOR SHARE"#,
             owner.as_uuid(),
         )
         .fetch_optional(&mut **tx)
         .await
-        .with_context(|| format!("failed to lock the profile of account {}", owner.as_uuid()))?;
+        .with_context(context)?;
+        let Some(status) = status else {
+            return Ok(None);
+        };
 
-        status
-            .map(|status| {
-                ReviewStatus::try_from(status.as_str()).with_context(|| {
-                    format!(
-                        "the profile of account {} is stored with invalid data",
-                        owner.as_uuid()
-                    )
-                })
+        // A removal does not change the Profile, only locks it, so the lock above returns the
+        // row as it was. Its own statement, run after the lock is held, sees a removal that
+        // committed while this waited.
+        let active = sqlx::query_scalar!(
+            r#"SELECT status = 'active' AS "active!" FROM accounts WHERE id = $1"#,
+            owner.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(context)?;
+        if active != Some(true) {
+            return Ok(None);
+        }
+
+        ReviewStatus::try_from(status.as_str())
+            .map(Some)
+            .with_context(|| {
+                format!(
+                    "the profile of account {} is stored with invalid data",
+                    owner.as_uuid()
+                )
             })
-            .transpose()
     }
 
     /// One attempt to store `newsletter` under the first free Slug.

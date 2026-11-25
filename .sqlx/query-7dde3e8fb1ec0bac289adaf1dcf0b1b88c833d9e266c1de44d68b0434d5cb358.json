@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT count(*) AS \"count!\" FROM verification_requests\n            WHERE lower(email) = lower($1) AND requested_at > $2",
+  "query": "SELECT count(*) AS \"count!\" FROM verification_requests\n            WHERE lower(email) = lower($1) AND requested_at >= $2",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "111ec9064c57d3b0d9ae1d9b18d2fc56e6e9970e1e5ec968a55ce3bdb5700d9b"
+  "hash": "7dde3e8fb1ec0bac289adaf1dcf0b1b88c833d9e266c1de44d68b0434d5cb358"
 }

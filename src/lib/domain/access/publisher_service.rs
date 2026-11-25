@@ -1014,7 +1014,7 @@ mod tests {
             let made = state
                 .requests
                 .iter()
-                .filter(|(e, at)| same_email(e, email) && *at > period_start)
+                .filter(|(e, at)| same_email(e, email) && *at >= period_start)
                 .count();
             if made >= max {
                 return Ok(RequestOutcome::Limited);

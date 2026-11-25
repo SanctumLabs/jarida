@@ -113,7 +113,8 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - MUST return [UpdateNewsletterStoreError::StandingChanged] when `expected_standing` is
-    ///   given and the Owner has no Publisher Profile or its Review Status differs, atomically with
+    ///   given and the Owner has no Publisher Profile, its Review Status differs, or the Owner's
+    ///   Account is no longer Active (a removal that the caller did not see), atomically with
     ///   writing. Nothing is persisted then.
     /// - MUST return [UpdateNewsletterStoreError::StatusChanged] unless the stored status equals
     ///   `read_status`, atomically with writing. Nothing is persisted then.

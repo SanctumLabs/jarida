@@ -393,6 +393,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// and mark its Verification Tokens used. MUST do so only if the stored Account is still
     /// Unverified, atomically with the writes.
     ///
+    /// The guard is on the Account, not on the token the caller found with
+    /// [Self::find_verification]: a token that a concurrent resend replaced after that lookup can
+    /// still verify the Account. That is harmless, since both tokens were emailed to the same
+    /// address, and the Account is verified at most once.
+    ///
     /// # Errors
     ///
     /// - [ConsumeVerificationError::AlreadyUsed] if it is not.
@@ -406,6 +411,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// Record a verification request, a sign-up or a resend, for the Email Address (matched
     /// regardless of letter case, as in [Self::find_account_by_email]) at `now`, if the address
     /// made fewer than `max` recorded requests since `period_start`; otherwise record nothing.
+    /// "Since" includes `period_start` itself, as in [Self::find_login_failures]: a request at
+    /// exactly `period_start` counts, and only those strictly before it are outside the period.
     ///
     /// Every request counts, whatever the state of the address's Account, or whether it has
     /// one. MUST be atomic: counting and recording happen in one step, serialised per address,

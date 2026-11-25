@@ -354,6 +354,17 @@ async fn events_with(pool: &PgPool, action: &str) -> Vec<(String, String, Option
 /// polling `pg_stat_activity` as the owner. Fails after [LOCK_WAIT_TIMEOUT], or if `task` finished
 /// first: it was never blocked.
 async fn wait_until_blocked<T>(db: &TestDb, fragment: &str, task: &tokio::task::JoinHandle<T>) {
+    wait_until_all_blocked(db, fragment, std::slice::from_ref(task)).await;
+}
+
+/// Waits until as many backends as there are `tasks` are waiting on a lock while running a
+/// query containing `fragment`. Fails after [LOCK_WAIT_TIMEOUT], or if a task finished first.
+async fn wait_until_all_blocked<T>(
+    db: &TestDb,
+    fragment: &str,
+    tasks: &[tokio::task::JoinHandle<T>],
+) {
+    let want = i64::try_from(tasks.len()).unwrap();
     let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
     loop {
         let blocked: i64 = sqlx::query_scalar(
@@ -364,16 +375,17 @@ async fn wait_until_blocked<T>(db: &TestDb, fragment: &str, task: &tokio::task::
         .fetch_one(&db.pool())
         .await
         .expect("Failed to read pg_stat_activity.");
-        if blocked > 0 {
+        if blocked >= want {
             return;
         }
         assert!(
-            !task.is_finished(),
-            "the task finished without waiting on a lock in `{fragment}`"
+            tasks.iter().all(|task| !task.is_finished()),
+            "a task finished without waiting on a lock in `{fragment}`"
         );
         assert!(
             Instant::now() < deadline,
-            "no backend waited on a lock in `{fragment}` within {LOCK_WAIT_TIMEOUT:?}"
+            "only {blocked} of {want} backends waited on a lock in `{fragment}` within \
+             {LOCK_WAIT_TIMEOUT:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -487,12 +499,27 @@ async fn a_verification_token_is_single_use() {
     let signed_up = sign_up(&store, "ada@example.com").await;
     let id = signed_up.account.id();
 
-    // Two uses at once: exactly one verifies the Account.
-    let (first, second) = tokio::join!(
-        try_consume(&store, &signed_up.account),
-        try_consume(&store, &signed_up.account)
-    );
-    let outcomes = [first, second];
+    // Two uses wait on the Account's row, held by a third transaction, then race: exactly one
+    // verifies the Account.
+    let mut holder = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let uses: Vec<_> = (0..2)
+        .map(|_| {
+            let store = store.clone();
+            let account = signed_up.account.clone();
+            tokio::spawn(async move { try_consume(&store, &account).await })
+        })
+        .collect();
+    wait_until_all_blocked(&db, "UPDATE accounts SET", &uses).await;
+    holder.commit().await.unwrap();
+    let mut outcomes = Vec::new();
+    for task in uses {
+        outcomes.push(task.await.unwrap());
+    }
     assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 1);
     assert!(
         outcomes
@@ -589,11 +616,13 @@ async fn the_request_count_is_per_address_and_rolling() {
     let store = store(&db);
     let ada = email("ada@example.com");
     let period_start = at(60);
+    let minutes = |n: i64| period_start + TimeDelta::minutes(n);
 
-    for minutes_ago in [50, 40, 30] {
+    // The first request is exactly at the period's start: it counts.
+    for at in [minutes(0), minutes(10), minutes(20)] {
         assert_eq!(
             store
-                .record_verification_request(&ada, at(minutes_ago), period_start, 3)
+                .record_verification_request(&ada, at, period_start, 3)
                 .await
                 .unwrap(),
             RequestOutcome::Allowed
@@ -603,7 +632,7 @@ async fn the_request_count_is_per_address_and_rolling() {
     for raw in ["ada@example.com", "ADA@example.com"] {
         assert_eq!(
             store
-                .record_verification_request(&email(raw), at(20), period_start, 3)
+                .record_verification_request(&email(raw), minutes(30), period_start, 3)
                 .await
                 .unwrap(),
             RequestOutcome::Limited
@@ -616,34 +645,50 @@ async fn the_request_count_is_per_address_and_rolling() {
     // Another address has its own count.
     assert_eq!(
         store
-            .record_verification_request(&email("grace@example.com"), at(20), period_start, 3)
+            .record_verification_request(&email("grace@example.com"), minutes(30), period_start, 3)
             .await
             .unwrap(),
         RequestOutcome::Allowed
     );
 
-    // The period rolls: once the oldest request falls out of it, one more is allowed, and the
-    // requests from before the period are forgotten.
-    let later_start = at(45);
+    // The period rolls: once its start passes the oldest request, one more is allowed, and the
+    // requests from before the period are forgotten. The request at the new start still counts.
+    let later_start = minutes(10);
     assert_eq!(
         store
-            .record_verification_request(&ada, at(0), later_start, 3)
+            .record_verification_request(&ada, minutes(40), later_start, 3)
             .await
             .unwrap(),
         RequestOutcome::Allowed
     );
+    let kept: Vec<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT requested_at FROM verification_requests \
+         WHERE lower(email) = 'ada@example.com' ORDER BY requested_at",
+    )
+    .fetch_all(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(kept, [minutes(10), minutes(20), minutes(40)]);
     assert_eq!(
-        count(
-            &db.pool(),
-            "SELECT count(*) FROM verification_requests WHERE lower(email) = 'ada@example.com'"
-        )
-        .await,
-        3
+        store
+            .record_verification_request(&ada, minutes(50), later_start, 3)
+            .await
+            .unwrap(),
+        RequestOutcome::Limited
     );
 
-    // Concurrent requests for one address cannot burst past the limit.
+    // Concurrent requests for one address cannot burst past the limit: they all wait on the
+    // address's lock, held by another transaction, then go one at a time.
     let burst = email("burst@example.com");
-    let tasks: Vec<_> = (0..10)
+    let mut holder = db.pool().begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('jarida.verification_requests'), hashtext($1))",
+    )
+    .bind("burst@example.com")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let tasks: Vec<_> = (0..6)
         .map(|_| {
             let store = store.clone();
             let burst = burst.clone();
@@ -655,6 +700,8 @@ async fn the_request_count_is_per_address_and_rolling() {
             })
         })
         .collect();
+    wait_until_all_blocked(&db, "pg_advisory_xact_lock", &tasks).await;
+    holder.commit().await.unwrap();
     let mut allowed = 0;
     for task in tasks {
         if task.await.unwrap() == RequestOutcome::Allowed {
@@ -719,7 +766,7 @@ async fn a_save_from_a_stale_version_is_refused() {
             })
         })
         .collect();
-    wait_until_blocked(&db, "publisher_profiles", &edits[0]).await;
+    wait_until_all_blocked(&db, "FROM publisher_profiles WHERE account_id", &edits).await;
     holder.commit().await.unwrap();
     let mut outcomes = Vec::new();
     for edit in edits {
@@ -1090,6 +1137,7 @@ async fn an_admin_sees_the_publisher_and_every_newsletter_they_own() {
     // Only Publishers have a detail.
     assert_none!(store.find_publisher_detail(&admin.id()).await.unwrap());
     assert_none!(store.find_publisher_profile(&admin.id()).await.unwrap());
+    assert_no_unmatched_changes(&db.pool()).await;
 }
 
 #[tokio::test]
@@ -1242,5 +1290,181 @@ async fn change_records_never_hold_the_legal_name() {
             );
         }
     }
+
+    // Every Change Record names its row by the row's key: the Profile by its Account, each
+    // Verification Token by its own id, so two tokens of one Account are told apart.
+    let unnamed = count(
+        &pool,
+        "SELECT count(*) FROM change_records c \
+         WHERE c.table_name = 'publisher_profiles' \
+           AND c.row_id IS DISTINCT FROM coalesce(c.new_row, c.old_row) ->> 'account_id'",
+    )
+    .await;
+    assert_eq!(unnamed, 0);
+    let tokens: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, token_hash FROM verification_tokens WHERE account_id = $1")
+            .bind(unverified.account.id().as_uuid())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tokens.len(), 2);
+    for (id, _) in &tokens {
+        assert!(
+            count(
+                &pool,
+                &format!(
+                    "SELECT count(*) FROM change_records \
+                     WHERE table_name = 'verification_tokens' AND row_id = '{id}'"
+                ),
+            )
+            .await
+                >= 1,
+            "token {id} has no change record naming it"
+        );
+    }
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM change_records \
+             WHERE table_name IN ('publisher_profiles', 'verification_tokens') AND row_id IS NULL"
+        )
+        .await,
+        0
+    );
     assert_no_unmatched_changes(&pool).await;
+}
+
+#[tokio::test]
+async fn a_publish_racing_a_removal_leaves_it_unpublished() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+    verified(&store, &mut profile, &admin).await;
+    let read = insert_newsletter(
+        &db,
+        publisher.id(),
+        "Ada One",
+        NewsletterStatus::Unpublished,
+    )
+    .await;
+
+    // A removal holds the Profile, as the datastore's removal does, and removes the Account. It
+    // does not change the Profile itself.
+    let mut hold = begin_audited(&db, admin.id(), "account.removed").await;
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET status = 'removed' WHERE id = $1")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM publisher_profiles WHERE account_id = $1 FOR UPDATE")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+    // The Publisher republishes, authenticated before the removal.
+    let republish = {
+        let newsletters = newsletters(&db);
+        let mut republished = read.clone();
+        republished.publish(publisher.id(), at(0)).unwrap();
+        let by = publisher.id();
+        tokio::spawn(async move {
+            newsletters
+                .update(
+                    &republished,
+                    NewsletterStatus::Unpublished,
+                    Some(&PublisherStanding {
+                        review_status: ReviewStatus::Verified,
+                    }),
+                    Utc::now() - TimeDelta::days(30),
+                    &AuditEvent::now(
+                        Actor::Account(by),
+                        AuditAction::NewsletterPublished,
+                        Resource::newsletter(republished.id()),
+                    ),
+                )
+                .await
+        })
+    };
+    wait_until_blocked(&db, "publisher_profiles", &republish).await;
+    hold.commit().await.unwrap();
+
+    assert_matches!(
+        republish.await.unwrap(),
+        Err(UpdateNewsletterStoreError::StandingChanged)
+    );
+    assert_eq!(
+        newsletter_status(&db.pool(), read.id()).await,
+        "unpublished"
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn a_removal_waiting_on_a_publish_unpublishes_it() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+    verified(&store, &mut profile, &admin).await;
+    let draft = insert_newsletter(&db, publisher.id(), "Ada One", NewsletterStatus::Draft).await;
+
+    // A publish holds the Profile `FOR SHARE`, as the newsletter datastore does, and publishes.
+    let mut hold = begin_audited(&db, publisher.id(), "newsletter.published").await;
+    sqlx::query("SELECT 1 FROM publisher_profiles WHERE account_id = $1 FOR SHARE")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE newsletters SET status = 'published', published_at = now(), published_by = $2 \
+         WHERE id = $1",
+    )
+    .bind(draft.id().as_uuid())
+    .bind(publisher.id().as_uuid())
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+
+    let removal = {
+        let store = store.clone();
+        let mut removed = publisher.clone();
+        removed.remove();
+        let event = account_event(
+            Actor::Account(admin.id()),
+            AuditAction::AccountRemoved,
+            &removed.id(),
+        );
+        tokio::spawn(async move { store.remove_account(&removed, &event).await })
+    };
+    wait_until_blocked(&db, "publisher_profiles", &removal).await;
+    hold.commit().await.unwrap();
+
+    assert_ok!(removal.await.unwrap());
+    assert_eq!(
+        newsletter_status(&db.pool(), draft.id()).await,
+        "unpublished"
+    );
+    assert_eq!(
+        events_with(&db.pool(), "account.removed").await,
+        [
+            (
+                "account.removed".to_string(),
+                publisher.id().as_uuid().to_string(),
+                None
+            ),
+            (
+                "newsletter.unpublished".to_string(),
+                draft.id().as_uuid().to_string(),
+                Some("owner_removed".to_string())
+            ),
+        ]
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
 }
