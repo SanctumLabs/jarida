@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,\n                n.published_at, n.published_by, n.deleted_at, n.deleted_by,\n                icon.object_key AS \"icon?\", banner.object_key AS \"banner?\"\n            FROM newsletters n\n            LEFT JOIN newsletter_images icon\n                ON icon.newsletter_id = n.id AND icon.kind = 'icon' AND icon.status = 'current'\n            LEFT JOIN newsletter_images banner\n                ON banner.newsletter_id = n.id AND banner.kind = 'banner'\n               AND banner.status = 'current'\n            WHERE n.id = $1 AND n.status <> 'purged'",
+  "query": "SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,\n                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,\n                icon.object_key AS \"icon?\", banner.object_key AS \"banner?\"\n            FROM newsletters n\n            LEFT JOIN newsletter_images icon\n                ON icon.newsletter_id = n.id AND icon.kind = 'icon' AND icon.status = 'current'\n            LEFT JOIN newsletter_images banner\n                ON banner.newsletter_id = n.id AND banner.kind = 'banner'\n               AND banner.status = 'current'\n            WHERE n.id = $1 AND n.status <> 'purged'",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,18 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
+        "name": "status_before_delete",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "status_before_delete"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "published_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "published_by",
         "type_info": "Uuid",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "deleted_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +125,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "deleted_by",
         "type_info": "Uuid",
         "origin": {
@@ -114,7 +136,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 12,
         "name": "icon?",
         "type_info": "Text",
         "origin": {
@@ -125,7 +147,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "banner?",
         "type_info": "Text",
         "origin": {
@@ -148,6 +170,8 @@
       false,
       false,
       false,
+      false,
+      true,
       true,
       true,
       true,
@@ -156,5 +180,5 @@
       true
     ]
   },
-  "hash": "3c267d4b457a7b01f981f4b2cb2aba90df1c167519a39e5ad16c9c5356d361ce"
+  "hash": "daee6246d62afd1779ec154543ceb9df353e8cfc3f4b72288173f8209c806149"
 }

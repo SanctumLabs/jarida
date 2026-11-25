@@ -61,7 +61,9 @@ struct NewsletterRow {
     slug: String,
     description: String,
     created_by: Uuid,
+    owner_id: Uuid,
     status: String,
+    status_before_delete: Option<String>,
     published_at: Option<DateTime<Utc>>,
     published_by: Option<Uuid>,
     deleted_at: Option<DateTime<Utc>>,
@@ -77,23 +79,19 @@ impl TryFrom<NewsletterRow> for Newsletter {
         let context = || format!("newsletter {} is stored with invalid data", row.id);
         let status = NewsletterStatus::try_from(row.status.as_str()).with_context(context)?;
         let published = stamp(row.published_at, row.published_by).with_context(context)?;
-        // Until `owner_id` and `status_before_delete` are stored (Task 3): every Newsletter is
-        // owned by its creator, and a Deleted one returns to Published if it ever was, as the
-        // migration that adds the column backfills it.
-        let owner_id = AccountId::from(row.created_by);
-        let status_before_delete =
-            (status == NewsletterStatus::Deleted).then_some(if published.is_some() {
-                NewsletterStatus::Published
-            } else {
-                NewsletterStatus::Draft
-            });
+        let status_before_delete = row
+            .status_before_delete
+            .as_deref()
+            .map(NewsletterStatus::try_from)
+            .transpose()
+            .with_context(context)?;
         Ok(Newsletter::restore_from_storage(
             NewsletterId::from(row.id),
             NewsletterName::new(&row.name).with_context(context)?,
             Slug::new(&row.slug).with_context(context)?,
             Description::new(&row.description).with_context(context)?,
             AccountId::from(row.created_by),
-            owner_id,
+            AccountId::from(row.owner_id),
             status,
             status_before_delete,
             published,
@@ -263,21 +261,6 @@ impl NewsletterDatastore {
         Ok(())
     }
 
-    /// Fails unless `newsletter` is one the current schema can hold: owned by its creator, never
-    /// Unpublished, and Deleted only from Draft or Published. Storing the rest comes with the
-    /// columns for it.
-    fn ensure_storable(newsletter: &Newsletter) -> Result<(), anyhow::Error> {
-        if newsletter.owner_id() != newsletter.created_by()
-            || newsletter.status() == NewsletterStatus::Unpublished
-            || newsletter.status_before_delete() == Some(NewsletterStatus::Unpublished)
-        {
-            return Err(anyhow!(
-                "storing owners and unpublished newsletters is implemented in Task 3"
-            ));
-        }
-        Ok(())
-    }
-
     /// Locks the Publisher Profile of `owner` so that a change to it waits for this transaction,
     /// and reads its Review Status, if there is one. The caller takes it before any Newsletter
     /// row.
@@ -285,9 +268,11 @@ impl NewsletterDatastore {
         _tx: &mut Transaction<'_, Postgres>,
         _owner: &AccountId,
     ) -> Result<Option<ReviewStatus>, anyhow::Error> {
-        Err(anyhow!(
-            "re-checking a publisher's standing is implemented in Task 3"
-        ))
+        // The Publisher Profile table does not exist yet, so there is never a standing to
+        // confirm, and a write that expects one is refused as `StandingChanged`. No Publisher
+        // Account can exist before that table does: the `accounts.role` check refuses them.
+        // Task 6 locks the Profile row `FOR SHARE` here and reads its Review Status.
+        Ok(None)
     }
 
     /// One attempt to store `newsletter` under the first free Slug.
@@ -348,16 +333,18 @@ impl NewsletterDatastore {
         audit::record(&mut tx, event).await?;
         sqlx::query!(
             r#"INSERT INTO newsletters
-                (id, name, name_key, slug, description, created_by, status,
-                 published_at, published_by, deleted_at, deleted_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                (id, name, name_key, slug, description, created_by, owner_id, status,
+                 status_before_delete, published_at, published_by, deleted_at, deleted_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"#,
             newsletter.id().as_uuid(),
             newsletter.name().as_ref(),
             name_key,
             slug.as_ref(),
             newsletter.description().as_ref(),
             newsletter.created_by().as_uuid(),
+            newsletter.owner_id().as_uuid(),
             newsletter.status().as_str(),
+            newsletter.status_before_delete().map(|s| s.as_str()),
             newsletter.published().map(|s| s.at),
             newsletter.published().map(|s| s.by.as_uuid()),
             newsletter.deleted().map(|s| s.at),
@@ -402,7 +389,6 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<Slug, SaveNewsletterError> {
-        Self::ensure_storable(newsletter)?;
         for _ in 0..SLUG_ATTEMPTS {
             match self.try_insert(newsletter, purgeable_before, event).await {
                 Ok(slug) => return Ok(slug),
@@ -436,7 +422,6 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), UpdateNewsletterStoreError> {
-        Self::ensure_storable(newsletter)?;
         let mut tx = self.begin().await?;
         let name_key = newsletter.name().key();
 
@@ -486,15 +471,17 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         audit::record(&mut tx, event).await?;
         sqlx::query!(
             r#"UPDATE newsletters SET
-                name = $2, name_key = $3, description = $4, status = $5,
-                published_at = $6, published_by = $7, deleted_at = $8, deleted_by = $9,
-                updated_at = now()
+                name = $2, name_key = $3, description = $4, owner_id = $5, status = $6,
+                status_before_delete = $7, published_at = $8, published_by = $9,
+                deleted_at = $10, deleted_by = $11, updated_at = now()
             WHERE id = $1"#,
             newsletter.id().as_uuid(),
             newsletter.name().as_ref(),
             name_key,
             newsletter.description().as_ref(),
+            newsletter.owner_id().as_uuid(),
             newsletter.status().as_str(),
+            newsletter.status_before_delete().map(|s| s.as_str()),
             newsletter.published().map(|s| s.at),
             newsletter.published().map(|s| s.by.as_uuid()),
             newsletter.deleted().map(|s| s.at),
@@ -529,8 +516,8 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     async fn find(&self, id: &NewsletterId) -> Result<Option<Newsletter>, anyhow::Error> {
         sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -568,8 +555,8 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     async fn list_published(&self, page: Page) -> Result<Vec<Newsletter>, anyhow::Error> {
         let rows = sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -594,15 +581,10 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         owner: Option<&AccountId>,
     ) -> Result<Vec<Newsletter>, anyhow::Error> {
-        if owner.is_some() {
-            return Err(anyhow!(
-                "listing the newsletters of one owner is implemented in Task 3"
-            ));
-        }
         let rows = sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -610,8 +592,9 @@ impl NewsletterDatastorePort for NewsletterDatastore {
             LEFT JOIN newsletter_images banner
                 ON banner.newsletter_id = n.id AND banner.kind = 'banner'
                AND banner.status = 'current'
-            WHERE n.status <> 'purged'
+            WHERE n.status <> 'purged' AND ($1::uuid IS NULL OR n.owner_id = $1)
             ORDER BY n.created_at DESC, n.id DESC"#,
+            owner.map(AccountId::as_uuid),
         )
         .fetch_all(self.client.pool())
         .await

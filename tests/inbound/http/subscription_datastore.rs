@@ -590,7 +590,8 @@ async fn begin_delete(db: &TestDb, newsletter: &Newsletter) -> Transaction<'stat
         .expect("Failed to lock the newsletter.");
     sqlx::query(
         "UPDATE newsletters \
-         SET status = 'deleted', deleted_at = now(), deleted_by = $2, updated_at = now() \
+         SET status = 'deleted', status_before_delete = status, deleted_at = now(), \
+         deleted_by = $2, updated_at = now() \
          WHERE id = $1",
     )
     .bind(id)
@@ -1409,6 +1410,157 @@ async fn latest_by_email_picks_the_newest_subscription() {
             .await
             .unwrap()
             .is_none()
+    );
+    assert_no_unmatched_changes(&db).await;
+}
+
+// Unpublished Newsletters.
+
+/// An Unpublished Newsletter takes no new Subscription, new or resent, like a Draft.
+#[tokio::test]
+async fn subscribing_to_an_unpublished_newsletter_is_unavailable() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletters = TestNewsletters::new(&db).await;
+    let mut newsletter = newsletters.published("Weekly Rust").await;
+    let mut pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+
+    newsletters.unpublish(&mut newsletter).await;
+
+    let octavia = Subscriber::new(
+        SubscriberName::new("Octavia").unwrap(),
+        EmailAddress::new("octavia@example.com").unwrap(),
+    );
+    let new = Subscription::pending(octavia, *newsletter.id());
+    assert_matches!(
+        store
+            .insert_subscription(
+                &new,
+                &ConfirmationToken::generate(),
+                None,
+                0,
+                &requested(&new)
+            )
+            .await,
+        Err(SubscribeError::NewsletterUnavailable)
+    );
+    pending.request_confirmation_again();
+    assert_matches!(
+        store
+            .renew_confirmation_request(
+                &pending,
+                &ConfirmationToken::generate(),
+                1,
+                &resent(&pending)
+            )
+            .await,
+        Err(SubscribeError::NewsletterUnavailable)
+    );
+
+    assert_eq!(subscription_count(&db).await, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM subscribers").await, 1);
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// Confirm, Unsubscribe and Removal stay allowed while the Newsletter is Unpublished.
+#[tokio::test]
+async fn a_pending_subscriber_of_an_unpublished_newsletter_can_confirm() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletters = TestNewsletters::new(&db).await;
+    let mut newsletter = newsletters.published("Weekly Rust").await;
+    let mut pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let octavia = Subscriber::new(
+        SubscriberName::new("Octavia").unwrap(),
+        EmailAddress::new("octavia@example.com").unwrap(),
+    );
+    let leaving = subscribe(&store, &octavia, &newsletter, 0).await;
+    let nnedi = Subscriber::new(
+        SubscriberName::new("Nnedi").unwrap(),
+        EmailAddress::new("nnedi@example.com").unwrap(),
+    );
+    let to_remove = subscribe(&store, &nnedi, &newsletter, 0).await;
+
+    newsletters.unpublish(&mut newsletter).await;
+
+    pending
+        .confirm(
+            &chrono::Utc::now(),
+            &ConfirmationWindow::from_hours(24).unwrap(),
+        )
+        .unwrap();
+    assert_ok!(
+        store
+            .update_subscription_status(&pending, &confirmed(&pending))
+            .await
+    );
+    assert_eq!(status_of(&db, &pending).await, "confirmed");
+
+    for (subscription, status) in [
+        (leaving, SubscriptionStatus::Unsubscribed),
+        (to_remove, SubscriptionStatus::Removed),
+    ] {
+        let stopped = ended(&subscription, status);
+        let event = match status {
+            SubscriptionStatus::Removed => removed(&stopped, &newsletter),
+            _ => unsubscribed(&stopped),
+        };
+        assert_matches!(
+            store.end_subscription(&stopped, &event).await,
+            Ok(EndOutcome::Ended)
+        );
+        assert_eq!(status_of(&db, &stopped).await, status.as_str());
+    }
+    assert_no_unmatched_changes(&db).await;
+}
+
+/// A Subscribe write holds the Newsletter's row `FOR SHARE` until it commits, and an Unpublish
+/// takes it `FOR NO KEY UPDATE`, so the Unpublish waits and no Subscribe slips in after it.
+#[tokio::test]
+async fn an_unpublish_waits_for_an_in_flight_subscribe() {
+    let db = spawn_db().await;
+    let newsletters = TestNewsletters::new(&db).await;
+    let mut newsletter = newsletters.published("Weekly Rust").await;
+
+    // Stand in for a Subscribe write that has locked the Newsletter and is about to write.
+    let mut subscribe = db
+        .pool()
+        .begin()
+        .await
+        .expect("Failed to start a transaction.");
+    sqlx::query("SELECT id FROM newsletters WHERE id = $1 FOR SHARE")
+        .bind(newsletter.id().as_uuid())
+        .execute(&mut *subscribe)
+        .await
+        .expect("Failed to lock the newsletter.");
+
+    let unpublishing = tokio::spawn({
+        let newsletters = newsletters.clone();
+        async move { newsletters.unpublish(&mut newsletter).await }
+    });
+    wait_until_blocked(&db, "FOR NO KEY UPDATE", &unpublishing).await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM newsletters WHERE status = 'published'"
+        )
+        .await,
+        1
+    );
+
+    subscribe
+        .commit()
+        .await
+        .expect("Failed to release the lock.");
+
+    unpublishing.await.expect("the unpublish task panicked");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM newsletters WHERE status = 'unpublished'"
+        )
+        .await,
+        1
     );
     assert_no_unmatched_changes(&db).await;
 }

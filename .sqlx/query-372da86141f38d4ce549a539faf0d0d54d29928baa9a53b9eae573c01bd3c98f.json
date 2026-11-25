@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,\n                n.published_at, n.published_by, n.deleted_at, n.deleted_by,\n                icon.object_key AS \"icon?\", banner.object_key AS \"banner?\"\n            FROM newsletters n\n            LEFT JOIN newsletter_images icon\n                ON icon.newsletter_id = n.id AND icon.kind = 'icon' AND icon.status = 'current'\n            LEFT JOIN newsletter_images banner\n                ON banner.newsletter_id = n.id AND banner.kind = 'banner'\n               AND banner.status = 'current'\n            WHERE n.status = 'published'\n            ORDER BY n.published_at DESC, n.id DESC\n            LIMIT $1 OFFSET $2",
+  "query": "SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,\n                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,\n                icon.object_key AS \"icon?\", banner.object_key AS \"banner?\"\n            FROM newsletters n\n            LEFT JOIN newsletter_images icon\n                ON icon.newsletter_id = n.id AND icon.kind = 'icon' AND icon.status = 'current'\n            LEFT JOIN newsletter_images banner\n                ON banner.newsletter_id = n.id AND banner.kind = 'banner'\n               AND banner.status = 'current'\n            WHERE n.status <> 'purged' AND ($1::uuid IS NULL OR n.owner_id = $1)\n            ORDER BY n.created_at DESC, n.id DESC",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,18 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
+        "name": "status_before_delete",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "status_before_delete"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "published_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "published_by",
         "type_info": "Uuid",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "deleted_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +125,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "deleted_by",
         "type_info": "Uuid",
         "origin": {
@@ -114,7 +136,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 12,
         "name": "icon?",
         "type_info": "Text",
         "origin": {
@@ -125,7 +147,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "banner?",
         "type_info": "Text",
         "origin": {
@@ -138,8 +160,7 @@
     ],
     "parameters": {
       "Left": [
-        "Int8",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -149,6 +170,8 @@
       false,
       false,
       false,
+      false,
+      true,
       true,
       true,
       true,
@@ -157,5 +180,5 @@
       false
     ]
   },
-  "hash": "431236461d7192d32bc409bd2169e4c9b0b6f20cacd0e753f7849fa404904a14"
+  "hash": "372da86141f38d4ce549a539faf0d0d54d29928baa9a53b9eae573c01bd3c98f"
 }
