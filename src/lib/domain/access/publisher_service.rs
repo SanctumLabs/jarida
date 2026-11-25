@@ -274,8 +274,9 @@ where
         token: &VerificationToken,
         password: &Password,
     ) -> Result<(), VerifyEmailError> {
-        // Hash before looking the token up, so an unknown token takes as long as a known one.
-        let hash = self.hasher.hash(password).await?;
+        // Look the token up and check it before hashing. The token is a high-entropy secret, so
+        // how long the lookup takes reveals nothing; hashing first would give anyone an
+        // unauthenticated password hash per request, queued ahead of logins on the shared hasher.
         let stored = self
             .datastore
             .find_verification(token)
@@ -288,6 +289,7 @@ where
         account
             .verify_email()
             .map_err(|_| VerifyEmailError::UnknownToken)?;
+        let hash = self.hasher.hash(password).await?;
         let event = AuditEvent::now(
             Actor::Account(account.id()),
             AuditAction::PublisherEmailVerified,
@@ -1481,17 +1483,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_email_hashes_the_password_whatever_the_token() {
+    async fn an_unknown_or_expired_token_costs_no_hash() {
+        // The token is a high-entropy secret, so looking it up first reveals nothing; hashing
+        // first would give anyone an unauthenticated password hash per request.
         let f = signed_up().await;
         let good = f.notifier.last_token();
+
+        assert_matches!(
+            f.service
+                .verify_email(&VerificationToken::generate(), &chosen())
+                .await,
+            Err(VerifyEmailError::UnknownToken)
+        );
         f.datastore.expire_tokens();
-        for token in [VerificationToken::generate(), good] {
-            let before = f.hasher.hashed.load(Ordering::SeqCst);
+        assert_matches!(
+            f.service.verify_email(&good, &chosen()).await,
+            Err(VerifyEmailError::Expired)
+        );
 
-            let _ = f.service.verify_email(&token, &chosen()).await;
+        assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), 0);
+    }
 
-            assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), before + 1);
-        }
+    #[tokio::test]
+    async fn a_token_of_an_account_no_longer_unverified_costs_no_hash() {
+        let f = signed_up().await;
+        let token = f.notifier.last_token();
+        // The Account became Active by another path while the token was still stored.
+        let mut account = f.datastore.accounts()[0].clone();
+        account.verify_email().unwrap();
+        f.datastore
+            .state
+            .lock()
+            .unwrap()
+            .accounts
+            .iter_mut()
+            .for_each(|a| *a = account.clone());
+
+        assert_matches!(
+            f.service.verify_email(&token, &chosen()).await,
+            Err(VerifyEmailError::UnknownToken)
+        );
+        assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_usable_token_hashes_the_password_once() {
+        let f = signed_up().await;
+
+        f.service
+            .verify_email(&f.notifier.last_token(), &chosen())
+            .await
+            .unwrap();
+
+        assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

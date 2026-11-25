@@ -33,10 +33,11 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     fn sign_up(&self, req: &SignUp) -> impl Future<Output = Result<(), SignUpError>> + Send;
 
     /// Make an Unverified Publisher's Account Active by the Verification Token from their email,
-    /// setting the Password they chose as its Credential. The Password is hashed before the token
-    /// is looked up, so an unknown token costs the same as a known one. A Password that breaks
-    /// the rules never reaches here (the `Password` value object refuses it), so the token stays
-    /// usable.
+    /// setting the Password they chose as its Credential. The Password is hashed only once the
+    /// token is found usable and its Account still Unverified, so an unknown, used or expired
+    /// token costs no hash (the token is a high-entropy secret, so the lookup's timing reveals
+    /// nothing). A Password that breaks the rules never reaches here (the `Password` value
+    /// object refuses it), so the token stays usable.
     ///
     /// # Errors
     ///
