@@ -58,6 +58,12 @@ opaque_token!(
 );
 
 opaque_token!(
+    /// The secret in the email that proves an Unverified Publisher owns their Email Address.
+    /// Presenting it makes their Account Active. It is stored only as a digest.
+    VerificationToken
+);
+
+opaque_token!(
     /// The secret that keeps a Session alive: exchanged for a new access token and a new
     /// Refresh Token. It is stored only as a digest.
     RefreshToken
@@ -65,7 +71,7 @@ opaque_token!(
 
 #[cfg(test)]
 mod tests {
-    use super::{InviteToken, RefreshToken};
+    use super::{InviteToken, RefreshToken, VerificationToken};
     use claims::assert_err;
 
     macro_rules! token_tests {
@@ -111,4 +117,5 @@ mod tests {
 
     token_tests!(invite, InviteToken);
     token_tests!(refresh, RefreshToken);
+    token_tests!(verification, VerificationToken);
 }

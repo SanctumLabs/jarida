@@ -1,10 +1,14 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
+use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
-    AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
+    AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
+    InsertPublisherError, RemoveAccountStoreError, RotateOutcome, SaveInviteError,
+    StartSessionError, StoredRefreshToken, StoredVerification,
 };
-use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken, Role};
+use crate::domain::access::values::{
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, Role, VerificationToken,
+};
 use crate::domain::audit::AuditEvent;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
@@ -873,6 +877,50 @@ impl AccessDatastorePort for AccessDatastore {
         .with_context(|| format!("failed to look up session {}", id.as_uuid()))?
         .map(Account::try_from)
         .transpose()
+    }
+
+    async fn insert_publisher(
+        &self,
+        _account: &Account,
+        _hash: &PasswordHash,
+        _profile: &PublisherProfile,
+        _token: &VerificationToken,
+        _expires_at: DateTime<Utc>,
+        _event: &AuditEvent,
+    ) -> Result<(), InsertPublisherError> {
+        Err(anyhow!("implemented in Task 6").into())
+    }
+
+    async fn find_verification(
+        &self,
+        _token: &VerificationToken,
+    ) -> Result<Option<StoredVerification>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn consume_verification(
+        &self,
+        _account: &Account,
+        _event: &AuditEvent,
+    ) -> Result<(), ConsumeVerificationError> {
+        Err(anyhow!("implemented in Task 6").into())
+    }
+
+    async fn count_verification_requests(
+        &self,
+        _email: &EmailAddress,
+        _since: DateTime<Utc>,
+    ) -> Result<usize, anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn replace_verification_token(
+        &self,
+        _id: &AccountId,
+        _token: &VerificationToken,
+        _expires_at: DateTime<Utc>,
+    ) -> Result<(), anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
     }
 }
 

@@ -214,6 +214,10 @@ _Avoid_: ban, block, disable, removal (that is an Owner removing an Account)
 The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Presenting it makes the Account Active.
 _Avoid_: activation code, verification link (the link only carries the token), Confirmation Token (that is for Subscriptions)
 
+**Verification Request Limit**:
+How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email, and the caller is told nothing different. A new address still gets its Account.
+_Avoid_: resend limit
+
 **Credential**:
 How an Account proves who it is. Only the password kind exists now; OAuth is a later kind.
 _Avoid_: login, auth

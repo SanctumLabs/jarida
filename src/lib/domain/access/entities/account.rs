@@ -38,6 +38,16 @@ impl Account {
         Self::restore(AccountId::new(), email, Role::Admin, AccountStatus::Invited)
     }
 
+    /// A new Publisher, who signed up and has not yet verified their Email Address.
+    pub fn unverified_publisher(email: EmailAddress) -> Self {
+        Self::restore(
+            AccountId::new(),
+            email,
+            Role::Publisher,
+            AccountStatus::Unverified,
+        )
+    }
+
     /// An existing Account, rebuilt from storage.
     pub fn restore(id: AccountId, email: EmailAddress, role: Role, status: AccountStatus) -> Self {
         Self {
@@ -189,6 +199,13 @@ mod tests {
         assert!(Account::owner(email()).is_active());
         assert_eq!(Account::owner(email()).role(), Role::Owner);
         assert_eq!(invited().status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn a_new_publisher_is_unverified() {
+        let account = Account::unverified_publisher(email());
+        assert_eq!(account.role(), Role::Publisher);
+        assert_eq!(account.status(), AccountStatus::Unverified);
     }
 
     #[test]

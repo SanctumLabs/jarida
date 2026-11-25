@@ -554,9 +554,11 @@ mod tests {
     use super::AccessService;
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
+    use crate::domain::access::entities::publisher_profile::PublisherProfile;
     use crate::domain::access::ports::access_datastore::{
-        AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-        RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
+        AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
+        InsertPublisherError, RemoveAccountStoreError, RotateOutcome, SaveInviteError,
+        StartSessionError, StoredRefreshToken, StoredVerification,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -578,7 +580,7 @@ mod tests {
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::values::{
         AccessToken, AccountStatus, InviteExpiry, InviteToken, IssuedAccessToken, LoginRateLimit,
-        Password, PasswordHash, RefreshToken, RefreshTokenLifetime, Role,
+        Password, PasswordHash, RefreshToken, RefreshTokenLifetime, Role, VerificationToken,
     };
     use crate::domain::audit::{Actor, AuditAction, AuditEvent};
     use crate::domain::shared::ids::AccountId;
@@ -1150,6 +1152,56 @@ mod tests {
                 .iter()
                 .find(|a| a.id() == session.account_id)
                 .cloned())
+        }
+
+        async fn insert_publisher(
+            &self,
+            _account: &Account,
+            _hash: &PasswordHash,
+            _profile: &PublisherProfile,
+            _token: &VerificationToken,
+            _expires_at: DateTime<Utc>,
+            _event: &AuditEvent,
+        ) -> Result<(), InsertPublisherError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn find_verification(
+            &self,
+            _token: &VerificationToken,
+        ) -> Result<Option<StoredVerification>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn consume_verification(
+            &self,
+            _account: &Account,
+            _event: &AuditEvent,
+        ) -> Result<(), ConsumeVerificationError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn count_verification_requests(
+            &self,
+            _email: &EmailAddress,
+            _since: DateTime<Utc>,
+        ) -> Result<usize, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn replace_verification_token(
+            &self,
+            _id: &AccountId,
+            _token: &VerificationToken,
+            _expires_at: DateTime<Utc>,
+        ) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
         }
     }
 

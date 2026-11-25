@@ -1,6 +1,9 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
-use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken};
+use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::values::{
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, VerificationToken,
+};
 use crate::domain::audit::AuditEvent;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
@@ -24,6 +27,34 @@ pub enum RotateOutcome {
     Rotated,
     /// The old Refresh Token was already replaced or revoked, so nothing changed.
     NotCurrent,
+}
+
+/// A Verification Token as stored, found by the token itself, that is neither used nor replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredVerification {
+    pub account: Account,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Error)]
+pub enum InsertPublisherError {
+    /// Another Account has the Email Address: a concurrent sign-up stored its own Account first.
+    #[error("an account with this email address already exists")]
+    EmailTaken,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum ConsumeVerificationError {
+    /// The Account was no longer Unverified at the time of the write: a concurrent use of its
+    /// token verified it first.
+    #[error("the verification was already used")]
+    AlreadyUsed,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
 }
 
 #[derive(Debug, Error)]
@@ -277,4 +308,58 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         &self,
         id: &SessionId,
     ) -> impl Future<Output = Result<Option<Account>, anyhow::Error>> + Send;
+
+    /// Store a new Unverified Publisher: its Account, password hash and Publisher Profile, and
+    /// its first Verification Token, expiring at `expires_at`.
+    ///
+    /// # Errors
+    ///
+    /// - [InsertPublisherError::EmailTaken] if an Account has the Email Address. Nothing is
+    ///   stored.
+    fn insert_publisher(
+        &self,
+        account: &Account,
+        hash: &PasswordHash,
+        profile: &PublisherProfile,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), InsertPublisherError>> + Send;
+
+    /// The Verification Token that `token` names, and its Account, if the token is neither used
+    /// nor replaced. It may have expired: the caller compares `expires_at` with the time.
+    fn find_verification(
+        &self,
+        token: &VerificationToken,
+    ) -> impl Future<Output = Result<Option<StoredVerification>, anyhow::Error>> + Send;
+
+    /// Store `account` (Active) and mark its Verification Tokens used. MUST do so only if the
+    /// stored Account is still Unverified, atomically with the write.
+    ///
+    /// # Errors
+    ///
+    /// - [ConsumeVerificationError::AlreadyUsed] if it is not.
+    fn consume_verification(
+        &self,
+        account: &Account,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), ConsumeVerificationError>> + Send;
+
+    /// How many verification requests, sign-ups and resends alike, the Email Address (matched
+    /// regardless of letter case, as in [Self::find_account_by_email]) made since `since` that
+    /// issued a Verification Token.
+    fn count_verification_requests(
+        &self,
+        email: &EmailAddress,
+        since: DateTime<Utc>,
+    ) -> impl Future<Output = Result<usize, anyhow::Error>> + Send;
+
+    /// Replace the Unverified Account's usable Verification Tokens with `token`, expiring at
+    /// `expires_at`. MUST do nothing if the Account is no longer Unverified.
+    fn replace_verification_token(
+        &self,
+        id: &AccountId,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 }
