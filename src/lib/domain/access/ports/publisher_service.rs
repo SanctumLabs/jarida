@@ -119,22 +119,27 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
         id: &AccountId,
     ) -> impl Future<Output = Result<PublisherDetail, GetPublisherError>> + Send;
 
-    /// Approve a Profile awaiting review or re-review, and tell the Publisher.
+    /// Approve a Profile awaiting review or re-review, and tell the Publisher. `viewed` is the
+    /// Viewed Version: the Profile version the Admin was shown ([Self::get_publisher]). An Admin
+    /// approves only what they saw, so the Profile must still be at that version.
     ///
     /// # Errors
     ///
     /// - [ReviewError::Forbidden] unless the caller is an Owner or Admin.
     /// - [ReviewError::NotFound] if there is no such Publisher, or it was removed.
-    /// - [ReviewError::WrongStatus] from any other Review Status, or if another write stored the
-    ///   Profile since it was read (it is not retried: the Admin decided on what they saw).
+    /// - [ReviewError::Changed] if the Profile is no longer at `viewed`, or another write stores
+    ///   it meanwhile (it is not retried: the Admin decided on what they saw).
+    /// - [ReviewError::WrongStatus] from any other Review Status.
     fn verify(
         &self,
         caller: &AuthenticatedAccount,
         id: &AccountId,
+        viewed: u64,
     ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
 
     /// Reject a Profile awaiting review or re-review, and tell the Publisher why. A Publisher
-    /// rejected out of re-review keeps their live Newsletters live.
+    /// rejected out of re-review keeps their live Newsletters live. `viewed` is the Viewed
+    /// Version, as for [Self::verify].
     ///
     /// # Errors
     ///
@@ -144,14 +149,18 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
         caller: &AuthenticatedAccount,
         id: &AccountId,
         reason: &Reason,
+        viewed: u64,
     ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
 
     /// Suspend a Verified, awaiting re-review or rejected Publisher, unpublishing every
-    /// Published Newsletter they own in the same write, and tell them why.
+    /// Published Newsletter they own in the same write, and tell them why. A safety action, so
+    /// it takes no Viewed Version: it acts on the Profile as it is now.
     ///
     /// # Errors
     ///
-    /// As [Self::verify], with [ReviewError::WrongStatus] from any other Review Status.
+    /// - [ReviewError::Forbidden] and [ReviewError::NotFound] as [Self::verify].
+    /// - [ReviewError::WrongStatus] from any other Review Status, or if another write stored the
+    ///   Profile while it was being suspended.
     fn suspend(
         &self,
         caller: &AuthenticatedAccount,
@@ -161,11 +170,11 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
 
     /// Lift a suspension: the Profile returns to its Review Status before it, or awaits
     /// re-review if its legal name or organisation changed meanwhile. Newsletters stay
-    /// Unpublished. Tells the Publisher.
+    /// Unpublished. Tells the Publisher. Like [Self::suspend], it takes no Viewed Version.
     ///
     /// # Errors
     ///
-    /// As [Self::verify], with [ReviewError::WrongStatus] unless Suspended.
+    /// As [Self::suspend], with [ReviewError::WrongStatus] unless Suspended.
     fn reinstate(
         &self,
         caller: &AuthenticatedAccount,

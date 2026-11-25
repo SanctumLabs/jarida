@@ -211,15 +211,37 @@ async fn queued_publisher(app: &TestApp, admin: &str, display_name: &str) -> Str
         .to_string()
 }
 
-/// An Admin review action on Publisher `id`: `verify`, `reject`, `suspend` or `reinstate`.
-/// Returns the Profile as the Admin sees it.
+/// The version of Publisher `id`'s Profile the Admin is shown now: the Viewed Version a verify
+/// or reject sends back.
+async fn viewed_version(app: &TestApp, admin: &str, id: &str) -> u64 {
+    data(
+        app,
+        Method::GET,
+        &format!("/admin/publishers/{id}"),
+        Some(admin),
+        None,
+        200,
+    )
+    .await["version"]
+        .as_u64()
+        .expect("no version")
+}
+
+/// An Admin review action on Publisher `id`: `verify`, `reject`, `suspend` or `reinstate`. A
+/// verify or reject first views the Publisher and sends back the version it was shown. Returns
+/// the Profile as the Admin sees it.
 async fn review(app: &TestApp, admin: &str, id: &str, action: &str, reason: Option<&str>) -> Value {
+    let mut body = reason.map(|r| json!({"reason": r}));
+    if matches!(action, "verify" | "reject") {
+        let viewed = viewed_version(app, admin, id).await;
+        body.get_or_insert_with(|| json!({}))["expected_version"] = json!(viewed);
+    }
     data(
         app,
         Method::POST,
         &format!("/admin/publishers/{id}/{action}"),
         Some(admin),
-        reason.map(|r| json!({"reason": r})),
+        body,
         200,
     )
     .await
@@ -353,6 +375,8 @@ async fn a_publisher_signs_up_verifies_is_reviewed_and_publishes() {
     )
     .await;
     assert_eq!(rejected["review_status"], "rejected");
+    // The Admin opens the rejected Profile before the Publisher edits it.
+    let stale = viewed_version(&app, &admin, &publisher_id).await;
     let rejection = app
         .wait_for_emails(PUBLISHER_EMAIL, REJECTED_SUBJECT, 1)
         .await;
@@ -385,6 +409,20 @@ async fn a_publisher_signs_up_verifies_is_reviewed_and_publishes() {
         200,
     )
     .await;
+    // Verifying what the Admin saw before the edit is refused: they never saw the new details.
+    let changed = data(
+        &app,
+        Method::POST,
+        &format!("/admin/publishers/{publisher_id}/verify"),
+        Some(&admin),
+        Some(json!({"expected_version": stale})),
+        409,
+    )
+    .await;
+    assert_eq!(
+        changed["message"],
+        "the publisher profile changed since you viewed it"
+    );
     let verified = review(&app, &admin, &publisher_id, "verify", None).await;
     assert_eq!(verified["review_status"], "verified");
     app.wait_for_emails(PUBLISHER_EMAIL, VERIFIED_SUBJECT, 1)

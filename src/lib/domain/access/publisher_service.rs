@@ -143,17 +143,22 @@ where
     }
 
     /// Read the reviewed Publisher, apply a review transition and build its Audit Event. Returns
-    /// the version read, which the store must still find: an Admin decides on the Profile they
-    /// saw, so a review racing any other change is refused, never retried.
+    /// the version read, which the store must still find, so a review racing any other change is
+    /// refused, never retried. With `viewed` (the Viewed Version of a verify or reject), the
+    /// Profile read must be the one the Admin was shown: an Admin decides only on what they saw.
     async fn prepare_review(
         &self,
         caller: &AuthenticatedAccount,
         id: &AccountId,
+        viewed: Option<u64>,
         action: AuditAction,
         reason: Option<&Reason>,
         transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
     ) -> Result<PreparedReview, ReviewError> {
         let (account, mut profile) = self.find_reviewed(caller, id).await?;
+        if viewed.is_some_and(|v| v != profile.version) {
+            return Err(ReviewError::Changed);
+        }
         transition(&mut profile).map_err(|_| ReviewError::WrongStatus)?;
         let read_version = profile.next_version();
         let mut event = AuditEvent::now(caller.actor(), action, Resource::account(id));
@@ -173,16 +178,18 @@ where
         &self,
         caller: &AuthenticatedAccount,
         id: &AccountId,
+        viewed: Option<u64>,
         action: AuditAction,
         reason: Option<&Reason>,
         transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
     ) -> Result<(Account, PublisherProfile), ReviewError> {
         let review = self
-            .prepare_review(caller, id, action, reason, transition)
+            .prepare_review(caller, id, viewed, action, reason, transition)
             .await?;
         self.datastore
             .save_profile(&review.profile, &review.event, review.read_version)
-            .await?;
+            .await
+            .map_err(|e| refused_save(e, viewed))?;
         Ok((review.account, review.profile))
     }
 
@@ -424,11 +431,17 @@ where
         &self,
         caller: &AuthenticatedAccount,
         id: &AccountId,
+        viewed: u64,
     ) -> Result<PublisherProfile, ReviewError> {
         let (account, profile) = self
-            .review(caller, id, AuditAction::PublisherVerified, None, |p| {
-                p.verify()
-            })
+            .review(
+                caller,
+                id,
+                Some(viewed),
+                AuditAction::PublisherVerified,
+                None,
+                |p| p.verify(),
+            )
             .await?;
         log_failed_send(self.notifier.send_verified(account.email()).await);
         Ok(profile)
@@ -440,11 +453,13 @@ where
         caller: &AuthenticatedAccount,
         id: &AccountId,
         reason: &Reason,
+        viewed: u64,
     ) -> Result<PublisherProfile, ReviewError> {
         let (account, profile) = self
             .review(
                 caller,
                 id,
+                Some(viewed),
                 AuditAction::PublisherRejected,
                 Some(reason),
                 |p| p.reject(),
@@ -465,6 +480,7 @@ where
             .prepare_review(
                 caller,
                 id,
+                None,
                 AuditAction::PublisherSuspended,
                 Some(reason),
                 PublisherProfile::suspend,
@@ -473,7 +489,8 @@ where
         let unpublished = self
             .datastore
             .suspend_publisher(&review.profile, &review.event, review.read_version)
-            .await?;
+            .await
+            .map_err(|e| refused_save(e, None))?;
         let (account, profile) = (review.account, review.profile);
         tracing::info!(
             unpublished = unpublished.len(),
@@ -491,12 +508,28 @@ where
     ) -> Result<PublisherProfile, ReviewError> {
         let now = Utc::now();
         let (account, profile) = self
-            .review(caller, id, AuditAction::PublisherReinstated, None, |p| {
-                p.reinstate(now)
-            })
+            .review(
+                caller,
+                id,
+                None,
+                AuditAction::PublisherReinstated,
+                None,
+                |p| p.reinstate(now),
+            )
             .await?;
         log_failed_send(self.notifier.send_reinstated(account.email()).await);
         Ok(profile)
+    }
+}
+
+/// A review the store refused because another write stored the Profile since it was read. For a
+/// verify or reject (with a Viewed Version) the Admin no longer sees what they decided on; for a
+/// suspend or reinstate the status they acted from may have gone. Neither is retried.
+fn refused_save(e: SaveProfileError, viewed: Option<u64>) -> ReviewError {
+    match (e, viewed) {
+        (SaveProfileError::Changed, Some(_)) => ReviewError::Changed,
+        (SaveProfileError::Changed, None) => ReviewError::WrongStatus,
+        (SaveProfileError::Unknown(e), _) => ReviewError::Unknown(e),
     }
 }
 
@@ -1854,6 +1887,11 @@ mod tests {
         }
     }
 
+    /// The version of the Publisher's Profile an Admin is shown now: their Viewed Version.
+    fn shown(f: &Fixture, id: &AccountId) -> u64 {
+        f.datastore.profile(id).version
+    }
+
     fn reason() -> Reason {
         Reason::new("Your website does not load.").unwrap()
     }
@@ -2133,10 +2171,19 @@ mod tests {
         let first = publisher_in(&f, 1, ReviewStatus::AwaitingReview);
         let second = publisher_in(&f, 2, ReviewStatus::AwaitingReReview);
 
-        let verified = f.service.verify(&admin, &first.account.id()).await.unwrap();
+        let verified = f
+            .service
+            .verify(&admin, &first.account.id(), shown(&f, &first.account.id()))
+            .await
+            .unwrap();
         let rejected = f
             .service
-            .reject(&admin, &second.account.id(), &reason())
+            .reject(
+                &admin,
+                &second.account.id(),
+                &reason(),
+                shown(&f, &second.account.id()),
+            )
             .await
             .unwrap();
 
@@ -2178,14 +2225,17 @@ mod tests {
         let id = me.account.id();
 
         f.service.request_review(&me).await.unwrap();
-        f.service.reject(&admin, &id, &reason()).await.unwrap();
+        f.service
+            .reject(&admin, &id, &reason(), shown(&f, &id))
+            .await
+            .unwrap();
         let changes = ProfileChanges {
             website: Change::Set(Website::new("https://grace.example.com").unwrap()),
             ..ProfileChanges::default()
         };
         let edited = f.service.update_profile(&me, changes).await.unwrap();
         let resubmitted = f.service.request_review(&me).await.unwrap();
-        let verified = f.service.verify(&admin, &id).await.unwrap();
+        let verified = f.service.verify(&admin, &id, shown(&f, &id)).await.unwrap();
 
         assert_eq!(edited.review_status, ReviewStatus::Rejected);
         assert_eq!(resubmitted.review_status, ReviewStatus::AwaitingReview);
@@ -2309,8 +2359,13 @@ mod tests {
             let decide_ok = matches!(status, AwaitingReview | AwaitingReReview);
             let suspend_ok = matches!(status, Verified | AwaitingReReview | Rejected);
             let reinstate_ok = status == Suspended;
-            let verify = f.service.verify(&admin, &fresh()).await;
-            let reject = f.service.reject(&admin, &fresh(), &reason()).await;
+            let id = fresh();
+            let verify = f.service.verify(&admin, &id, shown(&f, &id)).await;
+            let id = fresh();
+            let reject = f
+                .service
+                .reject(&admin, &id, &reason(), shown(&f, &id))
+                .await;
             let suspend = f.service.suspend(&admin, &fresh(), &reason()).await;
             let reinstate = f.service.reinstate(&admin, &fresh()).await;
             for (name, result, ok) in [
@@ -2332,14 +2387,15 @@ mod tests {
         }
         let attempted = f.notifier.sent().len();
 
-        // A review action racing another change to the status is refused, not retried.
+        // A review action racing another change to the status is refused, not retried: a
+        // verify or reject because the Profile is no longer the one viewed.
         let id = publisher_in(&f, 99, AwaitingReview).account.id();
         f.datastore.before_next_profile_save(&id, |p| {
             p.reject().unwrap();
         });
         assert_matches!(
-            f.service.verify(&admin, &id).await,
-            Err(ReviewError::WrongStatus)
+            f.service.verify(&admin, &id, shown(&f, &id)).await,
+            Err(ReviewError::Changed)
         );
         let id = publisher_in(&f, 98, Verified).account.id();
         f.datastore.before_next_profile_save(&id, |p| {
@@ -2374,11 +2430,11 @@ mod tests {
                 Err(ReviewError::NotFound)
             );
             assert_matches!(
-                f.service.verify(&admin, &id).await,
+                f.service.verify(&admin, &id, 0).await,
                 Err(ReviewError::NotFound)
             );
             assert_matches!(
-                f.service.reject(&admin, &id, &reason()).await,
+                f.service.reject(&admin, &id, &reason(), 0).await,
                 Err(ReviewError::NotFound)
             );
             assert_matches!(
@@ -2410,11 +2466,11 @@ mod tests {
             Err(GetPublisherError::Forbidden)
         );
         assert_matches!(
-            f.service.verify(&me, &id).await,
+            f.service.verify(&me, &id, 0).await,
             Err(ReviewError::Forbidden)
         );
         assert_matches!(
-            f.service.reject(&me, &id, &reason()).await,
+            f.service.reject(&me, &id, &reason(), 0).await,
             Err(ReviewError::Forbidden)
         );
         assert_matches!(
@@ -2513,7 +2569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_racing_a_legal_name_edit_is_wrong_status() {
+    async fn verify_racing_a_legal_name_edit_is_changed() {
         let f = fixture();
         let admin = staff(&f);
         let id = publisher_in(&f, 1, ReviewStatus::AwaitingReReview)
@@ -2522,14 +2578,51 @@ mod tests {
         // The Publisher changes their legal name again while the Admin approves the one they saw.
         f.datastore.before_next_profile_save(&id, edit_legal_name);
 
-        let result = f.service.verify(&admin, &id).await;
+        let result = f.service.verify(&admin, &id, shown(&f, &id)).await;
 
-        assert_matches!(result, Err(ReviewError::WrongStatus));
+        assert_matches!(result, Err(ReviewError::Changed));
         let stored = f.datastore.profile(&id);
         assert_eq!(stored.review_status, ReviewStatus::AwaitingReReview);
         assert_eq!(stored.legal_name, Some(new_legal_name()));
         assert!(f.notifier.sent().is_empty());
         assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_between_view_and_verify_is_changed_and_stays_unverified() {
+        let f = fixture();
+        let admin = staff(&f);
+        let me = publisher_in(&f, 1, ReviewStatus::AwaitingReview);
+        let id = me.account.id();
+        let viewed = f
+            .service
+            .get_publisher(&admin, &id)
+            .await
+            .unwrap()
+            .profile
+            .version;
+        // The Publisher changes their legal name after the Admin opened their Profile.
+        let changes = ProfileChanges {
+            legal_name: Some(new_legal_name()),
+            ..ProfileChanges::default()
+        };
+        f.service.update_profile(&me, changes).await.unwrap();
+        let before = f.datastore.audit().len();
+
+        let verify = f.service.verify(&admin, &id, viewed).await;
+        let reject = f.service.reject(&admin, &id, &reason(), viewed).await;
+
+        assert_matches!(verify, Err(ReviewError::Changed));
+        assert_matches!(reject, Err(ReviewError::Changed));
+        let stored = f.datastore.profile(&id);
+        assert_eq!(stored.review_status, ReviewStatus::AwaitingReview);
+        assert_eq!(stored.legal_name, Some(new_legal_name()));
+        assert_eq!(f.datastore.audit().len(), before);
+        assert!(f.notifier.sent().is_empty());
+        // Verifying the version now shown succeeds.
+        let shown = f.datastore.profile(&id).version;
+        let verified = f.service.verify(&admin, &id, shown).await.unwrap();
+        assert_eq!(verified.review_status, ReviewStatus::Verified);
     }
 
     #[tokio::test]

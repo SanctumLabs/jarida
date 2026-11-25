@@ -23,6 +23,9 @@ pub struct PublisherDetailResponseDto {
     /// awaits re-review.
     re_review_pending: bool,
     review_requested_at: Option<DateTime<Utc>>,
+    /// The Profile's version: the Viewed Version a verify or reject sends back as
+    /// `expected_version`, so the Admin decides only on what they were shown.
+    version: u64,
     newsletters: Vec<NewsletterResponseDto>,
 }
 
@@ -64,6 +67,7 @@ impl From<&PublisherDetail> for PublisherDetailResponseDto {
             status_before_suspend: profile.status_before_suspend.map(|s| s.as_str()),
             re_review_pending: profile.re_review_pending,
             review_requested_at: profile.review_requested_at,
+            version: profile.version,
             // A purged Newsletter is gone as far as an Admin is concerned.
             newsletters: detail
                 .newsletters

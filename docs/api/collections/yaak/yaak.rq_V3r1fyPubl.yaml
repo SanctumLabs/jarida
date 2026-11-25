@@ -7,10 +7,18 @@ workspaceId: wk_HyRHACDA3C
 folderId: fl_AdmPubl1sh
 authentication: {}
 authenticationType: null
-body: {}
-bodyType: null
-description: 'From awaiting_review or awaiting_re_review to verified; the Publisher is emailed. 200; 404; 409 from any other status.'
+body:
+  text: |-
+    {
+      "expected_version": 2
+    }
+bodyType: application/json
+description: 'From awaiting_review or awaiting_re_review to verified; the Publisher is emailed. expected_version (required) is the version Get Publisher showed. 200; 400; 404; 409 from any other status, or if the Profile changed since it was viewed.'
 headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
 - enabled: true
   name: Authorization
   value: Bearer ${[ ACCESS_TOKEN ]}

@@ -2,7 +2,7 @@ use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::access::values::ReasonError;
 use crate::inbound::http::admin::handlers::caller::account_id;
 use crate::inbound::http::admin::publishers::handlers::dto::publisher_response_dto::PublisherResponseDto;
-use crate::inbound::http::admin::publishers::handlers::dto::reason_request_dto::ReasonRequestDto;
+use crate::inbound::http::admin::publishers::handlers::reject::reject_request_dto::RejectRequestDto;
 use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -16,17 +16,20 @@ impl From<ReasonError> for ApiError {
     }
 }
 
-/// Rejects a Profile awaiting review or re-review, with the reason the Publisher is told.
+/// Rejects a Profile awaiting review or re-review, with the reason the Publisher is told, if it
+/// is still the version the Admin viewed.
 #[tracing::instrument(name = "Reject publisher request", skip_all)]
 pub async fn reject<P: PublisherServicePort>(
     Caller(caller): Caller,
     id: web::Path<String>,
-    request: web::Json<ReasonRequestDto>,
+    request: web::Json<RejectRequestDto>,
     publisher_service: web::Data<P>,
 ) -> Result<ApiSuccess<PublisherResponseDto>, ApiError> {
     let id = account_id(&id)?;
     let reason = request.try_into_domain()?;
-    let profile = publisher_service.reject(&caller, &id, &reason).await?;
+    let profile = publisher_service
+        .reject(&caller, &id, &reason, request.expected_version)
+        .await?;
 
     Ok(ApiSuccess::new(
         StatusCode::OK,
@@ -63,7 +66,7 @@ mod tests {
         let answer = send(
             &service,
             &id.to_string(),
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
 
@@ -77,20 +80,26 @@ mod tests {
             service.profile.account_id.as_uuid().to_string()
         );
         assert!(answer.body["data"].get("legal_name").is_none());
-        assert_eq!(service.calls(), [format!("reject {id} Not enough detail")]);
+        assert_eq!(
+            service.calls(),
+            [format!("reject {id} Not enough detail 3")]
+        );
     }
 
     #[actix_web::test]
     async fn reject_needs_a_reason() {
         let service = StubPublisherService::new(PublisherOutcome::Succeeds);
         let id = uuid::Uuid::new_v4();
-        let too_long = format!(r#"{{"reason": "{}"}}"#, "x".repeat(1001));
+        let too_long = format!(
+            r#"{{"reason": "{}", "expected_version": 3}}"#,
+            "x".repeat(1001)
+        );
 
         for body in [
-            Some("{}"),
-            Some(r#"{"reason": ""}"#),
-            Some(r#"{"reason": "   "}"#),
-            Some(r#"{"reason": null}"#),
+            Some(r#"{"expected_version": 3}"#),
+            Some(r#"{"reason": "", "expected_version": 3}"#),
+            Some(r#"{"reason": "   ", "expected_version": 3}"#),
+            Some(r#"{"reason": null, "expected_version": 3}"#),
             Some(too_long.as_str()),
             None,
         ] {
@@ -104,14 +113,17 @@ mod tests {
     async fn a_reason_of_a_thousand_characters_is_passed_on_trimmed() {
         let service = StubPublisherService::new(PublisherOutcome::Succeeds);
         let id = uuid::Uuid::new_v4();
-        let body = format!(r#"{{"reason": "  {}  "}}"#, "x".repeat(1000));
+        let body = format!(
+            r#"{{"reason": "  {}  ", "expected_version": 3}}"#,
+            "x".repeat(1000)
+        );
 
         let answer = send(&service, &id.to_string(), Some(&body)).await;
 
         assert_eq!(answer.status, 200, "{}", answer.body);
         assert_eq!(
             service.calls(),
-            [format!("reject {id} {}", "x".repeat(1000))]
+            [format!("reject {id} {} 3", "x".repeat(1000))]
         );
     }
 
@@ -122,7 +134,7 @@ mod tests {
         let answer = send(
             &service,
             &uuid::Uuid::new_v4().to_string(),
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
 
@@ -136,13 +148,13 @@ mod tests {
         let unknown = send(
             &service,
             &uuid::Uuid::new_v4().to_string(),
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
         let malformed = send(
             &service,
             "not-a-uuid",
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
 
@@ -158,7 +170,7 @@ mod tests {
         let answer = send(
             &service,
             &uuid::Uuid::new_v4().to_string(),
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
 
@@ -172,11 +184,49 @@ mod tests {
         let answer = send(
             &service,
             &uuid::Uuid::new_v4().to_string(),
-            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
         )
         .await;
 
         assert_eq!(answer.status, 500);
         assert!(!answer.body.to_string().contains(STUB_CAUSE));
+    }
+
+    #[actix_web::test]
+    async fn a_profile_changed_since_it_was_viewed_is_409_saying_so() {
+        let service = StubPublisherService::new(PublisherOutcome::Changed);
+
+        let answer = send(
+            &service,
+            &uuid::Uuid::new_v4().to_string(),
+            Some(r#"{"reason": "Not enough detail", "expected_version": 3}"#),
+        )
+        .await;
+
+        assert_eq!(answer.status, 409, "{}", answer.body);
+        assert!(
+            answer
+                .body
+                .to_string()
+                .contains("the publisher profile changed since you viewed it"),
+            "{}",
+            answer.body
+        );
+    }
+
+    #[actix_web::test]
+    async fn reject_needs_the_version_viewed() {
+        let service = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let id = uuid::Uuid::new_v4().to_string();
+
+        for body in [
+            Some(r#"{"reason": "Not enough detail"}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": null}"#),
+            Some(r#"{"reason": "Not enough detail", "expected_version": -1}"#),
+        ] {
+            let answer = send(&service, &id, body).await;
+            assert_eq!(answer.status, 400, "{body:?}: {}", answer.body);
+        }
+        assert!(service.calls().is_empty(), "{:?}", service.calls());
     }
 }

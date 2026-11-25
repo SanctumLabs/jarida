@@ -398,8 +398,8 @@ Owners and Admins (bearer token) review Publisher Profiles. A Publisher gets `40
 |---|---|---|---|
 | `GET` | `/api/v1/admin/publishers?status=&page=&per_page=` | | `200` Publishers, `400` |
 | `GET` | `/api/v1/admin/publishers/{id}` | | `200` Publisher detail, `404` |
-| `POST` | `/api/v1/admin/publishers/{id}/verify` | | `200` Publisher, `404`, `409` |
-| `POST` | `/api/v1/admin/publishers/{id}/reject` | `{reason}` | `200` Publisher, `400`, `404`, `409` |
+| `POST` | `/api/v1/admin/publishers/{id}/verify` | `{expected_version}` | `200` Publisher, `400`, `404`, `409` |
+| `POST` | `/api/v1/admin/publishers/{id}/reject` | `{reason, expected_version}` | `200` Publisher, `400`, `404`, `409` |
 | `POST` | `/api/v1/admin/publishers/{id}/suspend` | `{reason}` | `200` Publisher, `400`, `404`, `409` |
 | `POST` | `/api/v1/admin/publishers/{id}/reinstate` | | `200` Publisher, `404`, `409` |
 
@@ -417,7 +417,13 @@ Owners and Admins (bearer token) review Publisher Profiles. A Publisher gets `40
   `400`. `page` starts at 1 and `per_page` defaults to 20. Removed Accounts are left out.
 - **The detail** (`GET /publishers/{id}`) adds the whole Profile, the legal name included, the
   Account's `email` and `created_at`, `status_before_suspend` and `re_review_pending` (set while
-  `suspended`), and the Publisher's Newsletters in any status, as `{id, name, status}`.
+  `suspended`), the Profile's `version`, and the Publisher's Newsletters in any status, as
+  `{id, name, status}`.
+- **Verify and reject take the version the Admin viewed.** `expected_version` is required (`400`
+  without it) and is the `version` the detail showed. An Admin decides only on what they saw: if
+  the Profile changed since (the Publisher edited it, or another Admin acted), the action answers
+  `409 the publisher profile changed since you viewed it`, changes nothing, and the Admin views
+  the Publisher again. Suspend and reinstate are safety actions and take no version.
 - **Verify** is allowed from `awaiting_review` or `awaiting_re_review`, to `verified`.
 - **Reject** is allowed from the same two, to `rejected`. Rejecting a re-review leaves the live
   Newsletters live, but the Publisher can no longer publish more; suspend them to take them down.

@@ -65,6 +65,7 @@ mod tests {
         let mut service = StubPublisherService::new(PublisherOutcome::Succeeds);
         service.detail.profile.legal_name = Some(LegalName::new("Ada Lovelace").unwrap());
         service.detail.profile.review_status = ReviewStatus::AwaitingReReview;
+        service.detail.profile.version = 7;
         let live = NewsletterId::new();
         service.detail.newsletters = vec![
             NewsletterSummary {
@@ -92,6 +93,8 @@ mod tests {
         assert!(data["created_at"].is_string());
         assert_eq!(data["review_status"], "awaiting_re_review");
         assert_eq!(data["re_review_pending"], false);
+        // The Viewed Version a verify or reject must send back.
+        assert_eq!(data["version"], 7);
         let newsletters = data["newsletters"].as_array().unwrap();
         assert_eq!(newsletters.len(), 1, "a purged Newsletter is not shown");
         assert_eq!(newsletters[0]["id"], live.as_uuid().to_string());

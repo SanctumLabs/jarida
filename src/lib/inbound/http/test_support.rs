@@ -1297,6 +1297,7 @@ macro_rules! unimplemented_publisher_review_operations {
             &self,
             _: &AuthenticatedAccount,
             _: &AccountId,
+            _: u64,
         ) -> Result<
             crate::domain::access::entities::publisher_profile::PublisherProfile,
             crate::domain::access::ports::dto::publisher::ReviewError,
@@ -1309,6 +1310,7 @@ macro_rules! unimplemented_publisher_review_operations {
             _: &AuthenticatedAccount,
             _: &AccountId,
             _: &crate::domain::access::values::Reason,
+            _: u64,
         ) -> Result<
             crate::domain::access::entities::publisher_profile::PublisherProfile,
             crate::domain::access::ports::dto::publisher::ReviewError,
@@ -1419,6 +1421,8 @@ pub(crate) enum PublisherOutcome {
     NotFound,
     /// `request_review` and the review operations: the Review Status does not allow it.
     WrongStatus,
+    /// `verify` and `reject`: the Profile is no longer the version the Admin viewed.
+    Changed,
     /// `request_review`: these fields are missing.
     Missing(Vec<&'static str>),
     /// An unexpected failure, whose cause must not reach the client.
@@ -1489,6 +1493,7 @@ impl StubPublisherService {
             PublisherOutcome::Forbidden => Err(ReviewError::Forbidden),
             PublisherOutcome::NotFound => Err(ReviewError::NotFound),
             PublisherOutcome::WrongStatus => Err(ReviewError::WrongStatus),
+            PublisherOutcome::Changed => Err(ReviewError::Changed),
             _ => Err(self.unexpected(operation).into()),
         }
     }
@@ -1647,11 +1652,12 @@ impl crate::domain::access::ports::publisher_service::PublisherServicePort
         &self,
         _: &AuthenticatedAccount,
         id: &AccountId,
+        viewed: u64,
     ) -> Result<
         crate::domain::access::entities::publisher_profile::PublisherProfile,
         crate::domain::access::ports::dto::publisher::ReviewError,
     > {
-        self.record(format!("verify {}", id.as_uuid()));
+        self.record(format!("verify {} {viewed}", id.as_uuid()));
         self.reviewed(
             "verify",
             crate::domain::access::values::ReviewStatus::Verified,
@@ -1663,11 +1669,16 @@ impl crate::domain::access::ports::publisher_service::PublisherServicePort
         _: &AuthenticatedAccount,
         id: &AccountId,
         reason: &crate::domain::access::values::Reason,
+        viewed: u64,
     ) -> Result<
         crate::domain::access::entities::publisher_profile::PublisherProfile,
         crate::domain::access::ports::dto::publisher::ReviewError,
     > {
-        self.record(format!("reject {} {}", id.as_uuid(), reason.as_ref()));
+        self.record(format!(
+            "reject {} {} {viewed}",
+            id.as_uuid(),
+            reason.as_ref()
+        ));
         self.reviewed(
             "reject",
             crate::domain::access::values::ReviewStatus::Rejected,

@@ -210,6 +210,10 @@ _Avoid_: re-verification, recheck
 The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts are left out. An Admin may instead list the Profiles in one Review Status (`?status=`), oldest request first.
 _Avoid_: inbox, backlog, pending list
 
+**Viewed Version**:
+The version of a Publisher Profile that an Admin was shown when they opened it. Every stored change to the Profile makes a new version. An Admin verifies or rejects only the Viewed Version: if the Profile changed since they opened it, the review is refused and they look again, so they never approve details they did not see. Suspending and Reinstating are safety actions and need no Viewed Version. In the API, `version` and `expected_version`.
+_Avoid_: revision, etag, stale profile
+
 **Publisher Standing**:
 A Publisher's Review Status as read when their request is authenticated. It is read again on every request, so a Suspension applies at once to tokens already issued.
 _Avoid_: permissions, publisher status

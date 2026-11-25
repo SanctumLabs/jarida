@@ -10,10 +10,11 @@ authenticationType: null
 body:
   text: |-
     {
-      "reason": "Tell us more about what you will publish"
+      "reason": "Tell us more about what you will publish",
+      "expected_version": 2
     }
 bodyType: application/json
-description: 'From awaiting_review or awaiting_re_review to rejected; the reason (required, at most 1000 characters) is emailed. 200; 400; 404; 409.'
+description: 'From awaiting_review or awaiting_re_review to rejected; the reason (required, at most 1000 characters) is emailed. expected_version (required) is the version Get Publisher showed. 200; 400; 404; 409 from any other status, or if the Profile changed since it was viewed.'
 headers:
 - enabled: true
   name: Content-Type

@@ -99,23 +99,17 @@ pub enum ReviewError {
     #[error("publisher not found")]
     NotFound,
 
-    /// The Review Status does not allow the action, or the Profile changed while it was being
-    /// taken.
+    /// The Review Status does not allow the action, or, for a suspend or reinstate, the Profile
+    /// changed while it was being taken.
     #[error("the publisher profile is not in a status that allows this")]
     WrongStatus,
 
+    /// A verify or reject: the Profile is no longer the version the Admin viewed.
+    #[error("the publisher profile changed since you viewed it")]
+    Changed,
+
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
-}
-
-impl From<SaveProfileError> for ReviewError {
-    /// An Admin decided on the Profile they read; one stored since is refused, not retried.
-    fn from(e: SaveProfileError) -> Self {
-        match e {
-            SaveProfileError::Changed => ReviewError::WrongStatus,
-            SaveProfileError::Unknown(e) => ReviewError::Unknown(e),
-        }
-    }
 }
 
 #[derive(Debug, Error)]
