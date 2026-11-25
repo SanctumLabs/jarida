@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT account_id, display_name, legal_name, organisation, website, description,\n                country, review_status, status_before_suspend, re_review_pending,\n                review_requested_at, version\n            FROM publisher_profiles WHERE account_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "account_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "legal_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "legal_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "organisation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "organisation"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "website",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "website"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "country",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "country"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "review_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "review_status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "status_before_suspend",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "status_before_suspend"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "re_review_pending",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "re_review_pending"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "review_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "review_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "version"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "068b4e3a20d468d056bbfaad2277d0c8d7c95f7e7867c5b2d40d95c96e770400"
+}

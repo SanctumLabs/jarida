@@ -43,7 +43,9 @@ const SLUG_ATTEMPTS: usize = 5;
 /// which also tags the transaction with the Actor for the Change Record triggers), then makes
 /// the change.
 ///
-/// Locks are taken in one order: `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
+/// Locks are taken in one order: a Publisher's write first locks their `publisher_profiles` row
+/// `FOR SHARE`, as the access datastore's suspension and removal lock it `FOR UPDATE` before the
+/// Publisher's Newsletters; then `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
 /// writer of the row, but not the `FOR KEY SHARE` lock that inserting a row that references it
 /// takes) and all in one statement ordered by id, then `newsletter_images` rows. A claim of a
 /// name or Slug locks every Newsletter that could collide first, so it sees those rows' current
@@ -261,18 +263,37 @@ impl NewsletterDatastore {
         Ok(())
     }
 
-    /// Locks the Publisher Profile of `owner` so that a change to it waits for this transaction,
+    /// Locks the Publisher Profile of `owner` `FOR SHARE`, so that a change to it (a suspension,
+    /// which locks it `FOR UPDATE` before the owner's Newsletters) waits for this transaction,
     /// and reads its Review Status, if there is one. The caller takes it before any Newsletter
     /// row.
+    #[tracing::instrument(
+        name = "Lock the publisher profile of a newsletter owner in the database",
+        skip_all,
+        fields(account_id = %owner.as_uuid())
+    )]
     async fn publisher_standing_for_update(
-        _tx: &mut Transaction<'_, Postgres>,
-        _owner: &AccountId,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &AccountId,
     ) -> Result<Option<ReviewStatus>, anyhow::Error> {
-        // The Publisher Profile table does not exist yet, so there is never a standing to
-        // confirm, and a write that expects one is refused as `StandingChanged`. No Publisher
-        // Account can exist before that table does: the `accounts.role` check refuses them.
-        // Task 6 locks the Profile row `FOR SHARE` here and reads its Review Status.
-        Ok(None)
+        let status = sqlx::query_scalar!(
+            r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1 FOR SHARE"#,
+            owner.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock the profile of account {}", owner.as_uuid()))?;
+
+        status
+            .map(|status| {
+                ReviewStatus::try_from(status.as_str()).with_context(|| {
+                    format!(
+                        "the profile of account {} is stored with invalid data",
+                        owner.as_uuid()
+                    )
+                })
+            })
+            .transpose()
     }
 
     /// One attempt to store `newsletter` under the first free Slug.

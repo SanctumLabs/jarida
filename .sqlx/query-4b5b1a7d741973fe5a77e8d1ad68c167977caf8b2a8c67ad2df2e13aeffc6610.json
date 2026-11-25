@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT true AS \"locked!\"\n            FROM pg_advisory_xact_lock(hashtext('jarida.verification_requests'), hashtext(lower($1)))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4b5b1a7d741973fe5a77e8d1ad68c167977caf8b2a8c67ad2df2e13aeffc6610"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO verification_tokens (token_hash, account_id, expires_at)\n            VALUES ($1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c0e78f55342ce842c50d7f0d96ecfc36859c77cf2fa0aaefe3073270d4181d7"
+}
