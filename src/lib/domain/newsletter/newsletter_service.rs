@@ -97,18 +97,14 @@ where
     }
 }
 
-/// The standing the datastore re-checks under lock when `caller` makes a Newsletter live or takes
-/// it down. Staff have none to check.
+/// The standing the datastore re-checks under lock when `caller` makes a Newsletter live, takes it
+/// down, edits or deletes it. Staff have none to check.
 fn expected_standing(caller: &AuthenticatedAccount) -> Option<&PublisherStanding> {
     if caller.account.role().is_staff() {
         None
     } else {
         caller.publisher.as_ref()
     }
-}
-
-fn unexpected_standing_check() -> anyhow::Error {
-    anyhow::anyhow!("a write that checks no standing found the standing changed")
 }
 
 fn event(
@@ -205,6 +201,8 @@ where
         id: &NewsletterId,
         req: UpdateNewsletter,
     ) -> Result<Newsletter, UpdateNewsletterError> {
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
                 .find_managed(caller, id)
@@ -250,7 +248,13 @@ where
             let purgeable_before = self.purgeable_before(&Utc::now());
             match self
                 .datastore
-                .update(&newsletter, read_status, None, purgeable_before, &audit)
+                .update(
+                    &newsletter,
+                    read_status,
+                    expected_standing(caller),
+                    purgeable_before,
+                    &audit,
+                )
                 .await
             {
                 Ok(()) => return Ok(newsletter),
@@ -258,13 +262,18 @@ where
                     return Err(UpdateNewsletterError::NameTaken);
                 }
                 Err(UpdateNewsletterStoreError::StandingChanged) => {
-                    return Err(unexpected_standing_check().into());
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while updating");
                 }
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while updating; looking again");
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(UpdateNewsletterError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -401,6 +410,8 @@ where
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, DeleteNewsletterError> {
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
                 .find_managed(caller, id)
@@ -420,7 +431,7 @@ where
                 .update(
                     &newsletter,
                     read_status,
-                    None,
+                    expected_standing(caller),
                     self.purgeable_before(&now),
                     &audit,
                 )
@@ -428,16 +439,21 @@ where
             {
                 Ok(()) => return Ok(newsletter),
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while deleting; looking again");
                 }
                 Err(UpdateNewsletterStoreError::StandingChanged) => {
-                    return Err(unexpected_standing_check().into());
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while deleting");
                 }
                 Err(UpdateNewsletterStoreError::NameTaken) => {
                     return Err(anyhow::anyhow!("deleting a newsletter claimed its name").into());
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(DeleteNewsletterError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -3167,6 +3183,31 @@ mod tests {
         assert_eq!(
             f.datastore.find(live.id()).await.unwrap().unwrap().status(),
             NewsletterStatus::Published
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_delete_whose_standing_changed_is_forbidden() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        // An Admin suspends them after this request was authenticated as Verified.
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        let updated = f
+            .service
+            .update(&verified, newsletter.id(), rename("Renamed"))
+            .await;
+        let deleted = f.service.delete(&verified, newsletter.id()).await;
+
+        assert_matches!(updated, Err(UpdateNewsletterError::Forbidden));
+        assert_matches!(deleted, Err(DeleteNewsletterError::Forbidden));
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap().unwrap(),
+            newsletter
         );
     }
 
