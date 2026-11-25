@@ -886,7 +886,6 @@ impl AccessDatastorePort for AccessDatastore {
     async fn insert_publisher(
         &self,
         _account: &Account,
-        _hash: &PasswordHash,
         _profile: &PublisherProfile,
         _token: &VerificationToken,
         _expires_at: DateTime<Utc>,
@@ -905,6 +904,7 @@ impl AccessDatastorePort for AccessDatastore {
     async fn consume_verification(
         &self,
         _account: &Account,
+        _hash: &PasswordHash,
         _event: &AuditEvent,
     ) -> Result<(), ConsumeVerificationError> {
         Err(anyhow!("implemented in Task 6").into())

@@ -183,7 +183,7 @@ The role for people who run the service, and an Account. An Admin may manage eve
 _Avoid_: operator, moderator
 
 **Account Status**:
-Where an Account is in its life: **Unverified** (a Publisher signed up and has not verified their Email Address; may not log in), **Invited** (an Invite was sent and no password is set yet), **Active** (may log in) or **Removed** (an Owner removed them; may not log in). Only Active Accounts can log in or act. Owners and Admins are never Unverified. Suspension is not an Account Status: it belongs to the Publisher Profile.
+Where an Account is in its life: **Unverified** (a Publisher signed up and has not verified their Email Address; has no password yet and may not log in), **Invited** (an Invite was sent and no password is set yet), **Active** (may log in) or **Removed** (an Owner removed them; may not log in). Only Active Accounts can log in or act. Owners and Admins are never Unverified. Suspension is not an Account Status: it belongs to the Publisher Profile.
 _Avoid_: state, enabled, disabled, suspended
 
 **Publisher**:
@@ -219,7 +219,7 @@ An Admin taking a Verified, awaiting_re_review or rejected Publisher out of acti
 _Avoid_: ban, block, disable, removal (that is an Owner removing an Account)
 
 **Verification Token**:
-The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Presenting it makes the Account Active.
+The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Presenting it, with the password the Publisher chooses then, makes the Account Active. Sign-up takes no password, so whoever signs up with an address cannot hold its login.
 _Avoid_: activation code, verification link (the link only carries the token), Confirmation Token (that is for Subscriptions)
 
 **Verification Request Limit**:
@@ -268,7 +268,7 @@ _Avoid_: audit event (that is the application's record), history row
 - Each **Subscribe** sends one **Confirmation Request**, including while the **Subscription** is still **Pending**, so a Subscriber whose request never reached them can ask again. The **Confirmation Request Limit** caps how often.
 - A **Confirmation Token** keeps identifying its **Subscription** after it is **Confirmed** or **Expired**, so presenting it again is never an **Unknown Token**.
 - An **Account** has one role, **Owner**, **Admin** or **Publisher**, and one **Account Status**. An **Owner** sends an **Invite** to make someone an **Admin**; the **Account** is **Invited** until its **Invite Token** is used with a password, then **Active**.
-- A **Publisher** signs up and is **Unverified** until their **Verification Token** is used, then **Active**. Their **Publisher Profile** starts **not_submitted**; requesting review moves it to **awaiting_review**, and an **Admin** **Verifies** or rejects it. Only a **verified** **Publisher** may **Publish**; an **awaiting_re_review** or **rejected** one may still **Unpublish**.
+- A **Publisher** signs up and is **Unverified** until their **Verification Token** is used with a chosen password, then **Active**. Their **Publisher Profile** starts **not_submitted**; requesting review moves it to **awaiting_review**, and an **Admin** **Verifies** or rejects it. Only a **verified** **Publisher** may **Publish**; an **awaiting_re_review** or **rejected** one may still **Unpublish**.
 - A **Newsletter** has one **Owner (of a Newsletter)**. A **Publisher** manages only their own **Newsletters**; **Owners** and **Admins** manage them all, and a **Newsletter** its caller may not manage answers as if it did not exist.
 - Logging in starts a **Session**. Every change made on an **Actor**'s behalf produces an **Audit Event**; the database separately keeps a **Change Record** of each change to an audited row.
 - **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Purged**, not when it is Permanently Deleted (a Permanently Deleted Newsletter's Subscriptions stay Dormant until then; sweep planned in SanctumLabs/jarida#11), and no one acts on the Subscription.

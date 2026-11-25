@@ -21,7 +21,8 @@ use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::access::values::{
-    AccountStatus, Reason, Role, VerificationExpiry, VerificationRequestLimit, VerificationToken,
+    AccountStatus, Password, Reason, Role, VerificationExpiry, VerificationRequestLimit,
+    VerificationToken,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -210,9 +211,6 @@ where
 {
     #[tracing::instrument(name = "Sign up publisher", skip_all)]
     async fn sign_up(&self, req: &SignUp) -> Result<(), SignUpError> {
-        // Hash whichever the outcome, so the time taken does not reveal whether the address has
-        // an Account.
-        let hash = self.hasher.hash(&req.password).await?;
         let limited = self.record_request(&req.email).await? == RequestOutcome::Limited;
 
         let Some(existing) = self.datastore.find_account_by_email(&req.email).await? else {
@@ -229,7 +227,7 @@ where
             let expires_at = self.verification_expiry.expires_at(&Utc::now());
             match self
                 .datastore
-                .insert_publisher(&account, &hash, &profile, &token, expires_at, &event)
+                .insert_publisher(&account, &profile, &token, expires_at, &event)
                 .await
             {
                 Ok(()) => {
@@ -264,7 +262,13 @@ where
     }
 
     #[tracing::instrument(name = "Verify publisher email", skip_all)]
-    async fn verify_email(&self, token: &VerificationToken) -> Result<(), VerifyEmailError> {
+    async fn verify_email(
+        &self,
+        token: &VerificationToken,
+        password: &Password,
+    ) -> Result<(), VerifyEmailError> {
+        // Hash before looking the token up, so an unknown token takes as long as a known one.
+        let hash = self.hasher.hash(password).await?;
         let stored = self
             .datastore
             .find_verification(token)
@@ -282,7 +286,11 @@ where
             AuditAction::PublisherEmailVerified,
             Resource::account(&account.id()),
         );
-        match self.datastore.consume_verification(&account, &event).await {
+        match self
+            .datastore
+            .consume_verification(&account, &hash, &event)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(ConsumeVerificationError::AlreadyUsed) => Err(VerifyEmailError::UnknownToken),
             Err(ConsumeVerificationError::Unknown(e)) => Err(VerifyEmailError::Unknown(e)),
@@ -920,7 +928,6 @@ mod tests {
         async fn insert_publisher(
             &self,
             account: &Account,
-            hash: &PasswordHash,
             profile: &PublisherProfile,
             token: &VerificationToken,
             expires_at: DateTime<Utc>,
@@ -936,7 +943,6 @@ mod tests {
             }
             state.accounts.push(account.clone());
             state.created_at.push((account.id(), Utc::now()));
-            state.hashes.push((account.id(), hash.clone()));
             state.profiles.push(profile.clone());
             state.tokens.push(StoredVerificationToken {
                 account_id: account.id(),
@@ -974,6 +980,7 @@ mod tests {
         async fn consume_verification(
             &self,
             account: &Account,
+            hash: &PasswordHash,
             event: &AuditEvent,
         ) -> Result<(), ConsumeVerificationError> {
             let mut state = self.state.lock().unwrap();
@@ -984,6 +991,7 @@ mod tests {
                 .filter(|a| a.status() == AccountStatus::Unverified)
                 .ok_or(ConsumeVerificationError::AlreadyUsed)?;
             *stored = account.clone();
+            state.hashes.push((account.id(), hash.clone()));
             for token in state
                 .tokens
                 .iter_mut()
@@ -1327,9 +1335,12 @@ mod tests {
     fn sign_up_request() -> SignUp {
         SignUp {
             email: email(),
-            password: Password::new(PASSWORD).unwrap(),
             display_name: DisplayName::new("Grace").unwrap(),
         }
+    }
+
+    fn chosen() -> Password {
+        Password::new(PASSWORD).unwrap()
     }
 
     async fn signed_up() -> Fixture {
@@ -1365,12 +1376,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_up_stores_the_hash_of_the_password() {
+    async fn sign_up_creates_no_credential() {
         let f = signed_up().await;
         let id = f.datastore.accounts()[0].id();
 
-        let hash = f.datastore.find_password_hash(&id).await.unwrap().unwrap();
+        assert_eq!(f.datastore.find_password_hash(&id).await.unwrap(), None);
+    }
 
+    #[tokio::test]
+    async fn verify_email_sets_the_password() {
+        let f = signed_up().await;
+        let id = f.datastore.accounts()[0].id();
+
+        f.service
+            .verify_email(&f.notifier.last_token(), &chosen())
+            .await
+            .unwrap();
+
+        let hash = f.datastore.find_password_hash(&id).await.unwrap().unwrap();
         assert_eq!(hash.as_ref(), format!("hash:{PASSWORD}"));
     }
 
@@ -1390,7 +1413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_up_hashes_the_password_whichever_the_outcome() {
+    async fn sign_up_never_hashes_a_password() {
         for case in ["new", "unverified", "owner", "removed", "over the limit"] {
             let f = fixture();
             match case {
@@ -1415,8 +1438,39 @@ mod tests {
 
             f.service.sign_up(&sign_up_request()).await.unwrap();
 
-            assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), before + 1, "{case}");
+            assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), before, "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn verify_email_hashes_the_password_whatever_the_token() {
+        let f = signed_up().await;
+        let good = f.notifier.last_token();
+        f.datastore.expire_tokens();
+        for token in [VerificationToken::generate(), good] {
+            let before = f.hasher.hashed.load(Ordering::SeqCst);
+
+            let _ = f.service.verify_email(&token, &chosen()).await;
+
+            assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_use_of_the_token_changes_nothing() {
+        let f = signed_up().await;
+        let token = f.notifier.last_token();
+        f.service.verify_email(&token, &chosen()).await.unwrap();
+        let id = f.datastore.accounts()[0].id();
+        let other = Password::new("an attacker's password").unwrap();
+
+        assert_matches!(
+            f.service.verify_email(&token, &other).await,
+            Err(VerifyEmailError::UnknownToken)
+        );
+
+        let hash = f.datastore.find_password_hash(&id).await.unwrap().unwrap();
+        assert_eq!(hash.as_ref(), format!("hash:{PASSWORD}"));
     }
 
     #[tokio::test]
@@ -1556,7 +1610,7 @@ mod tests {
         assert_ne!(f.notifier.last_token(), first);
         // The first link stopped working.
         assert_matches!(
-            f.service.verify_email(&first).await,
+            f.service.verify_email(&first, &chosen()).await,
             Err(VerifyEmailError::UnknownToken)
         );
     }
@@ -1598,7 +1652,11 @@ mod tests {
 
         assert_eq!(f.notifier.sent().len(), 2);
         assert_ne!(f.notifier.last_token(), first);
-        assert_ok!(f.service.verify_email(&f.notifier.last_token()).await);
+        assert_ok!(
+            f.service
+                .verify_email(&f.notifier.last_token(), &chosen())
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1628,11 +1686,18 @@ mod tests {
         let f = signed_up().await;
         let token = f.notifier.last_token();
 
-        assert_ok!(f.service.verify_email(&token).await);
+        assert_ok!(f.service.verify_email(&token, &chosen()).await);
 
         let account = f.datastore.accounts().remove(0);
         assert_eq!(account.status(), AccountStatus::Active);
         assert_eq!(account.role(), Role::Publisher);
+        assert!(
+            f.datastore
+                .find_password_hash(&account.id())
+                .await
+                .unwrap()
+                .is_some()
+        );
         let audit = f.datastore.audit();
         assert_eq!(
             audit.last().unwrap().action(),
@@ -1640,7 +1705,7 @@ mod tests {
         );
         assert_eq!(audit.last().unwrap().actor(), &Actor::Account(account.id()));
         assert_matches!(
-            f.service.verify_email(&token).await,
+            f.service.verify_email(&token, &chosen()).await,
             Err(VerifyEmailError::UnknownToken)
         );
     }
@@ -1650,7 +1715,9 @@ mod tests {
         let f = signed_up().await;
 
         assert_matches!(
-            f.service.verify_email(&VerificationToken::generate()).await,
+            f.service
+                .verify_email(&VerificationToken::generate(), &chosen())
+                .await,
             Err(VerifyEmailError::UnknownToken)
         );
     }
@@ -1661,7 +1728,9 @@ mod tests {
         f.datastore.expire_tokens();
 
         assert_matches!(
-            f.service.verify_email(&f.notifier.last_token()).await,
+            f.service
+                .verify_email(&f.notifier.last_token(), &chosen())
+                .await,
             Err(VerifyEmailError::Expired)
         );
         assert_eq!(
@@ -1690,7 +1759,7 @@ mod tests {
         );
 
         f.service
-            .verify_email(&f.notifier.last_token())
+            .verify_email(&f.notifier.last_token(), &chosen())
             .await
             .unwrap();
         assert_ok!(access.login(&login).await);
@@ -1709,8 +1778,16 @@ mod tests {
 
         f.notifier.set_failing(false);
         assert_ok!(f.service.resend_verification(&email()).await);
-        assert_ok!(f.service.verify_email(&f.notifier.last_token()).await);
-        assert_err!(f.service.verify_email(&VerificationToken::generate()).await);
+        assert_ok!(
+            f.service
+                .verify_email(&f.notifier.last_token(), &chosen())
+                .await
+        );
+        assert_err!(
+            f.service
+                .verify_email(&VerificationToken::generate(), &chosen())
+                .await
+        );
     }
 
     // ---- Profile and review ----

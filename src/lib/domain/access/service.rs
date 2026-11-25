@@ -1215,7 +1215,6 @@ mod tests {
         async fn insert_publisher(
             &self,
             _account: &Account,
-            _hash: &PasswordHash,
             _profile: &PublisherProfile,
             _token: &VerificationToken,
             _expires_at: DateTime<Utc>,
@@ -1236,6 +1235,7 @@ mod tests {
         async fn consume_verification(
             &self,
             _account: &Account,
+            _hash: &PasswordHash,
             _event: &AuditEvent,
         ) -> Result<(), ConsumeVerificationError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())

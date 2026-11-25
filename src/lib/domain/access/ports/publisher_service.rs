@@ -4,7 +4,7 @@ use crate::domain::access::ports::dto::publisher::{
     GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ResendVerificationError,
     ReviewError, ReviewQueueError, SignUp, SignUpError, VerifyEmailError,
 };
-use crate::domain::access::values::{Reason, VerificationToken};
+use crate::domain::access::values::{Password, Reason, VerificationToken};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
@@ -21,7 +21,7 @@ use crate::domain::shared::values::email::EmailAddress;
 /// logged, not returned, since the change stands.
 pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     /// Sign someone up as a Publisher. For an Email Address with no Account this creates an
-    /// Unverified Publisher Account with its Password and Publisher Profile and emails a
+    /// Unverified Publisher Account, with no Credential, and its Publisher Profile and emails a
     /// verification link. For an Unverified Publisher it sends a fresh link instead; for any
     /// other Account it creates nothing and warns that address. An address over its verification
     /// request limit gets no email, and the result is the same `Ok`.
@@ -32,7 +32,11 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     ///   returned, so it cannot tell the caller whether the address has an Account.
     fn sign_up(&self, req: &SignUp) -> impl Future<Output = Result<(), SignUpError>> + Send;
 
-    /// Make an Unverified Publisher's Account Active by the Verification Token from their email.
+    /// Make an Unverified Publisher's Account Active by the Verification Token from their email,
+    /// setting the Password they chose as its Credential. The Password is hashed before the token
+    /// is looked up, so an unknown token costs the same as a known one. A Password that breaks
+    /// the rules never reaches here (the `Password` value object refuses it), so the token stays
+    /// usable.
     ///
     /// # Errors
     ///
@@ -41,6 +45,7 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     fn verify_email(
         &self,
         token: &VerificationToken,
+        password: &Password,
     ) -> impl Future<Output = Result<(), VerifyEmailError>> + Send;
 
     /// Send an Unverified Publisher a fresh verification link, the old one stopping working. Does

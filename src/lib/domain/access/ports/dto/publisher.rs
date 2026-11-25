@@ -1,16 +1,17 @@
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::SaveProfileError;
-use crate::domain::access::values::{DisplayName, Password};
+use crate::domain::access::values::DisplayName;
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-/// A person asking to become a Publisher. Every part is parsed already.
+/// A person asking to become a Publisher. Every part is parsed already. There is no password: the
+/// Publisher chooses it when verifying their Email Address, so whoever signs up with an address
+/// cannot be the one who holds its login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignUp {
     pub email: EmailAddress,
-    pub password: Password,
     pub display_name: DisplayName,
 }
 

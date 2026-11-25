@@ -366,8 +366,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: &SessionId,
     ) -> impl Future<Output = Result<Option<Account>, anyhow::Error>> + Send;
 
-    /// Store a new Unverified Publisher: its Account, password hash and Publisher Profile, and
-    /// its first Verification Token, expiring at `expires_at`.
+    /// Store a new Unverified Publisher: its Account (with no Credential) and Publisher Profile,
+    /// and its first Verification Token, expiring at `expires_at`.
     ///
     /// # Errors
     ///
@@ -376,7 +376,6 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     fn insert_publisher(
         &self,
         account: &Account,
-        hash: &PasswordHash,
         profile: &PublisherProfile,
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
@@ -390,8 +389,9 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         token: &VerificationToken,
     ) -> impl Future<Output = Result<Option<StoredVerification>, anyhow::Error>> + Send;
 
-    /// Store `account` (Active) and mark its Verification Tokens used. MUST do so only if the
-    /// stored Account is still Unverified, atomically with the write.
+    /// Store `account` (Active) and its password Credential `hash` (the Account has none yet),
+    /// and mark its Verification Tokens used. MUST do so only if the stored Account is still
+    /// Unverified, atomically with the writes.
     ///
     /// # Errors
     ///
@@ -399,6 +399,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     fn consume_verification(
         &self,
         account: &Account,
+        hash: &PasswordHash,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), ConsumeVerificationError>> + Send;
 
