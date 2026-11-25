@@ -1,13 +1,24 @@
+use crate::domain::access::entities::publisher_profile::{ProfileChanges, PublisherProfile};
+use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::access::ports::dto::publisher::{
-    ResendVerificationError, SignUp, SignUpError, VerifyEmailError,
+    GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ResendVerificationError,
+    ReviewError, ReviewQueueError, SignUp, SignUpError, VerifyEmailError,
 };
-use crate::domain::access::values::VerificationToken;
+use crate::domain::access::values::{Reason, VerificationToken};
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 
-/// How people become Publishers, as consumed by inbound adapters (the HTTP API).
+/// How people become Publishers, keep their Publisher Profile, and how Admins review them, as
+/// consumed by inbound adapters (the HTTP API).
 ///
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
+///
+/// The Profile operations are for Publishers only, and the review operations for Owners and
+/// Admins only: for anyone else they fail with `Forbidden` before anything is read or written.
+/// Review operations notify the Publisher after the change is stored; a failure to send is
+/// logged, not returned, since the change stands.
 pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     /// Sign someone up as a Publisher. For an Email Address with no Account this creates an
     /// Unverified Publisher Account with its Password and Publisher Profile and emails a
@@ -38,4 +49,116 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
         &self,
         email: &EmailAddress,
     ) -> impl Future<Output = Result<(), ResendVerificationError>> + Send;
+
+    /// The caller's own Publisher Profile.
+    ///
+    /// # Errors
+    ///
+    /// - [ProfileError::Forbidden] unless the caller is a Publisher.
+    fn get_profile(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> impl Future<Output = Result<PublisherProfile, ProfileError>> + Send;
+
+    /// Edit the caller's own Publisher Profile, returning it as stored. A legal name or
+    /// organisation change on a Verified Profile starts re-review. Allowed while Suspended. An
+    /// edit that changes nothing stores nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [ProfileError::Forbidden] unless the caller is a Publisher.
+    fn update_profile(
+        &self,
+        caller: &AuthenticatedAccount,
+        changes: ProfileChanges,
+    ) -> impl Future<Output = Result<PublisherProfile, ProfileError>> + Send;
+
+    /// Send the caller's Publisher Profile for review: it becomes awaiting review.
+    ///
+    /// # Errors
+    ///
+    /// - [RequestReviewError::Forbidden] unless the caller is a Publisher.
+    /// - [RequestReviewError::WrongStatus] unless the Profile is not submitted or rejected, or
+    ///   if its Review Status changed meanwhile.
+    /// - [RequestReviewError::Missing] naming the fields needed for review that are empty.
+    fn request_review(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> impl Future<Output = Result<PublisherProfile, RequestReviewError>> + Send;
+
+    /// The Profiles waiting for an Admin: awaiting re-review first, then awaiting review, each
+    /// oldest request first.
+    ///
+    /// # Errors
+    ///
+    /// - [ReviewQueueError::Forbidden] unless the caller is an Owner or Admin.
+    fn review_queue(
+        &self,
+        caller: &AuthenticatedAccount,
+        page: Page,
+    ) -> impl Future<Output = Result<Vec<PublisherProfile>, ReviewQueueError>> + Send;
+
+    /// One Publisher, as an Admin sees them.
+    ///
+    /// # Errors
+    ///
+    /// - [GetPublisherError::Forbidden] unless the caller is an Owner or Admin.
+    /// - [GetPublisherError::NotFound] if there is no such Publisher, or it was removed.
+    fn get_publisher(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<PublisherDetail, GetPublisherError>> + Send;
+
+    /// Approve a Profile awaiting review or re-review, and tell the Publisher.
+    ///
+    /// # Errors
+    ///
+    /// - [ReviewError::Forbidden] unless the caller is an Owner or Admin.
+    /// - [ReviewError::NotFound] if there is no such Publisher, or it was removed.
+    /// - [ReviewError::WrongStatus] from any other Review Status, or if it changed meanwhile.
+    fn verify(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
+
+    /// Reject a Profile awaiting review or re-review, and tell the Publisher why. A Publisher
+    /// rejected out of re-review keeps their live Newsletters live.
+    ///
+    /// # Errors
+    ///
+    /// As [Self::verify].
+    fn reject(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &Reason,
+    ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
+
+    /// Suspend a Verified, awaiting re-review or rejected Publisher, unpublishing every
+    /// Published Newsletter they own in the same write, and tell them why.
+    ///
+    /// # Errors
+    ///
+    /// As [Self::verify], with [ReviewError::WrongStatus] from any other Review Status.
+    fn suspend(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &Reason,
+    ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
+
+    /// Lift a suspension: the Profile returns to its Review Status before it, or awaits
+    /// re-review if its legal name or organisation changed meanwhile. Newsletters stay
+    /// Unpublished. Tells the Publisher.
+    ///
+    /// # Errors
+    ///
+    /// As [Self::verify], with [ReviewError::WrongStatus] unless Suspended.
+    fn reinstate(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<PublisherProfile, ReviewError>> + Send;
 }

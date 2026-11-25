@@ -19,7 +19,9 @@ use crate::domain::access::ports::dto::admin::{
     CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
     ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
-use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+use crate::domain::access::ports::dto::authenticated_account::{
+    AuthenticatedAccount, PublisherStanding,
+};
 use crate::domain::access::ports::dto::login_request::{
     AuthenticateError, IssuedTokens, LoginError, LoginRequest, LogoutError, RefreshError,
 };
@@ -27,7 +29,7 @@ use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::values::{
     AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, PasswordHash, RefreshToken,
-    RefreshTokenLifetime,
+    RefreshTokenLifetime, Role,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::shared::ids::AccountId;
@@ -513,11 +515,21 @@ where
             .await?
             .filter(|account| account.id() == claims.account_id && account.is_active())
             .ok_or(AuthenticateError::Unauthenticated)?;
+        // Read on every request, so a suspension applies to Access Tokens already issued.
+        let publisher = if account.role() == Role::Publisher {
+            self.datastore
+                .find_publisher_profile(&account.id())
+                .await?
+                .map(|profile| PublisherStanding {
+                    review_status: profile.review_status,
+                })
+        } else {
+            None
+        };
         Ok(AuthenticatedAccount {
             account,
             session_id: claims.session_id,
-            // Task 5 loads a Publisher's standing here; until then no Account is a Publisher.
-            publisher: None,
+            publisher,
         })
     }
 
@@ -558,7 +570,8 @@ mod tests {
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
-        SaveInviteError, StartSessionError, StoredRefreshToken, StoredVerification,
+        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        StoredVerification, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -572,18 +585,24 @@ mod tests {
         CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError,
         RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
     };
-    use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+    use crate::domain::access::ports::dto::authenticated_account::{
+        AuthenticatedAccount, PublisherStanding,
+    };
     use crate::domain::access::ports::dto::login_request::{
         AuthenticateError, LoginError, LoginRequest, RefreshError,
     };
+    use crate::domain::access::ports::dto::publisher::PublisherDetail;
     use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::values::{
-        AccessToken, AccountStatus, InviteExpiry, InviteToken, IssuedAccessToken, LoginRateLimit,
-        Password, PasswordHash, RefreshToken, RefreshTokenLifetime, Role, VerificationToken,
+        AccessToken, AccountStatus, DisplayName, InviteExpiry, InviteToken, IssuedAccessToken,
+        LoginRateLimit, Password, PasswordHash, RefreshToken, RefreshTokenLifetime, ReviewStatus,
+        Role, VerificationToken,
     };
     use crate::domain::audit::{Actor, AuditAction, AuditEvent};
-    use crate::domain::shared::ids::AccountId;
+    use crate::domain::newsletter::ports::dto::newsletter::Page;
+    use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_matches, assert_ok};
@@ -651,6 +670,9 @@ mod tests {
         /// An Invited Account a concurrent first Invite of the same email stores just before the
         /// next save of an Invite.
         before_next_invite_save: Option<Account>,
+        profiles: Vec<PublisherProfile>,
+        /// Each Newsletter's id, owning Account and status: all removal needs of them.
+        newsletters: Vec<(NewsletterId, AccountId, NewsletterStatus)>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -677,6 +699,32 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn with_profile(&self, profile: &PublisherProfile) {
+            let mut state = self.state.lock().unwrap();
+            state
+                .profiles
+                .retain(|p| p.account_id != profile.account_id);
+            state.profiles.push(profile.clone());
+        }
+
+        fn with_newsletter(&self, id: NewsletterId, owner: AccountId, status: NewsletterStatus) {
+            self.state
+                .lock()
+                .unwrap()
+                .newsletters
+                .push((id, owner, status));
+        }
+
+        fn newsletter_status(&self, id: NewsletterId) -> NewsletterStatus {
+            let state = self.state.lock().unwrap();
+            state
+                .newsletters
+                .iter()
+                .find(|(n, _, _)| *n == id)
+                .unwrap()
+                .2
         }
 
         /// The next save of an Invite finds `racer` already stored, with its own Invite, as if a
@@ -975,6 +1023,16 @@ mod tests {
             Self::revoke_account_sessions(&mut state, &account.id());
             Self::revoke_usable_invites(&mut state, &account.id());
             state.audit.push(event.clone());
+            if account.role() == Role::Publisher {
+                let mut unpublished = Vec::new();
+                for (id, owner, status) in state.newsletters.iter_mut() {
+                    if *owner == account.id() && *status == NewsletterStatus::Published {
+                        *status = NewsletterStatus::Unpublished;
+                        unpublished.push(UnpublishCause::OwnerRemoved.event(event, id));
+                    }
+                }
+                state.audit.extend(unpublished);
+            }
             Ok(())
         }
 
@@ -1205,6 +1263,50 @@ mod tests {
             Err(anyhow::anyhow!(
                 "publishers are tested in publisher_service"
             ))
+        }
+
+        async fn find_publisher_profile(
+            &self,
+            id: &AccountId,
+        ) -> Result<Option<PublisherProfile>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state.profiles.iter().find(|p| p.account_id == *id).cloned())
+        }
+
+        async fn find_publisher_detail(
+            &self,
+            _id: &AccountId,
+        ) -> Result<Option<PublisherDetail>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn list_review_queue(
+            &self,
+            _page: Page,
+        ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn save_profile(
+            &self,
+            _profile: &PublisherProfile,
+            _event: &AuditEvent,
+            _expected_status: ReviewStatus,
+        ) -> Result<(), SaveProfileError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn suspend_publisher(
+            &self,
+            _profile: &PublisherProfile,
+            _event: &AuditEvent,
+            _expected_status: ReviewStatus,
+        ) -> Result<Vec<NewsletterId>, SaveProfileError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
     }
 
@@ -1702,6 +1804,50 @@ mod tests {
             }
         );
         assert_eq!(authenticated.actor(), Actor::Account(account.id()));
+    }
+
+    #[tokio::test]
+    async fn authenticate_loads_the_publishers_standing() {
+        let f = fixture();
+        let account = Account::restore(
+            AccountId::new(),
+            email(),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&account, Some(PASSWORD));
+        let mut profile = PublisherProfile::new(account.id(), DisplayName::new("Ada").unwrap());
+        profile.review_status = ReviewStatus::Verified;
+        f.datastore.with_profile(&profile);
+        let tokens = f.service.login(&login_request(PASSWORD)).await.unwrap();
+
+        let verified = f
+            .service
+            .authenticate(tokens.access.token.as_ref())
+            .await
+            .unwrap();
+        // The standing is read on every request, so a suspension applies to a token already
+        // issued.
+        profile.review_status = ReviewStatus::Suspended;
+        f.datastore.with_profile(&profile);
+        let suspended = f
+            .service
+            .authenticate(tokens.access.token.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            verified.publisher,
+            Some(PublisherStanding {
+                review_status: ReviewStatus::Verified
+            })
+        );
+        assert_eq!(
+            suspended.publisher,
+            Some(PublisherStanding {
+                review_status: ReviewStatus::Suspended
+            })
+        );
     }
 
     #[tokio::test]
@@ -2331,6 +2477,65 @@ mod tests {
         let last = f.datastore.audit().pop().unwrap();
         assert_eq!(last.action(), AuditAction::AccountRemoved);
         assert_eq!(last.actor(), &Actor::Account(owner.account.id()));
+    }
+
+    #[tokio::test]
+    async fn removing_a_publisher_unpublishes_their_newsletters() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let publisher = Account::restore(
+            AccountId::new(),
+            invitee(),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&publisher, Some(PASSWORD));
+        let published = NewsletterId::new();
+        let draft = NewsletterId::new();
+        let someone_elses = NewsletterId::new();
+        f.datastore
+            .with_newsletter(published, publisher.id(), NewsletterStatus::Published);
+        f.datastore
+            .with_newsletter(draft, publisher.id(), NewsletterStatus::Draft);
+        f.datastore.with_newsletter(
+            someone_elses,
+            owner.account.id(),
+            NewsletterStatus::Published,
+        );
+
+        f.service
+            .remove_account(&owner, &publisher.id())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            f.datastore.newsletter_status(published),
+            NewsletterStatus::Unpublished
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(draft),
+            NewsletterStatus::Draft
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(someone_elses),
+            NewsletterStatus::Published
+        );
+        let audit = f.datastore.audit();
+        let actions: Vec<_> = audit.iter().map(AuditEvent::action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                AuditAction::AccountRemoved,
+                AuditAction::NewsletterUnpublished
+            ]
+        );
+        let unpublished = &audit[1];
+        assert_eq!(unpublished.actor(), &Actor::Account(owner.account.id()));
+        assert_eq!(unpublished.resource().id(), published.as_uuid().to_string());
+        assert_eq!(
+            unpublished.details().get("reason").map(String::as_str),
+            Some("owner_removed")
+        );
     }
 
     #[tokio::test]

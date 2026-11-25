@@ -4,13 +4,15 @@ use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
     InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome, SaveInviteError,
-    StartSessionError, StoredRefreshToken, StoredVerification,
+    SaveProfileError, StartSessionError, StoredRefreshToken, StoredVerification,
 };
+use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, InviteToken, PasswordHash, RefreshToken, Role, VerificationToken,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, Role, VerificationToken,
 };
 use crate::domain::audit::AuditEvent;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::{audit, tokens};
@@ -590,6 +592,8 @@ impl AccessDatastorePort for AccessDatastore {
         Self::update_account(&mut tx, account).await?;
         Self::revoke_usable_invites(&mut tx, &account.id()).await?;
         Self::revoke_account_sessions(&mut tx, &account.id()).await?;
+        // Task 6 unpublishes a Publisher's Published Newsletters here; until it adds the
+        // Publisher tables no Publisher Account can be stored.
 
         tx.commit().await.context("failed to commit the removal")?;
         Ok(())
@@ -924,6 +928,42 @@ impl AccessDatastorePort for AccessDatastore {
         _event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
         Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn find_publisher_profile(
+        &self,
+        _id: &AccountId,
+    ) -> Result<Option<PublisherProfile>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn find_publisher_detail(
+        &self,
+        _id: &AccountId,
+    ) -> Result<Option<PublisherDetail>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn list_review_queue(&self, _page: Page) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+        Err(anyhow!("implemented in Task 6"))
+    }
+
+    async fn save_profile(
+        &self,
+        _profile: &PublisherProfile,
+        _event: &AuditEvent,
+        _expected_status: ReviewStatus,
+    ) -> Result<(), SaveProfileError> {
+        Err(anyhow!("implemented in Task 6").into())
+    }
+
+    async fn suspend_publisher(
+        &self,
+        _profile: &PublisherProfile,
+        _event: &AuditEvent,
+        _expected_status: ReviewStatus,
+    ) -> Result<Vec<NewsletterId>, SaveProfileError> {
+        Err(anyhow!("implemented in Task 6").into())
     }
 }
 

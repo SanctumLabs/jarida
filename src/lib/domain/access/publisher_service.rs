@@ -1,23 +1,31 @@
 /*!
 Module `publisher_service` provides the canonical implementation of the [PublisherServicePort]:
-how someone signs up as a Publisher and proves they own their Email Address.
+how someone signs up as a Publisher and proves they own their Email Address, keeps their
+Publisher Profile, and how Admins review, suspend and reinstate them.
 */
 
 use crate::domain::access::entities::account::Account;
-use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::entities::publisher_profile::{
+    ProfileChanges, PublisherProfile, ReviewRefused, WrongStatus,
+};
 use crate::domain::access::ports::access_datastore::{
     AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
+    SaveProfileError,
 };
+use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::access::ports::dto::publisher::{
-    ResendVerificationError, SignUp, SignUpError, VerifyEmailError,
+    GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ResendVerificationError,
+    ReviewError, ReviewQueueError, SignUp, SignUpError, VerifyEmailError,
 };
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::access::values::{
-    AccountStatus, Role, VerificationExpiry, VerificationRequestLimit, VerificationToken,
+    AccountStatus, Reason, Role, VerificationExpiry, VerificationRequestLimit, VerificationToken,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::Utc;
 
@@ -95,6 +103,70 @@ where
             .await?;
         self.send_verification(account.email(), &token).await;
         Ok(())
+    }
+
+    /// The caller's own Profile. Every Publisher Account has one, so its absence is a failure.
+    async fn own_profile(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> Result<PublisherProfile, anyhow::Error> {
+        let id = caller.account.id();
+        self.datastore
+            .find_publisher_profile(&id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("publisher {} has no profile", id.as_uuid()))
+    }
+
+    /// The Publisher an Admin is reviewing, with their Profile, once the caller is known to be
+    /// staff. An Account that is not a Publisher, or was removed, is not found.
+    async fn find_reviewed(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<(Account, PublisherProfile), ReviewError> {
+        if !is_staff(caller) {
+            return Err(ReviewError::Forbidden);
+        }
+        let account = self
+            .datastore
+            .find_account(id)
+            .await?
+            .filter(|a| a.role() == Role::Publisher && a.status() != AccountStatus::Removed)
+            .ok_or(ReviewError::NotFound)?;
+        let profile = self
+            .datastore
+            .find_publisher_profile(id)
+            .await?
+            .ok_or(ReviewError::NotFound)?;
+        Ok((account, profile))
+    }
+
+    /// Apply a review transition and store it with its Audit Event, refusing it if the Review
+    /// Status changed since it was read. Not retried: the Admin decided on the status they saw.
+    async fn review(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        action: AuditAction,
+        reason: Option<&Reason>,
+        transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
+    ) -> Result<(Account, PublisherProfile), ReviewError> {
+        let (account, mut profile) = self.find_reviewed(caller, id).await?;
+        let read_status = profile.review_status;
+        transition(&mut profile).map_err(|_| ReviewError::WrongStatus)?;
+        let mut event = AuditEvent::now(caller.actor(), action, Resource::account(id));
+        if let Some(reason) = reason {
+            event = event.with_detail("reason", reason.as_ref());
+        }
+        match self
+            .datastore
+            .save_profile(&profile, &event, read_status)
+            .await
+        {
+            Ok(()) => Ok((account, profile)),
+            Err(SaveProfileError::StatusChanged) => Err(ReviewError::WrongStatus),
+            Err(SaveProfileError::Unknown(e)) => Err(e.into()),
+        }
     }
 
     async fn send_verification(&self, email: &EmailAddress, token: &VerificationToken) {
@@ -206,6 +278,217 @@ where
         }
         Ok(())
     }
+
+    #[tracing::instrument(name = "Get publisher profile", skip_all)]
+    async fn get_profile(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> Result<PublisherProfile, ProfileError> {
+        if !is_publisher(caller) {
+            return Err(ProfileError::Forbidden);
+        }
+        Ok(self.own_profile(caller).await?)
+    }
+
+    #[tracing::instrument(name = "Update publisher profile", skip_all)]
+    async fn update_profile(
+        &self,
+        caller: &AuthenticatedAccount,
+        changes: ProfileChanges,
+    ) -> Result<PublisherProfile, ProfileError> {
+        if !is_publisher(caller) {
+            return Err(ProfileError::Forbidden);
+        }
+        // An edit is not a review transition, so when a review action changes the status between
+        // the read and the save, the edit is applied again to the new status rather than refused:
+        // whether it starts re-review depends on that status.
+        for _ in 0..2 {
+            let mut profile = self.own_profile(caller).await?;
+            let read_status = profile.review_status;
+            let update = profile.update(changes.clone(), Utc::now());
+            if update.changed_fields.is_empty() {
+                return Ok(profile);
+            }
+            // Names only: the legal name is personal data.
+            let event = AuditEvent::now(
+                caller.actor(),
+                AuditAction::PublisherProfileUpdated,
+                Resource::account(&caller.account.id()),
+            )
+            .with_detail("fields", update.changed_fields.join(","));
+            match self
+                .datastore
+                .save_profile(&profile, &event, read_status)
+                .await
+            {
+                Ok(()) => return Ok(profile),
+                Err(SaveProfileError::StatusChanged) => {
+                    tracing::debug!("the review status changed during the edit; applying again");
+                }
+                Err(SaveProfileError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(anyhow::anyhow!("the publisher profile kept changing during the edit").into())
+    }
+
+    #[tracing::instrument(name = "Request publisher review", skip_all)]
+    async fn request_review(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> Result<PublisherProfile, RequestReviewError> {
+        if !is_publisher(caller) {
+            return Err(RequestReviewError::Forbidden);
+        }
+        let mut profile = self.own_profile(caller).await?;
+        let read_status = profile.review_status;
+        profile
+            .request_review(Utc::now())
+            .map_err(|refused| match refused {
+                ReviewRefused::WrongStatus => RequestReviewError::WrongStatus,
+                ReviewRefused::Missing(fields) => RequestReviewError::Missing(fields),
+            })?;
+        let event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::PublisherReviewRequested,
+            Resource::account(&caller.account.id()),
+        );
+        match self
+            .datastore
+            .save_profile(&profile, &event, read_status)
+            .await
+        {
+            Ok(()) => Ok(profile),
+            Err(SaveProfileError::StatusChanged) => Err(RequestReviewError::WrongStatus),
+            Err(SaveProfileError::Unknown(e)) => Err(e.into()),
+        }
+    }
+
+    #[tracing::instrument(name = "Publisher review queue", skip_all)]
+    async fn review_queue(
+        &self,
+        caller: &AuthenticatedAccount,
+        page: Page,
+    ) -> Result<Vec<PublisherProfile>, ReviewQueueError> {
+        if !is_staff(caller) {
+            return Err(ReviewQueueError::Forbidden);
+        }
+        Ok(self.datastore.list_review_queue(page).await?)
+    }
+
+    #[tracing::instrument(name = "Get publisher", skip_all)]
+    async fn get_publisher(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<PublisherDetail, GetPublisherError> {
+        if !is_staff(caller) {
+            return Err(GetPublisherError::Forbidden);
+        }
+        self.datastore
+            .find_publisher_detail(id)
+            .await?
+            .ok_or(GetPublisherError::NotFound)
+    }
+
+    #[tracing::instrument(name = "Verify publisher", skip_all)]
+    async fn verify(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<PublisherProfile, ReviewError> {
+        let (account, profile) = self
+            .review(caller, id, AuditAction::PublisherVerified, None, |p| {
+                p.verify()
+            })
+            .await?;
+        log_failed_send(self.notifier.send_verified(account.email()).await);
+        Ok(profile)
+    }
+
+    #[tracing::instrument(name = "Reject publisher", skip_all)]
+    async fn reject(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &Reason,
+    ) -> Result<PublisherProfile, ReviewError> {
+        let (account, profile) = self
+            .review(
+                caller,
+                id,
+                AuditAction::PublisherRejected,
+                Some(reason),
+                |p| p.reject(),
+            )
+            .await?;
+        log_failed_send(self.notifier.send_rejected(account.email(), reason).await);
+        Ok(profile)
+    }
+
+    #[tracing::instrument(name = "Suspend publisher", skip_all)]
+    async fn suspend(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &Reason,
+    ) -> Result<PublisherProfile, ReviewError> {
+        let (account, mut profile) = self.find_reviewed(caller, id).await?;
+        let read_status = profile.review_status;
+        profile.suspend().map_err(|_| ReviewError::WrongStatus)?;
+        let event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::PublisherSuspended,
+            Resource::account(id),
+        )
+        .with_detail("reason", reason.as_ref());
+        let unpublished = match self
+            .datastore
+            .suspend_publisher(&profile, &event, read_status)
+            .await
+        {
+            Ok(unpublished) => unpublished,
+            Err(SaveProfileError::StatusChanged) => return Err(ReviewError::WrongStatus),
+            Err(SaveProfileError::Unknown(e)) => return Err(e.into()),
+        };
+        tracing::info!(
+            unpublished = unpublished.len(),
+            "suspended a publisher and unpublished their newsletters"
+        );
+        log_failed_send(self.notifier.send_suspended(account.email(), reason).await);
+        Ok(profile)
+    }
+
+    #[tracing::instrument(name = "Reinstate publisher", skip_all)]
+    async fn reinstate(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<PublisherProfile, ReviewError> {
+        let now = Utc::now();
+        let (account, profile) = self
+            .review(caller, id, AuditAction::PublisherReinstated, None, |p| {
+                p.reinstate(now)
+            })
+            .await?;
+        log_failed_send(self.notifier.send_reinstated(account.email()).await);
+        Ok(profile)
+    }
+}
+
+fn is_publisher(caller: &AuthenticatedAccount) -> bool {
+    caller.account.role() == Role::Publisher
+}
+
+fn is_staff(caller: &AuthenticatedAccount) -> bool {
+    caller.account.role().is_staff()
+}
+
+/// A review action's change is stored before the Publisher is told, so a failed send is logged:
+/// the change stands either way.
+fn log_failed_send(sent: Result<(), anyhow::Error>) {
+    if let Err(e) = sent {
+        tracing::error!(error = ?e, "failed to send a publisher review email");
+    }
 }
 
 #[cfg(test)]
@@ -213,18 +496,27 @@ mod tests {
     use super::PublisherService;
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::{LoginAttemptId, SessionId};
-    use crate::domain::access::entities::publisher_profile::PublisherProfile;
+    use crate::domain::access::entities::publisher_profile::{
+        Change, ProfileChanges, PublisherProfile,
+    };
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
-        SaveInviteError, StartSessionError, StoredRefreshToken, StoredVerification,
+        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        StoredVerification, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
     };
     use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+    use crate::domain::access::ports::dto::authenticated_account::{
+        AuthenticatedAccount, PublisherStanding,
+    };
     use crate::domain::access::ports::dto::login_request::{LoginError, LoginRequest};
-    use crate::domain::access::ports::dto::publisher::{SignUp, VerifyEmailError};
+    use crate::domain::access::ports::dto::publisher::{
+        GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ReviewError,
+        ReviewQueueError, SignUp, VerifyEmailError,
+    };
     use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
@@ -232,11 +524,16 @@ mod tests {
     use crate::domain::access::service::AccessService;
     use crate::domain::access::values::{
         AccessToken, AccountStatus, DisplayName, InviteExpiry, InviteToken, IssuedAccessToken,
-        LoginRateLimit, Password, PasswordHash, Reason, RefreshToken, RefreshTokenLifetime, Role,
-        VerificationExpiry, VerificationRequestLimit, VerificationToken,
+        LegalName, LoginRateLimit, Password, PasswordHash, PublisherDescription, Reason,
+        RefreshToken, RefreshTokenLifetime, ReviewStatus, Role, VerificationExpiry,
+        VerificationRequestLimit, VerificationToken, Website,
     };
     use crate::domain::audit::{Actor, AuditAction, AuditEvent};
-    use crate::domain::shared::ids::AccountId;
+    use crate::domain::newsletter::ports::dto::newsletter::Page;
+    use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
+    use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+    use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_err, assert_matches, assert_ok};
@@ -261,6 +558,11 @@ mod tests {
         attempts: Vec<(EmailAddress, DateTime<Utc>, bool)>,
         audit: Vec<AuditEvent>,
         requests: Vec<(EmailAddress, DateTime<Utc>)>,
+        created_at: Vec<(AccountId, DateTime<Utc>)>,
+        /// Each Newsletter with its owning Account.
+        newsletters: Vec<(AccountId, NewsletterSummary)>,
+        /// A Review Status a concurrent write stores just before the next Profile save.
+        before_next_profile_save: Option<ReviewStatus>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -294,6 +596,90 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn profile(&self, id: &AccountId) -> PublisherProfile {
+            self.profiles()
+                .into_iter()
+                .find(|p| p.account_id == *id)
+                .expect("the account has a profile")
+        }
+
+        fn with_profile(&self, profile: &PublisherProfile) {
+            let mut state = self.state.lock().unwrap();
+            state
+                .profiles
+                .retain(|p| p.account_id != profile.account_id);
+            state.profiles.push(profile.clone());
+        }
+
+        fn with_newsletter(&self, owner: &AccountId, status: NewsletterStatus) -> NewsletterId {
+            let id = NewsletterId::new();
+            let summary = NewsletterSummary {
+                id,
+                name: NewsletterName::new(&format!("Newsletter {}", id.as_uuid())).unwrap(),
+                status,
+                purged: false,
+            };
+            self.state
+                .lock()
+                .unwrap()
+                .newsletters
+                .push((*owner, summary));
+            id
+        }
+
+        fn newsletter_status(&self, id: NewsletterId) -> NewsletterStatus {
+            let state = self.state.lock().unwrap();
+            state
+                .newsletters
+                .iter()
+                .find(|(_, n)| n.id == id)
+                .unwrap()
+                .1
+                .status
+        }
+
+        /// The next Profile save finds `status` stored, as if a concurrent write committed first.
+        fn before_next_profile_save(&self, status: ReviewStatus) {
+            self.state.lock().unwrap().before_next_profile_save = Some(status);
+        }
+
+        /// Lock the state, apply any interleaved write, and check the stored Review Status.
+        fn check_status(
+            state: &mut State,
+            id: &AccountId,
+            expected: ReviewStatus,
+        ) -> Result<(), SaveProfileError> {
+            let stored = state
+                .profiles
+                .iter_mut()
+                .find(|p| p.account_id == *id)
+                .ok_or_else(|| anyhow::anyhow!("no profile to save"))?;
+            if let Some(racer) = state.before_next_profile_save.take() {
+                stored.review_status = racer;
+            }
+            if stored.review_status != expected {
+                return Err(SaveProfileError::StatusChanged);
+            }
+            Ok(())
+        }
+
+        fn store_profile(state: &mut State, profile: &PublisherProfile) {
+            for stored in state
+                .profiles
+                .iter_mut()
+                .filter(|p| p.account_id == profile.account_id)
+            {
+                *stored = profile.clone();
+            }
+        }
+
+        fn is_removed(state: &State, id: &AccountId) -> bool {
+            state
+                .accounts
+                .iter()
+                .any(|a| a.id() == *id && a.status() == AccountStatus::Removed)
         }
 
         fn token_count(&self) -> usize {
@@ -503,6 +889,7 @@ mod tests {
                 return Err(InsertPublisherError::EmailTaken);
             }
             state.accounts.push(account.clone());
+            state.created_at.push((account.id(), Utc::now()));
             state.hashes.push((account.id(), hash.clone()));
             state.profiles.push(profile.clone());
             state.tokens.push(StoredVerificationToken {
@@ -610,6 +997,108 @@ mod tests {
             });
             Ok(())
         }
+
+        async fn find_publisher_profile(
+            &self,
+            id: &AccountId,
+        ) -> Result<Option<PublisherProfile>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state.profiles.iter().find(|p| p.account_id == *id).cloned())
+        }
+
+        async fn find_publisher_detail(
+            &self,
+            id: &AccountId,
+        ) -> Result<Option<PublisherDetail>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            if Self::is_removed(&state, id) {
+                return Ok(None);
+            }
+            let Some(profile) = state.profiles.iter().find(|p| p.account_id == *id) else {
+                return Ok(None);
+            };
+            let account = state.accounts.iter().find(|a| a.id() == *id).unwrap();
+            let created_at = state
+                .created_at
+                .iter()
+                .find(|(a, _)| a == id)
+                .map(|(_, at)| *at)
+                .unwrap();
+            Ok(Some(PublisherDetail {
+                profile: profile.clone(),
+                email: account.email().clone(),
+                created_at,
+                newsletters: state
+                    .newsletters
+                    .iter()
+                    .filter(|(owner, _)| owner == id)
+                    .map(|(_, n)| n.clone())
+                    .collect(),
+            }))
+        }
+
+        async fn list_review_queue(
+            &self,
+            page: Page,
+        ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            let rank = |status: ReviewStatus| match status {
+                ReviewStatus::AwaitingReReview => Some(0),
+                ReviewStatus::AwaitingReview => Some(1),
+                _ => None,
+            };
+            let mut queue: Vec<_> = state
+                .profiles
+                .iter()
+                .filter(|p| !Self::is_removed(&state, &p.account_id))
+                .filter_map(|p| rank(p.review_status).map(|r| (r, p.review_requested_at, p)))
+                .collect();
+            queue.sort_by_key(|(rank, requested_at, _)| (*rank, *requested_at));
+            Ok(queue
+                .into_iter()
+                .skip(page.offset() as usize)
+                .take(page.per_page() as usize)
+                .map(|(_, _, p)| p.clone())
+                .collect())
+        }
+
+        async fn save_profile(
+            &self,
+            profile: &PublisherProfile,
+            event: &AuditEvent,
+            expected_status: ReviewStatus,
+        ) -> Result<(), SaveProfileError> {
+            let mut state = self.state.lock().unwrap();
+            Self::check_status(&mut state, &profile.account_id, expected_status)?;
+            Self::store_profile(&mut state, profile);
+            state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn suspend_publisher(
+            &self,
+            profile: &PublisherProfile,
+            event: &AuditEvent,
+            expected_status: ReviewStatus,
+        ) -> Result<Vec<NewsletterId>, SaveProfileError> {
+            let mut state = self.state.lock().unwrap();
+            Self::check_status(&mut state, &profile.account_id, expected_status)?;
+            Self::store_profile(&mut state, profile);
+            state.audit.push(event.clone());
+            let mut unpublished = Vec::new();
+            for (owner, newsletter) in state.newsletters.iter_mut() {
+                if *owner == profile.account_id && newsletter.status == NewsletterStatus::Published
+                {
+                    newsletter.status = NewsletterStatus::Unpublished;
+                    unpublished.push(newsletter.id);
+                }
+            }
+            for id in &unpublished {
+                let unpublish = UnpublishCause::Suspended.event(event, id);
+                state.audit.push(unpublish);
+            }
+            Ok(unpublished)
+        }
     }
 
     #[derive(Debug, Clone, Default)]
@@ -678,6 +1167,10 @@ mod tests {
     enum Sent {
         Verification(EmailAddress, VerificationToken),
         AlreadyRegistered(EmailAddress),
+        Verified(EmailAddress),
+        Rejected(EmailAddress, Reason),
+        Suspended(EmailAddress, Reason),
+        Reinstated(EmailAddress),
     }
 
     #[derive(Debug, Clone, Default)]
@@ -697,7 +1190,7 @@ mod tests {
                 .rev()
                 .find_map(|s| match s {
                     Sent::Verification(_, token) => Some(token),
-                    Sent::AlreadyRegistered(_) => None,
+                    _ => None,
                 })
                 .expect("a verification email was sent")
         }
@@ -728,28 +1221,28 @@ mod tests {
             self.record(Sent::AlreadyRegistered(email.clone()))
         }
 
-        async fn send_verified(&self, _email: &EmailAddress) -> Result<(), anyhow::Error> {
-            unreachable!("not used by publisher sign-up")
+        async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+            self.record(Sent::Verified(email.clone()))
         }
 
         async fn send_rejected(
             &self,
-            _email: &EmailAddress,
-            _reason: &Reason,
+            email: &EmailAddress,
+            reason: &Reason,
         ) -> Result<(), anyhow::Error> {
-            unreachable!("not used by publisher sign-up")
+            self.record(Sent::Rejected(email.clone(), reason.clone()))
         }
 
         async fn send_suspended(
             &self,
-            _email: &EmailAddress,
-            _reason: &Reason,
+            email: &EmailAddress,
+            reason: &Reason,
         ) -> Result<(), anyhow::Error> {
-            unreachable!("not used by publisher sign-up")
+            self.record(Sent::Suspended(email.clone(), reason.clone()))
         }
 
-        async fn send_reinstated(&self, _email: &EmailAddress) -> Result<(), anyhow::Error> {
-            unreachable!("not used by publisher sign-up")
+        async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+            self.record(Sent::Reinstated(email.clone()))
         }
     }
 
@@ -1172,5 +1665,589 @@ mod tests {
         assert_ok!(f.service.resend_verification(&email()).await);
         assert_ok!(f.service.verify_email(&f.notifier.last_token()).await);
         assert_err!(f.service.verify_email(&VerificationToken::generate()).await);
+    }
+
+    // ---- Profile and review ----
+
+    fn publisher_email(n: usize) -> EmailAddress {
+        EmailAddress::new(&format!("publisher{n}@example.com")).unwrap()
+    }
+
+    /// An Active Publisher with a Profile filled in for review, in `status`.
+    fn publisher_in(f: &Fixture, n: usize, status: ReviewStatus) -> AuthenticatedAccount {
+        let account = Account::restore(
+            AccountId::new(),
+            publisher_email(n),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&account, PASSWORD);
+        f.datastore
+            .state
+            .lock()
+            .unwrap()
+            .created_at
+            .push((account.id(), Utc::now()));
+        let mut profile = PublisherProfile::new(account.id(), DisplayName::new("Grace").unwrap());
+        profile.legal_name = Some(LegalName::new("Grace Hopper").unwrap());
+        profile.description = Some(PublisherDescription::new("Compilers, mostly.").unwrap());
+        profile.review_status = status;
+        if status == ReviewStatus::Suspended {
+            profile.status_before_suspend = Some(ReviewStatus::Verified);
+        }
+        if matches!(
+            status,
+            ReviewStatus::AwaitingReview | ReviewStatus::AwaitingReReview
+        ) {
+            profile.review_requested_at = Some(Utc::now());
+        }
+        f.datastore.with_profile(&profile);
+        AuthenticatedAccount {
+            account,
+            session_id: SessionId::new(),
+            publisher: Some(PublisherStanding {
+                review_status: status,
+            }),
+        }
+    }
+
+    fn staff(f: &Fixture) -> AuthenticatedAccount {
+        let account = Account::restore(
+            AccountId::new(),
+            EmailAddress::new("admin@example.com").unwrap(),
+            Role::Admin,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&account, PASSWORD);
+        AuthenticatedAccount {
+            account,
+            session_id: SessionId::new(),
+            publisher: None,
+        }
+    }
+
+    fn reason() -> Reason {
+        Reason::new("Your website does not load.").unwrap()
+    }
+
+    fn page() -> Page {
+        Page::new(1, 100).unwrap()
+    }
+
+    fn actions(f: &Fixture) -> Vec<AuditAction> {
+        f.datastore.audit().iter().map(AuditEvent::action).collect()
+    }
+
+    #[tokio::test]
+    async fn a_publisher_edits_their_profile_with_an_event_naming_fields_only() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::Verified);
+        let changes = ProfileChanges {
+            legal_name: Some(LegalName::new("Grace Brewster Hopper").unwrap()),
+            website: Change::Set(Website::new("https://grace.example.com").unwrap()),
+            ..ProfileChanges::default()
+        };
+
+        let profile = f.service.update_profile(&me, changes).await.unwrap();
+
+        assert_eq!(profile, f.datastore.profile(&me.account.id()));
+        assert_eq!(
+            profile.legal_name,
+            Some(LegalName::new("Grace Brewster Hopper").unwrap())
+        );
+        // A legal name change on a Verified Profile starts re-review.
+        assert_eq!(profile.review_status, ReviewStatus::AwaitingReReview);
+        let audit = f.datastore.audit();
+        assert_eq!(audit.len(), 1);
+        let event = &audit[0];
+        assert_eq!(event.action(), AuditAction::PublisherProfileUpdated);
+        assert_eq!(event.actor(), &Actor::Account(me.account.id()));
+        assert_eq!(event.resource().id(), me.account.id().as_uuid().to_string());
+        assert_eq!(event.details().len(), 1);
+        assert_eq!(
+            event.details().get("fields").map(String::as_str),
+            Some("legal_name,website")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_stores_nothing() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::Verified);
+        let before = f.datastore.profile(&me.account.id());
+        let same = ProfileChanges {
+            legal_name: before.legal_name.clone(),
+            ..ProfileChanges::default()
+        };
+
+        let profile = f.service.update_profile(&me, same).await.unwrap();
+
+        assert_eq!(profile, before);
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_racing_a_review_is_applied_to_the_new_status() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::AwaitingReview);
+        // An Admin verifies the Profile between the edit's read and its save.
+        f.datastore.before_next_profile_save(ReviewStatus::Verified);
+        let changes = ProfileChanges {
+            legal_name: Some(LegalName::new("Grace Brewster Hopper").unwrap()),
+            ..ProfileChanges::default()
+        };
+
+        let profile = f.service.update_profile(&me, changes).await.unwrap();
+
+        assert_eq!(profile.review_status, ReviewStatus::AwaitingReReview);
+        assert_eq!(f.datastore.profile(&me.account.id()), profile);
+    }
+
+    #[tokio::test]
+    async fn a_publisher_reads_their_own_profile() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+
+        let profile = f.service.get_profile(&me).await.unwrap();
+
+        assert_eq!(profile, f.datastore.profile(&me.account.id()));
+    }
+
+    #[tokio::test]
+    async fn staff_have_no_publisher_profile() {
+        let f = fixture();
+        let admin = staff(&f);
+
+        assert_matches!(
+            f.service.get_profile(&admin).await,
+            Err(ProfileError::Forbidden)
+        );
+        assert_matches!(
+            f.service
+                .update_profile(&admin, ProfileChanges::default())
+                .await,
+            Err(ProfileError::Forbidden)
+        );
+        assert_matches!(
+            f.service.request_review(&admin).await,
+            Err(RequestReviewError::Forbidden)
+        );
+    }
+
+    #[tokio::test]
+    async fn request_review_moves_to_awaiting_review() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+
+        let profile = f.service.request_review(&me).await.unwrap();
+
+        assert_eq!(profile.review_status, ReviewStatus::AwaitingReview);
+        assert!(profile.review_requested_at.is_some());
+        assert_eq!(f.datastore.profile(&me.account.id()), profile);
+        let audit = f.datastore.audit();
+        assert_eq!(actions(&f), vec![AuditAction::PublisherReviewRequested]);
+        assert_eq!(audit[0].actor(), &Actor::Account(me.account.id()));
+        // Submitting for review sends nothing.
+        assert!(f.notifier.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_review_lists_missing_fields() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+        let mut profile = f.datastore.profile(&me.account.id());
+        profile.legal_name = None;
+        profile.description = None;
+        f.datastore.with_profile(&profile);
+
+        let result = f.service.request_review(&me).await;
+
+        assert_matches!(
+            result,
+            Err(RequestReviewError::Missing(fields)) if fields == vec!["legal_name", "description"]
+        );
+        assert_eq!(f.datastore.profile(&me.account.id()), profile);
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_review_from_any_other_status_is_wrong_status() {
+        let f = fixture();
+        for (n, status) in [
+            ReviewStatus::AwaitingReview,
+            ReviewStatus::Verified,
+            ReviewStatus::AwaitingReReview,
+            ReviewStatus::Suspended,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let me = publisher_in(&f, n, status);
+            assert_matches!(
+                f.service.request_review(&me).await,
+                Err(RequestReviewError::WrongStatus),
+                "{status:?}"
+            );
+        }
+        // And a request racing a review action that changed the status.
+        let me = publisher_in(&f, 9, ReviewStatus::Rejected);
+        f.datastore
+            .before_next_profile_save(ReviewStatus::Suspended);
+        assert_matches!(
+            f.service.request_review(&me).await,
+            Err(RequestReviewError::WrongStatus)
+        );
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_queue_puts_re_reviews_first_then_oldest() {
+        let f = fixture();
+        let at = |minutes| Utc::now() - TimeDelta::minutes(minutes);
+        let mut ids = Vec::new();
+        for (n, status, requested) in [
+            (1, ReviewStatus::AwaitingReview, at(30)),
+            (2, ReviewStatus::AwaitingReReview, at(10)),
+            (3, ReviewStatus::AwaitingReview, at(60)),
+            (4, ReviewStatus::AwaitingReReview, at(20)),
+            (5, ReviewStatus::Verified, at(90)),
+            (6, ReviewStatus::NotSubmitted, at(90)),
+        ] {
+            let publisher = publisher_in(&f, n, status);
+            let mut profile = f.datastore.profile(&publisher.account.id());
+            profile.review_requested_at = Some(requested);
+            f.datastore.with_profile(&profile);
+            ids.push(publisher.account.id());
+        }
+        let admin = staff(&f);
+
+        let queue = f.service.review_queue(&admin, page()).await.unwrap();
+        let second_page = f
+            .service
+            .review_queue(&admin, Page::new(2, 3).unwrap())
+            .await
+            .unwrap();
+
+        let order: Vec<_> = queue.iter().map(|p| p.account_id).collect();
+        assert_eq!(order, vec![ids[3], ids[1], ids[2], ids[0]]);
+        let rest: Vec<_> = second_page.iter().map(|p| p.account_id).collect();
+        assert_eq!(rest, vec![ids[0]]);
+    }
+
+    #[tokio::test]
+    async fn an_admin_sees_a_publisher_with_their_newsletters() {
+        let f = fixture();
+        let publisher = publisher_in(&f, 1, ReviewStatus::Verified);
+        let id = publisher.account.id();
+        let draft = f.datastore.with_newsletter(&id, NewsletterStatus::Draft);
+        let live = f
+            .datastore
+            .with_newsletter(&id, NewsletterStatus::Published);
+        f.datastore
+            .with_newsletter(&AccountId::new(), NewsletterStatus::Published);
+        let admin = staff(&f);
+
+        let detail = f.service.get_publisher(&admin, &id).await.unwrap();
+
+        assert_eq!(detail.profile, f.datastore.profile(&id));
+        assert_eq!(detail.email, publisher_email(1));
+        let newsletters: Vec<_> = detail.newsletters.iter().map(|n| n.id).collect();
+        assert_eq!(newsletters, vec![draft, live]);
+        assert_matches!(
+            f.service.get_publisher(&admin, &AccountId::new()).await,
+            Err(GetPublisherError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_and_reject_notify_the_publisher() {
+        let f = fixture();
+        let admin = staff(&f);
+        let first = publisher_in(&f, 1, ReviewStatus::AwaitingReview);
+        let second = publisher_in(&f, 2, ReviewStatus::AwaitingReReview);
+
+        let verified = f.service.verify(&admin, &first.account.id()).await.unwrap();
+        let rejected = f
+            .service
+            .reject(&admin, &second.account.id(), &reason())
+            .await
+            .unwrap();
+
+        assert_eq!(verified.review_status, ReviewStatus::Verified);
+        assert_eq!(rejected.review_status, ReviewStatus::Rejected);
+        assert_eq!(f.datastore.profile(&first.account.id()), verified);
+        assert_eq!(f.datastore.profile(&second.account.id()), rejected);
+        assert_eq!(
+            f.notifier.sent(),
+            vec![
+                Sent::Verified(publisher_email(1)),
+                Sent::Rejected(publisher_email(2), reason()),
+            ]
+        );
+        let audit = f.datastore.audit();
+        assert_eq!(
+            actions(&f),
+            vec![
+                AuditAction::PublisherVerified,
+                AuditAction::PublisherRejected
+            ]
+        );
+        assert!(
+            audit
+                .iter()
+                .all(|e| e.actor() == &Actor::Account(admin.account.id()))
+        );
+        assert_eq!(
+            audit[1].details().get("reason").map(String::as_str),
+            Some(reason().as_ref())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_publisher_resubmits() {
+        let f = fixture();
+        let admin = staff(&f);
+        let me = publisher_in(&f, 1, ReviewStatus::NotSubmitted);
+        let id = me.account.id();
+
+        f.service.request_review(&me).await.unwrap();
+        f.service.reject(&admin, &id, &reason()).await.unwrap();
+        let changes = ProfileChanges {
+            website: Change::Set(Website::new("https://grace.example.com").unwrap()),
+            ..ProfileChanges::default()
+        };
+        let edited = f.service.update_profile(&me, changes).await.unwrap();
+        let resubmitted = f.service.request_review(&me).await.unwrap();
+        let verified = f.service.verify(&admin, &id).await.unwrap();
+
+        assert_eq!(edited.review_status, ReviewStatus::Rejected);
+        assert_eq!(resubmitted.review_status, ReviewStatus::AwaitingReview);
+        assert_eq!(verified.review_status, ReviewStatus::Verified);
+        assert_eq!(
+            actions(&f),
+            vec![
+                AuditAction::PublisherReviewRequested,
+                AuditAction::PublisherRejected,
+                AuditAction::PublisherProfileUpdated,
+                AuditAction::PublisherReviewRequested,
+                AuditAction::PublisherVerified,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_unpublishes_their_published_newsletters_and_notifies() {
+        let f = fixture();
+        let admin = staff(&f);
+        let publisher = publisher_in(&f, 1, ReviewStatus::Verified);
+        let id = publisher.account.id();
+        let live = f
+            .datastore
+            .with_newsletter(&id, NewsletterStatus::Published);
+        let draft = f.datastore.with_newsletter(&id, NewsletterStatus::Draft);
+        let someone_elses = f
+            .datastore
+            .with_newsletter(&AccountId::new(), NewsletterStatus::Published);
+
+        let profile = f.service.suspend(&admin, &id, &reason()).await.unwrap();
+
+        assert_eq!(profile.review_status, ReviewStatus::Suspended);
+        assert_eq!(profile.status_before_suspend, Some(ReviewStatus::Verified));
+        assert_eq!(f.datastore.profile(&id), profile);
+        assert_eq!(
+            f.datastore.newsletter_status(live),
+            NewsletterStatus::Unpublished
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(draft),
+            NewsletterStatus::Draft
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(someone_elses),
+            NewsletterStatus::Published
+        );
+        assert_eq!(
+            f.notifier.sent(),
+            vec![Sent::Suspended(publisher_email(1), reason())]
+        );
+        let audit = f.datastore.audit();
+        assert_eq!(
+            actions(&f),
+            vec![
+                AuditAction::PublisherSuspended,
+                AuditAction::NewsletterUnpublished
+            ]
+        );
+        assert_eq!(
+            audit[0].details().get("reason").map(String::as_str),
+            Some(reason().as_ref())
+        );
+        assert_eq!(audit[1].resource().id(), live.as_uuid().to_string());
+        assert_eq!(audit[1].actor(), &Actor::Account(admin.account.id()));
+        assert_eq!(
+            audit[1].details().get("reason").map(String::as_str),
+            Some("suspended")
+        );
+    }
+
+    #[tokio::test]
+    async fn reinstate_leaves_newsletters_unpublished() {
+        let f = fixture();
+        let admin = staff(&f);
+        let publisher = publisher_in(&f, 1, ReviewStatus::Verified);
+        let id = publisher.account.id();
+        let live = f
+            .datastore
+            .with_newsletter(&id, NewsletterStatus::Published);
+        f.service.suspend(&admin, &id, &reason()).await.unwrap();
+
+        let profile = f.service.reinstate(&admin, &id).await.unwrap();
+
+        assert_eq!(profile.review_status, ReviewStatus::Verified);
+        assert_eq!(profile.status_before_suspend, None);
+        assert_eq!(f.datastore.profile(&id), profile);
+        assert_eq!(
+            f.datastore.newsletter_status(live),
+            NewsletterStatus::Unpublished
+        );
+        assert_eq!(
+            f.notifier.sent(),
+            vec![
+                Sent::Suspended(publisher_email(1), reason()),
+                Sent::Reinstated(publisher_email(1)),
+            ]
+        );
+        assert_eq!(actions(&f).last(), Some(&AuditAction::PublisherReinstated));
+    }
+
+    #[tokio::test]
+    async fn review_actions_from_the_wrong_status_are_wrong_status() {
+        use ReviewStatus::*;
+        let f = fixture();
+        let admin = staff(&f);
+        let all = [
+            NotSubmitted,
+            AwaitingReview,
+            Verified,
+            Rejected,
+            AwaitingReReview,
+            Suspended,
+        ];
+        let mut n = 0;
+        for status in all {
+            let mut fresh = || {
+                n += 1;
+                publisher_in(&f, n, status).account.id()
+            };
+            let decide_ok = matches!(status, AwaitingReview | AwaitingReReview);
+            let suspend_ok = matches!(status, Verified | AwaitingReReview | Rejected);
+            let reinstate_ok = status == Suspended;
+            let verify = f.service.verify(&admin, &fresh()).await;
+            let reject = f.service.reject(&admin, &fresh(), &reason()).await;
+            let suspend = f.service.suspend(&admin, &fresh(), &reason()).await;
+            let reinstate = f.service.reinstate(&admin, &fresh()).await;
+            for (name, result, ok) in [
+                ("verify", verify, decide_ok),
+                ("reject", reject, decide_ok),
+                ("suspend", suspend, suspend_ok),
+                ("reinstate", reinstate, reinstate_ok),
+            ] {
+                if ok {
+                    assert_ok!(result, "{name} from {status:?}");
+                } else {
+                    assert_matches!(
+                        result,
+                        Err(ReviewError::WrongStatus),
+                        "{name} from {status:?}"
+                    );
+                }
+            }
+        }
+        let attempted = f.notifier.sent().len();
+
+        // A review action racing another change to the status is refused, not retried.
+        let id = publisher_in(&f, 99, AwaitingReview).account.id();
+        f.datastore.before_next_profile_save(Rejected);
+        assert_matches!(
+            f.service.verify(&admin, &id).await,
+            Err(ReviewError::WrongStatus)
+        );
+        let id = publisher_in(&f, 98, Verified).account.id();
+        f.datastore.before_next_profile_save(AwaitingReReview);
+        assert_matches!(
+            f.service.suspend(&admin, &id, &reason()).await,
+            Err(ReviewError::WrongStatus)
+        );
+        assert_eq!(f.notifier.sent().len(), attempted);
+    }
+
+    #[tokio::test]
+    async fn review_actions_on_an_account_that_is_not_a_publisher_are_not_found() {
+        let f = fixture();
+        let admin = staff(&f);
+        let removed = publisher_in(&f, 1, ReviewStatus::Verified);
+        let mut account = removed.account.clone();
+        account.remove();
+        f.datastore
+            .state
+            .lock()
+            .unwrap()
+            .accounts
+            .iter_mut()
+            .filter(|a| a.id() == account.id())
+            .for_each(|a| *a = account.clone());
+
+        for id in [admin.account.id(), AccountId::new(), account.id()] {
+            assert_matches!(
+                f.service.suspend(&admin, &id, &reason()).await,
+                Err(ReviewError::NotFound)
+            );
+            assert_matches!(
+                f.service.verify(&admin, &id).await,
+                Err(ReviewError::NotFound)
+            );
+            assert_matches!(
+                f.service.get_publisher(&admin, &id).await,
+                Err(GetPublisherError::NotFound)
+            );
+        }
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_publisher_cannot_reach_admin_review_operations() {
+        let f = fixture();
+        let me = publisher_in(&f, 1, ReviewStatus::Verified);
+        let other = publisher_in(&f, 2, ReviewStatus::AwaitingReview);
+        let id = other.account.id();
+        let before = f.datastore.profiles();
+
+        assert_matches!(
+            f.service.review_queue(&me, page()).await,
+            Err(ReviewQueueError::Forbidden)
+        );
+        assert_matches!(
+            f.service.get_publisher(&me, &id).await,
+            Err(GetPublisherError::Forbidden)
+        );
+        assert_matches!(
+            f.service.verify(&me, &id).await,
+            Err(ReviewError::Forbidden)
+        );
+        assert_matches!(
+            f.service.reject(&me, &id, &reason()).await,
+            Err(ReviewError::Forbidden)
+        );
+        assert_matches!(
+            f.service.suspend(&me, &me.account.id(), &reason()).await,
+            Err(ReviewError::Forbidden)
+        );
+        assert_matches!(
+            f.service.reinstate(&me, &me.account.id()).await,
+            Err(ReviewError::Forbidden)
+        );
+        assert_eq!(f.datastore.profiles(), before);
+        assert!(f.datastore.audit().is_empty());
+        assert!(f.notifier.sent().is_empty());
     }
 }

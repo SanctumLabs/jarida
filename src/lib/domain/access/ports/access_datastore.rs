@@ -1,11 +1,13 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, InviteToken, PasswordHash, RefreshToken, VerificationToken,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
 };
-use crate::domain::audit::AuditEvent;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::audit::{AuditAction, AuditEvent, Resource};
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -122,6 +124,47 @@ pub enum RemoveAccountStoreError {
     Unknown(#[from] anyhow::Error),
 }
 
+#[derive(Debug, Error)]
+pub enum SaveProfileError {
+    /// The stored Review Status is not the one the caller read: a concurrent edit or review
+    /// action changed it first. Nothing is stored.
+    #[error("the publisher profile changed while it was being saved")]
+    StatusChanged,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+/// Why a write unpublished a Publisher's Newsletters along with its own change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpublishCause {
+    /// An Admin suspended the Publisher.
+    Suspended,
+    /// An Owner removed the Publisher's Account.
+    OwnerRemoved,
+}
+
+impl UnpublishCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnpublishCause::Suspended => "suspended",
+            UnpublishCause::OwnerRemoved => "owner_removed",
+        }
+    }
+
+    /// The `newsletter.unpublished` Audit Event for `newsletter`, unpublished by the write that
+    /// `cause` records: the same Actor and time, with detail `reason`.
+    pub fn event(&self, cause: &AuditEvent, newsletter: &NewsletterId) -> AuditEvent {
+        AuditEvent::at(
+            cause.occurred_at(),
+            cause.actor().clone(),
+            AuditAction::NewsletterUnpublished,
+            Resource::newsletter(newsletter),
+        )
+        .with_detail("reason", self.as_str())
+    }
+}
+
 /// `AccessDatastorePort` represents a store of Accounts, their Password Credentials, Invites,
 /// Sessions, Refresh Tokens and login attempts.
 ///
@@ -221,6 +264,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// rows and refuse if no other Active Owner would remain. MUST also lock the Account so that
     /// it excludes a concurrent [Self::start_session]: a Session is either started before the
     /// removal, and revoked by it, or refused after it.
+    ///
+    /// For a Publisher, MUST also, in the same transaction and under the locks
+    /// [Self::suspend_publisher] takes, unpublish every Published Newsletter the Account owns,
+    /// keeping their Subscribers, and store after `event` one
+    /// [UnpublishCause::OwnerRemoved] event per Newsletter ([UnpublishCause::event]).
     ///
     /// # Errors
     ///
@@ -380,4 +428,58 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+
+    /// The Publisher Profile of the Account, if it has one.
+    fn find_publisher_profile(
+        &self,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<Option<PublisherProfile>, anyhow::Error>> + Send;
+
+    /// The Publisher, as an Admin sees them, if the Account has a Publisher Profile and is not
+    /// Removed. Lists every Newsletter it owns, whatever the status.
+    fn find_publisher_detail(
+        &self,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<Option<PublisherDetail>, anyhow::Error>> + Send;
+
+    /// The `page` of Profiles awaiting re-review, then those awaiting review, each by
+    /// `review_requested_at`, oldest first. Profiles of Removed Accounts are left out.
+    fn list_review_queue(
+        &self,
+        page: Page,
+    ) -> impl Future<Output = Result<Vec<PublisherProfile>, anyhow::Error>> + Send;
+
+    /// Store `profile` and `event`. MUST lock the Profile's row and check, atomically with
+    /// writing, that the stored Review Status is still `expected_status`, the one the caller
+    /// read before changing the Profile.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveProfileError::StatusChanged] if it is not. Nothing is stored.
+    fn save_profile(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_status: ReviewStatus,
+    ) -> impl Future<Output = Result<(), SaveProfileError>> + Send;
+
+    /// Store the Suspended `profile` and `event`, and unpublish every Published Newsletter the
+    /// Publisher owns, keeping their Subscribers, in one transaction. Stores after `event` one
+    /// [UnpublishCause::Suspended] event per Newsletter ([UnpublishCause::event]). Returns the
+    /// Newsletters it unpublished.
+    ///
+    /// MUST lock the Profile's row, then the Publisher's Newsletters, so a publish that
+    /// re-checks the Review Status under the Profile's lock either finishes first, and its
+    /// Newsletter is unpublished here, or sees the suspension. MUST check under that lock that
+    /// the stored Review Status is still `expected_status`.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveProfileError::StatusChanged] if it is not. Nothing is stored.
+    fn suspend_publisher(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_status: ReviewStatus,
+    ) -> impl Future<Output = Result<Vec<NewsletterId>, SaveProfileError>> + Send;
 }

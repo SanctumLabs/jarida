@@ -206,6 +206,14 @@ _Avoid_: approval status, verification status (Verification is about the Email A
 A second review of a Verified Profile that changed its Legal Name or Organisation. Other changes never start one. While Suspended, such a change is remembered and reinstating goes to awaiting_re_review.
 _Avoid_: re-verification, recheck
 
+**Review Queue**:
+The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts are left out.
+_Avoid_: inbox, backlog, pending list
+
+**Publisher Standing**:
+A Publisher's Review Status as read when their request is authenticated. It is read again on every request, so a Suspension applies at once to tokens already issued.
+_Avoid_: permissions, publisher status
+
 **Suspension**:
 An Admin taking a Verified, awaiting_re_review or rejected Publisher out of action, with a reason. Their Published Newsletters are Unpublished, their Subscribers are kept, and they may only read. Reinstating returns the Profile to the Review Status it had, and its Newsletters stay Unpublished for the Publisher to republish.
 _Avoid_: ban, block, disable, removal (that is an Owner removing an Account)
