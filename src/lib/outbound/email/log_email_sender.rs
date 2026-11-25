@@ -1,5 +1,6 @@
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
-use crate::domain::access::values::InviteToken;
+use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
+use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -15,7 +16,8 @@ use crate::outbound::email::{confirmation_link, confirmation_subject};
 /// An Invite is different: its token sets the invited person's password, so it is a credential and
 /// is never logged, at any level, nor is the link that carries it. The log records only that an
 /// invite would have been sent, and to which domain. To accept an Invite locally, use the `resend`
-/// provider pointed at a mock, or the CLI.
+/// provider pointed at a mock, or the CLI. The same goes for a Verification Token: the log records
+/// only that a verification email would have been sent.
 #[derive(Debug, Clone)]
 pub struct LogEmailSender {
     /// Where the application is reachable, used to build the confirmation link.
@@ -23,9 +25,9 @@ pub struct LogEmailSender {
 }
 
 impl LogEmailSender {
-    /// Takes the same settings as the Resend sender. The invite URL goes unused: the link it
-    /// would build carries the Invite Token, which is never logged.
-    pub fn new(base_url: String, _invite_url: String) -> Self {
+    /// Takes the same settings as the Resend sender. The invite and verification URLs go unused:
+    /// the links they would build carry tokens, which are never logged.
+    pub fn new(base_url: String, _invite_url: String, _verification_url: String) -> Self {
         Self { base_url }
     }
 }
@@ -53,12 +55,73 @@ impl InviteSenderPort for LogEmailSender {
         email: &EmailAddress,
         _token: &InviteToken,
     ) -> Result<(), anyhow::Error> {
-        let domain = email.as_ref().rsplit('@').next().unwrap_or_default();
         tracing::info!(
-            recipient_domain = %domain,
+            recipient_domain = %domain_of(email),
             "email.provider is log, so the invite was not sent; the invite link is withheld \
              because it carries a credential"
         );
+        Ok(())
+    }
+}
+
+/// The domain of `email`, the only part of an address the log records.
+fn domain_of(email: &EmailAddress) -> &str {
+    email.as_ref().rsplit('@').next().unwrap_or_default()
+}
+
+impl LogEmailSender {
+    fn log_publisher_email(&self, what: &str, email: &EmailAddress) {
+        tracing::info!(
+            recipient_domain = %domain_of(email),
+            "email.provider is log, so the {what} email was not sent"
+        );
+    }
+}
+
+impl PublisherNotifierPort for LogEmailSender {
+    async fn send_verification(
+        &self,
+        email: &EmailAddress,
+        _token: &VerificationToken,
+    ) -> Result<(), anyhow::Error> {
+        tracing::info!(
+            recipient_domain = %domain_of(email),
+            "email.provider is log, so the verification email was not sent; the link is \
+             withheld because it carries a credential"
+        );
+        Ok(())
+    }
+
+    async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        self.log_publisher_email("already-registered", email);
+        Ok(())
+    }
+
+    async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        self.log_publisher_email("verified", email);
+        Ok(())
+    }
+
+    async fn send_rejected(
+        &self,
+        email: &EmailAddress,
+        _reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        self.log_publisher_email("rejection", email);
+        Ok(())
+    }
+
+    async fn send_suspended(
+        &self,
+        email: &EmailAddress,
+        _reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        self.log_publisher_email("suspension", email);
+        Ok(())
+    }
+
+    async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        self.log_publisher_email("reinstatement", email);
         Ok(())
     }
 }
@@ -67,7 +130,8 @@ impl InviteSenderPort for LogEmailSender {
 mod tests {
     use super::LogEmailSender;
     use crate::domain::access::ports::invite_sender::InviteSenderPort;
-    use crate::domain::access::values::InviteToken;
+    use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
+    use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::shared::values::email::EmailAddress;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
@@ -96,6 +160,7 @@ mod tests {
         LogEmailSender::new(
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
+            "https://publish.example.com/verify".to_string(),
         )
     }
 
@@ -117,6 +182,35 @@ mod tests {
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("example.com"), "{logged}");
+        for output in [logged, format!("{sender:?}"), format!("{token:?}")] {
+            assert!(!output.contains(token.as_ref()), "{output}");
+            assert!(!output.contains("token="), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_sender_logs_without_the_token() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let token = VerificationToken::generate();
+        let sender = sender();
+        let email = EmailAddress::new("ada@example.com").unwrap();
+        let reason = Reason::new("because").unwrap();
+
+        sender.send_verification(&email, &token).await.unwrap();
+        sender.send_already_registered(&email).await.unwrap();
+        sender.send_verified(&email).await.unwrap();
+        sender.send_rejected(&email, &reason).await.unwrap();
+        sender.send_suspended(&email, &reason).await.unwrap();
+        sender.send_reinstated(&email).await.unwrap();
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("example.com"), "{logged}");
+        assert!(!logged.contains("ada@"), "{logged}");
         for output in [logged, format!("{sender:?}"), format!("{token:?}")] {
             assert!(!output.contains(token.as_ref()), "{output}");
             assert!(!output.contains("token="), "{output}");

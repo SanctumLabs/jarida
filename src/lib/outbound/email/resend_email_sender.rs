@@ -1,5 +1,6 @@
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
-use crate::domain::access::values::InviteToken;
+use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
+use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -10,7 +11,9 @@ use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
 use crate::outbound::datastore::tokens::digest;
 use crate::outbound::email::{
-    INVITE_SUBJECT, confirmation_link, confirmation_subject, escape_html, invite_link,
+    ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_SUBJECT, REJECTED_SUBJECT,
+    SUSPENDED_SUBJECT, VERIFICATION_SUBJECT, VERIFIED_SUBJECT, confirmation_link,
+    confirmation_subject, escape_html, invite_link, verification_link,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -28,6 +31,8 @@ pub struct ResendEmailSender {
     app_base_url: String,
     /// The page that accepts an Invite, used to build the invite link.
     invite_url: String,
+    /// The page that verifies an Email Address, used to build the verification link.
+    verification_url: String,
 }
 
 /// The body of `POST /emails`.
@@ -46,13 +51,48 @@ impl ResendEmailSender {
         sender: String,
         app_base_url: String,
         invite_url: String,
+        verification_url: String,
     ) -> Self {
         Self {
             http_client,
             sender,
             app_base_url,
             invite_url,
+            verification_url,
         }
+    }
+
+    /// Hands a Publisher email to a detached task and returns at once, as
+    /// [`PublisherNotifierPort`] requires: sign-up and resend send only for some addresses, so
+    /// awaiting delivery would show by response time which addresses have an Account.
+    ///
+    /// A delivery failure cannot reach the caller, so it is logged here (the error chain names the
+    /// kind of failure and never the response body or the message).
+    fn dispatch(
+        &self,
+        what: &'static str,
+        to: &EmailAddress,
+        subject: &'static str,
+        html: String,
+        text: String,
+    ) {
+        let sender = self.clone();
+        let to = to.clone();
+        tokio::spawn(async move {
+            let body = SendEmailRequest {
+                from: &sender.sender,
+                to: [to.as_ref()],
+                subject,
+                html: &html,
+                text: &text,
+            };
+            // A fresh key per send, shared by its retries. Not derived from the message: a
+            // legitimate re-send (a second verification link) must not become a silent no-op.
+            let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
+            if let Err(error) = sender.post(&body, options, what).await {
+                tracing::error!(error = ?error, email = what, "failed to deliver a publisher email");
+            }
+        });
     }
 
     /// Posts `body` to Resend under `options`, and says in the error what kind of failure it was.
@@ -179,11 +219,108 @@ impl InviteSenderPort for ResendEmailSender {
     }
 }
 
+impl PublisherNotifierPort for ResendEmailSender {
+    async fn send_verification(
+        &self,
+        email: &EmailAddress,
+        token: &VerificationToken,
+    ) -> Result<(), anyhow::Error> {
+        let link = verification_link(&self.verification_url, token);
+        let html = format!(
+            "<p>Thank you for signing up to publish on Jarida.</p>\
+             <p>To verify your email address and choose a password, open \
+             <a href=\"{link}\">this link</a>.</p>"
+        );
+        let text = format!(
+            "Thank you for signing up to publish on Jarida.\n\n\
+             To verify your email address and choose a password, open {link}"
+        );
+        self.dispatch(
+            "the verification email",
+            email,
+            VERIFICATION_SUBJECT,
+            html,
+            text,
+        );
+        Ok(())
+    }
+
+    async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        let message = "Someone tried to sign up with your address; if it was you, log in or \
+                       reset your password.";
+        self.dispatch(
+            "the already-registered email",
+            email,
+            ALREADY_REGISTERED_SUBJECT,
+            format!("<p>{message}</p>"),
+            message.to_string(),
+        );
+        Ok(())
+    }
+
+    async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        let message = "An admin verified your publisher profile. You can now publish newsletters.";
+        self.dispatch(
+            "the verified email",
+            email,
+            VERIFIED_SUBJECT,
+            format!("<p>{message}</p>"),
+            message.to_string(),
+        );
+        Ok(())
+    }
+
+    async fn send_rejected(
+        &self,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        let intro = "An admin did not verify your publisher profile. Their reason:";
+        self.dispatch(
+            "the rejection email",
+            email,
+            REJECTED_SUBJECT,
+            format!("<p>{intro}</p><p>{}</p>", escape_html(reason.as_ref())),
+            format!("{intro}\n\n{}", reason.as_ref()),
+        );
+        Ok(())
+    }
+
+    async fn send_suspended(
+        &self,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        let intro = "An admin suspended your publisher account. Their reason:";
+        self.dispatch(
+            "the suspension email",
+            email,
+            SUSPENDED_SUBJECT,
+            format!("<p>{intro}</p><p>{}</p>", escape_html(reason.as_ref())),
+            format!("{intro}\n\n{}", reason.as_ref()),
+        );
+        Ok(())
+    }
+
+    async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        let message = "An admin reinstated your publisher account.";
+        self.dispatch(
+            "the reinstatement email",
+            email,
+            REINSTATED_SUBJECT,
+            format!("<p>{message}</p>"),
+            message.to_string(),
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ResendEmailSender;
     use crate::domain::access::ports::invite_sender::InviteSenderPort;
-    use crate::domain::access::values::InviteToken;
+    use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
+    use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -213,6 +350,7 @@ mod tests {
             "Jarida <newsletter@example.com>".to_string(),
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
+            "https://publish.example.com/verify".to_string(),
         )
     }
 
@@ -458,6 +596,7 @@ mod tests {
             "Jarida <newsletter@example.com>".to_string(),
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
+            "https://publish.example.com/verify".to_string(),
         );
 
         let error = send_error(&sender).await;
@@ -564,5 +703,156 @@ mod tests {
         assert_eq!(keys[0], keys[1]);
         assert!(keys[0].starts_with("invite-"), "{keys:?}");
         assert!(!keys[0].contains(token.as_ref()), "{keys:?}");
+    }
+
+    /// Waits for the detached send to reach the mock, then returns the body of the first request.
+    async fn delivered_body(server: &MockServer) -> serde_json::Value {
+        for _ in 0..200 {
+            if let Some(request) = server.received_requests().await.unwrap().first() {
+                return request.body_json().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the message never reached the mock server");
+    }
+
+    async fn accepting_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn ada() -> EmailAddress {
+        EmailAddress::new("ada@example.com").unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_verification_email_carries_the_link() {
+        let server = accepting_server().await;
+        let token = VerificationToken::generate();
+        let link = format!(
+            "https://publish.example.com/verify?token={}",
+            token.as_ref()
+        );
+
+        assert_ok!(
+            sender(&server, Duration::from_secs(5))
+                .send_verification(&ada(), &token)
+                .await
+        );
+
+        let body = delivered_body(&server).await;
+        assert_eq!(body["to"], serde_json::json!(["ada@example.com"]));
+        for part in ["html", "text"] {
+            let content = body[part].as_str().unwrap();
+            assert!(content.contains(&link), "{body}");
+            assert!(content.contains("choose a password"), "{body}");
+        }
+        assert!(!body["subject"].as_str().unwrap().contains(token.as_ref()));
+    }
+
+    #[tokio::test]
+    async fn the_already_registered_email_has_no_link() {
+        let server = accepting_server().await;
+
+        assert_ok!(
+            sender(&server, Duration::from_secs(5))
+                .send_already_registered(&ada())
+                .await
+        );
+
+        let body = delivered_body(&server).await;
+        for part in ["html", "text"] {
+            let content = body[part].as_str().unwrap();
+            assert!(!content.contains("http"), "{body}");
+            assert!(!content.contains("token"), "{body}");
+            assert!(content.contains("log in or reset your password"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rejection_email_carries_the_escaped_reason() {
+        let server = accepting_server().await;
+        let reason = Reason::new("Name <b>unclear</b> & \"vague\"").unwrap();
+
+        assert_ok!(
+            sender(&server, Duration::from_secs(5))
+                .send_rejected(&ada(), &reason)
+                .await
+        );
+
+        let body = delivered_body(&server).await;
+        let html = body["html"].as_str().unwrap();
+        assert!(
+            html.contains("Name &lt;b&gt;unclear&lt;/b&gt; &amp; &quot;vague&quot;"),
+            "{body}"
+        );
+        assert!(!html.contains("<b>"), "{body}");
+        assert!(body["text"].as_str().unwrap().contains(reason.as_ref()));
+        assert!(!body["subject"].as_str().unwrap().contains("unclear"));
+    }
+
+    #[tokio::test]
+    async fn the_suspension_email_carries_the_escaped_reason() {
+        let server = accepting_server().await;
+        let reason = Reason::new("spam <script>").unwrap();
+
+        assert_ok!(
+            sender(&server, Duration::from_secs(5))
+                .send_suspended(&ada(), &reason)
+                .await
+        );
+
+        let body = delivered_body(&server).await;
+        assert!(
+            body["html"]
+                .as_str()
+                .unwrap()
+                .contains("spam &lt;script&gt;")
+        );
+        assert!(!body["html"].as_str().unwrap().contains("<script>"));
+    }
+
+    #[tokio::test]
+    async fn the_verified_and_reinstated_emails_are_sent() {
+        for reinstated in [false, true] {
+            let server = accepting_server().await;
+            let sender = sender(&server, Duration::from_secs(5));
+            if reinstated {
+                assert_ok!(sender.send_reinstated(&ada()).await);
+            } else {
+                assert_ok!(sender.send_verified(&ada()).await);
+            }
+            let body = delivered_body(&server).await;
+            assert_eq!(body["to"], serde_json::json!(["ada@example.com"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_notifier_returns_before_delivery_completes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+        let sender = sender(&server, Duration::from_secs(10));
+
+        let started = std::time::Instant::now();
+        assert_ok!(
+            sender
+                .send_verification(&ada(), &VerificationToken::generate())
+                .await
+        );
+
+        // Delivery takes 3 seconds, so a call that awaited it could not return this fast.
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

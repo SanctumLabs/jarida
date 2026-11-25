@@ -256,6 +256,8 @@ fn email_sender(
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
             app_base_url.to_string(),
             invite_url.to_string(),
+            // Wired to `publishers.verification_url` in Task 8.
+            String::new(),
         ))),
         EmailProvider::Resend => {
             let resend = settings.resend.as_ref().ok_or_else(|| {
@@ -273,6 +275,8 @@ fn email_sender(
                 settings.sender.clone(),
                 app_base_url.to_string(),
                 invite_url.to_string(),
+                // Wired to `publishers.verification_url` in Task 8.
+                String::new(),
             )))
         }
     }

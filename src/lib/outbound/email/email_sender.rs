@@ -1,5 +1,6 @@
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
-use crate::domain::access::values::InviteToken;
+use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
+use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -47,6 +48,62 @@ impl InviteSenderPort for EmailSender {
         match self {
             EmailSender::Log(sender) => sender.send_invite(email, token).await,
             EmailSender::Resend(sender) => sender.send_invite(email, token).await,
+        }
+    }
+}
+
+impl PublisherNotifierPort for EmailSender {
+    async fn send_verification(
+        &self,
+        email: &EmailAddress,
+        token: &VerificationToken,
+    ) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_verification(email, token).await,
+            EmailSender::Resend(sender) => sender.send_verification(email, token).await,
+        }
+    }
+
+    async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_already_registered(email).await,
+            EmailSender::Resend(sender) => sender.send_already_registered(email).await,
+        }
+    }
+
+    async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_verified(email).await,
+            EmailSender::Resend(sender) => sender.send_verified(email).await,
+        }
+    }
+
+    async fn send_rejected(
+        &self,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_rejected(email, reason).await,
+            EmailSender::Resend(sender) => sender.send_rejected(email, reason).await,
+        }
+    }
+
+    async fn send_suspended(
+        &self,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_suspended(email, reason).await,
+            EmailSender::Resend(sender) => sender.send_suspended(email, reason).await,
+        }
+    }
+
+    async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+        match self {
+            EmailSender::Log(sender) => sender.send_reinstated(email).await,
+            EmailSender::Resend(sender) => sender.send_reinstated(email).await,
         }
     }
 }
