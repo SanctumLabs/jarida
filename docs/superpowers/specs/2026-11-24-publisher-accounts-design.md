@@ -48,7 +48,7 @@ Posts, their schedule and their sending frequency are part of the same picture, 
 
 The design has failed, even if it technically works, if any of these happen:
 
-- A Publisher can see, edit or act on another Publisher's Newsletter, or on an Admin's.
+- A Publisher can see, edit or act on another Publisher's Newsletter, or on an Admin's. The one accepted exception is `409 NameTaken`, which reveals only that a Newsletter with that name exists.
 - A Publisher who hasn't been verified, or who is Rejected or Suspended, gets a Newsletter in front of the public.
 - Sign-up or verification reveals whether an email address already has an Account.
 - An unpublished Newsletter sends anything, can be subscribed to, or loses Subscribers.
@@ -75,6 +75,8 @@ The design has failed, even if it technically works, if any of these happen:
 
 **Admin powers and notifications**
 - Admins can suspend a Verified Publisher, and can still manage any Newsletter.
+- When an Owner removes a Publisher's Account, every Published Newsletter it owns is unpublished in the same transaction, and its Subscribers are kept.
+- Newsletter names stay unique across all Publishers. `NameTaken` revealing that a name is in use is an accepted leak.
 - Notifications are emails, sent the same way Invites are.
 
 ## Approaches
@@ -197,7 +199,13 @@ Re-review submission sends nothing. *My call.*
 - The service applies the permission rule, so the same code serves both scopes, but Publishers never call `/admin/...`.
 - Admin routes stay Owner and Admin only, so a Publisher token gets `403` there.
 
-**Names and slugs** stay unique across all Newsletters, whoever owns them, as today. *My call:* slugs are public and global, so names can't be per-Publisher.
+**Names and slugs** stay unique across all Newsletters, whoever owns them, as today. Slugs are public and global. A Publisher creating or renaming onto a taken name gets `409 NameTaken`, which shows that a Newsletter with that name exists, whoever owns it and whatever its status. The user accepted this leak.
+
+**Removing a Publisher's Account.** The existing Owner-only `DELETE /api/v1/admin/accounts/{id}` also works on Publisher Accounts. In the same transaction, removal:
+- unpublishes every Published Newsletter the Account owns, keeping their Subscribers;
+- records the removal's Audit Event first, followed by `newsletter.unpublished` per Newsletter with detail `reason: "owner_removed"`.
+
+Drafts and Unpublished Newsletters stay as they are. Owners and Admins can still manage, delete or restore them. A removed Account can't log in, so its Newsletters can only come back through an Admin.
 
 ### Unpublish
 
