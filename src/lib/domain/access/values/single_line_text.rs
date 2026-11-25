@@ -1,7 +1,6 @@
-use crate::domain::newsletter::values::safe_string::{SafeString, SafeStringError};
 use thiserror::Error;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Why a raw string is not a single line of text.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SingleLineTextError {
     #[error("must not be empty")]
@@ -13,27 +12,39 @@ pub enum SingleLineTextError {
     #[error("must not contain '{0}'")]
     ForbiddenCharacter(char),
 
-    /// Names are shown to people and put in email, where a line break would start a new header.
-    #[error("must not contain control characters such as line breaks or tabs")]
+    #[error(
+        "must not contain control characters such as tabs, or line breaks where one line is expected"
+    )]
     ControlCharacter,
 }
 
-impl From<SafeStringError> for SingleLineTextError {
-    fn from(error: SafeStringError) -> Self {
-        match error {
-            SafeStringError::Empty => Self::Empty,
-            SafeStringError::TooLong { max } => Self::TooLong { max },
-            SafeStringError::ForbiddenCharacter(c) => Self::ForbiddenCharacter(c),
-        }
+/// Trims `raw`, then requires 1 to `max` characters and no `<` or `>`, which would be markup
+/// where a name is shown. Names refuse every control character, line breaks included, because
+/// they go into email subjects; a description (`allow_newlines`) accepts `\n` only.
+pub(super) fn parse_text(
+    raw: &str,
+    max: usize,
+    allow_newlines: bool,
+) -> Result<String, SingleLineTextError> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(SingleLineTextError::Empty);
     }
-}
-
-/// Trims `raw`, then applies the `SafeString` rules with a limit of `max` characters and refuses
-/// control characters. The shared rule behind the Publisher Profile's name fields.
-pub(super) fn parse_single_line(raw: &str, max: usize) -> Result<SafeString, SingleLineTextError> {
-    let text = SafeString::parse_up_to(raw.trim().to_string(), max)?;
-    if text.as_ref().chars().any(char::is_control) {
+    if text.graphemes(true).count() > max {
+        return Err(SingleLineTextError::TooLong { max });
+    }
+    if let Some(c) = text.chars().find(|c| matches!(c, '<' | '>')) {
+        return Err(SingleLineTextError::ForbiddenCharacter(c));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !(allow_newlines && c == '\n'))
+    {
         return Err(SingleLineTextError::ControlCharacter);
     }
-    Ok(text)
+    Ok(text.to_string())
+}
+
+pub(super) fn parse_single_line(raw: &str, max: usize) -> Result<String, SingleLineTextError> {
+    parse_text(raw, max, false)
 }

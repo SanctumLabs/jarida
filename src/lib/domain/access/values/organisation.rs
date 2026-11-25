@@ -1,5 +1,4 @@
 use super::single_line_text::{SingleLineTextError, parse_single_line};
-use crate::domain::newsletter::values::safe_string::SafeString;
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
@@ -7,15 +6,15 @@ const MAX_CHARACTERS: usize = 100;
 
 /// The organisation a Publisher publishes for. Optional.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Organisation(SafeString);
+pub struct Organisation(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("organisation {0}")]
 pub struct OrganisationError(#[from] pub SingleLineTextError);
 
 impl Organisation {
-    /// Surrounding whitespace is dropped; what remains must be 1 to 100 characters, follow the
-    /// `SafeString` character rules and contain no control character.
+    /// Surrounding whitespace is dropped; what remains must be 1 to 100 characters, contain no `<`
+    /// or `>` and no control character.
     pub fn new(raw: &str) -> Result<Self, OrganisationError> {
         Ok(Self(parse_single_line(raw, MAX_CHARACTERS)?))
     }
@@ -23,7 +22,7 @@ impl Organisation {
 
 impl AsRef<str> for Organisation {
     fn as_ref(&self) -> &str {
-        self.0.as_ref()
+        &self.0
     }
 }
 
@@ -65,6 +64,26 @@ mod tests {
         assert_err_eq!(
             Organisation::new("Ada\nLovelace"),
             OrganisationError(SingleLineTextError::ControlCharacter)
+        );
+    }
+
+    #[test]
+    fn brackets_slashes_and_quotes_are_allowed() {
+        for name in [
+            "Smith (UK) Ltd",
+            "A/B Ltd",
+            "Ada \"Countess\" [King]",
+            "AT&T {EU}",
+        ] {
+            assert_ok!(Organisation::new(name));
+        }
+    }
+
+    #[test]
+    fn angle_brackets_are_refused() {
+        assert_err_eq!(
+            Organisation::new("<b>Ada</b>"),
+            OrganisationError(SingleLineTextError::ForbiddenCharacter('<'))
         );
     }
 

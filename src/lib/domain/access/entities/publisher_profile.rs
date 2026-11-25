@@ -28,15 +28,25 @@ pub struct PublisherProfile {
     pub review_requested_at: Option<DateTime<Utc>>,
 }
 
-/// The fields a Publisher edits. `None` leaves a field as it is.
+/// What to do with an optional field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Change<T> {
+    #[default]
+    Keep,
+    Set(T),
+    Clear,
+}
+
+/// The fields a Publisher edits. `None` or `Keep` leaves a field as it is. The display name,
+/// legal name and description can be replaced but not cleared.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileChanges {
     pub display_name: Option<DisplayName>,
     pub legal_name: Option<LegalName>,
-    pub organisation: Option<Organisation>,
-    pub website: Option<Website>,
+    pub organisation: Change<Organisation>,
+    pub website: Change<Website>,
     pub description: Option<PublisherDescription>,
-    pub country: Option<Country>,
+    pub country: Change<Country>,
 }
 
 /// What an update did.
@@ -72,6 +82,15 @@ fn set<T: PartialEq>(field: &mut Option<T>, new: Option<T>) -> bool {
     }
 }
 
+/// Applies a [`Change`] to `field`, and says whether the value changed.
+fn apply<T: PartialEq>(field: &mut Option<T>, change: Change<T>) -> bool {
+    match change {
+        Change::Keep => false,
+        Change::Set(value) => set(field, Some(value)),
+        Change::Clear => field.take().is_some(),
+    }
+}
+
 impl PublisherProfile {
     /// A new Profile with only its display name, not yet submitted.
     pub fn new(account_id: AccountId, display_name: DisplayName) -> Self {
@@ -92,8 +111,10 @@ impl PublisherProfile {
 
     /// Applies the changes. Only a changed legal name or organisation matters to review: on a
     /// Verified Profile it starts re-review, and on a Suspended one it is remembered for
-    /// reinstate. Other fields never move the Review Status.
-    pub fn update(&mut self, changes: ProfileChanges) -> ProfileUpdate {
+    /// reinstate. Other fields never move the Review Status. Clearing the organisation counts as
+    /// changing it. Starting re-review stamps `review_requested_at` with `now`; while Suspended
+    /// the flag is kept only for a Profile that was Verified before the suspension.
+    pub fn update(&mut self, changes: ProfileChanges, now: DateTime<Utc>) -> ProfileUpdate {
         let mut changed_fields = Vec::new();
         if let Some(name) = changes.display_name
             && self.display_name != name
@@ -102,10 +123,10 @@ impl PublisherProfile {
             changed_fields.push("display_name");
         }
         let legal_name = set(&mut self.legal_name, changes.legal_name);
-        let organisation = set(&mut self.organisation, changes.organisation);
-        let website = set(&mut self.website, changes.website);
+        let organisation = apply(&mut self.organisation, changes.organisation);
+        let website = apply(&mut self.website, changes.website);
         let description = set(&mut self.description, changes.description);
-        let country = set(&mut self.country, changes.country);
+        let country = apply(&mut self.country, changes.country);
         for (changed, name) in [
             (legal_name, "legal_name"),
             (organisation, "organisation"),
@@ -124,9 +145,14 @@ impl PublisherProfile {
             match self.review_status {
                 ReviewStatus::Verified => {
                     self.review_status = ReviewStatus::AwaitingReReview;
+                    self.review_requested_at = Some(now);
                     re_review = true;
                 }
-                ReviewStatus::Suspended => self.re_review_pending = true,
+                ReviewStatus::Suspended
+                    if self.status_before_suspend == Some(ReviewStatus::Verified) =>
+                {
+                    self.re_review_pending = true;
+                }
                 _ => {}
             }
         }
@@ -197,11 +223,13 @@ impl PublisherProfile {
 
     /// An Admin lifts a suspension. The Profile returns to where it was, or awaits re-review if
     /// its legal name or organisation changed meanwhile.
-    pub fn reinstate(&mut self) -> Result<(), WrongStatus> {
+    pub fn reinstate(&mut self, now: DateTime<Utc>) -> Result<(), WrongStatus> {
         if self.review_status != ReviewStatus::Suspended {
             return Err(WrongStatus(self.review_status));
         }
         self.review_status = if self.re_review_pending {
+            // A new re-review starts now; one that was already waiting keeps its place.
+            self.review_requested_at = Some(now);
             ReviewStatus::AwaitingReReview
         } else {
             self.status_before_suspend
@@ -251,11 +279,14 @@ mod tests {
 
     fn complete() -> PublisherProfile {
         let mut p = profile();
-        p.update(ProfileChanges {
-            legal_name: Some(legal("Ada Lovelace")),
-            description: Some(PublisherDescription::new("Maths news").unwrap()),
-            ..Default::default()
-        });
+        p.update(
+            ProfileChanges {
+                legal_name: Some(legal("Ada Lovelace")),
+                description: Some(PublisherDescription::new("Maths news").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
         p
     }
 
@@ -286,14 +317,17 @@ mod tests {
     #[test]
     fn update_reports_only_fields_that_changed() {
         let mut p = complete();
-        let update = p.update(ProfileChanges {
-            display_name: Some(DisplayName::new("Ada Weekly").unwrap()),
-            legal_name: Some(legal("Ada Lovelace")),
-            organisation: Some(Organisation::new("Analytical Engines").unwrap()),
-            website: Some(Website::new("https://example.com").unwrap()),
-            country: Some(Country::new("GB").unwrap()),
-            ..Default::default()
-        });
+        let update = p.update(
+            ProfileChanges {
+                display_name: Some(DisplayName::new("Ada Weekly").unwrap()),
+                legal_name: Some(legal("Ada Lovelace")),
+                organisation: Change::Set(Organisation::new("Analytical Engines").unwrap()),
+                website: Change::Set(Website::new("https://example.com").unwrap()),
+                country: Change::Set(Country::new("GB").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
         assert_eq!(
             update.changed_fields,
             ["organisation", "website", "country"]
@@ -309,7 +343,7 @@ mod tests {
             p.request_review(now()),
             Err(ReviewRefused::Missing(vec!["legal_name", "description"]))
         );
-        p.update(legal_change("Ada Lovelace"));
+        p.update(legal_change("Ada Lovelace"), now());
         assert_eq!(
             p.request_review(now()),
             Err(ReviewRefused::Missing(vec!["description"]))
@@ -356,16 +390,19 @@ mod tests {
     #[test]
     fn a_legal_name_or_organisation_change_on_a_verified_profile_starts_re_review() {
         let mut p = verified();
-        let update = p.update(legal_change("Ada King"));
+        let update = p.update(legal_change("Ada King"), now());
         assert_eq!(update.changed_fields, ["legal_name"]);
         assert!(update.re_review);
         assert_eq!(p.review_status, AwaitingReReview);
 
         let mut p = verified();
-        let update = p.update(ProfileChanges {
-            organisation: Some(Organisation::new("Acme").unwrap()),
-            ..Default::default()
-        });
+        let update = p.update(
+            ProfileChanges {
+                organisation: Change::Set(Organisation::new("Acme").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
         assert!(update.re_review);
         assert_eq!(p.review_status, AwaitingReReview);
     }
@@ -373,7 +410,7 @@ mod tests {
     #[test]
     fn an_unchanged_legal_name_does_not_start_re_review() {
         let mut p = verified();
-        let update = p.update(legal_change("Ada Lovelace"));
+        let update = p.update(legal_change("Ada Lovelace"), now());
         assert!(update.changed_fields.is_empty() && !update.re_review);
         assert_eq!(p.review_status, Verified);
     }
@@ -381,13 +418,16 @@ mod tests {
     #[test]
     fn a_website_change_never_starts_re_review() {
         let mut p = verified();
-        let update = p.update(ProfileChanges {
-            website: Some(Website::new("https://example.com").unwrap()),
-            display_name: Some(DisplayName::new("New Name").unwrap()),
-            description: Some(PublisherDescription::new("Other").unwrap()),
-            country: Some(Country::new("KE").unwrap()),
-            ..Default::default()
-        });
+        let update = p.update(
+            ProfileChanges {
+                website: Change::Set(Website::new("https://example.com").unwrap()),
+                display_name: Some(DisplayName::new("New Name").unwrap()),
+                description: Some(PublisherDescription::new("Other").unwrap()),
+                country: Change::Set(Country::new("KE").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
         assert!(!update.re_review);
         assert_eq!(p.review_status, Verified);
     }
@@ -396,7 +436,7 @@ mod tests {
     fn a_legal_name_change_outside_verified_leaves_the_status_alone() {
         for status in [NotSubmitted, AwaitingReview, Rejected, AwaitingReReview] {
             let mut p = with_status(status);
-            let update = p.update(legal_change("Ada King"));
+            let update = p.update(legal_change("Ada King"), now());
             assert!(!update.re_review, "{status:?}");
             assert_eq!(p.review_status, status);
             assert!(!p.re_review_pending);
@@ -407,7 +447,7 @@ mod tests {
     fn a_change_while_suspended_sets_re_review_pending() {
         let mut p = verified();
         p.suspend().unwrap();
-        let update = p.update(legal_change("Ada King"));
+        let update = p.update(legal_change("Ada King"), now());
         assert!(!update.re_review);
         assert!(p.re_review_pending);
         assert_eq!(p.review_status, Suspended);
@@ -417,10 +457,13 @@ mod tests {
     fn other_changes_while_suspended_set_nothing() {
         let mut p = verified();
         p.suspend().unwrap();
-        p.update(ProfileChanges {
-            website: Some(Website::new("https://example.com").unwrap()),
-            ..Default::default()
-        });
+        p.update(
+            ProfileChanges {
+                website: Change::Set(Website::new("https://example.com").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
         assert!(!p.re_review_pending);
     }
 
@@ -486,7 +529,7 @@ mod tests {
         for before in [Verified, Rejected, AwaitingReReview] {
             let mut p = with_status(before);
             p.suspend().unwrap();
-            p.reinstate().unwrap();
+            p.reinstate(now()).unwrap();
             assert_eq!(p.review_status, before);
             assert_eq!(p.status_before_suspend, None);
             assert!(!p.re_review_pending);
@@ -497,8 +540,8 @@ mod tests {
     fn reinstating_with_re_review_pending_awaits_re_review() {
         let mut p = verified();
         p.suspend().unwrap();
-        p.update(legal_change("Ada King"));
-        p.reinstate().unwrap();
+        p.update(legal_change("Ada King"), now());
+        p.reinstate(now()).unwrap();
         assert_eq!(p.review_status, AwaitingReReview);
         assert!(!p.re_review_pending);
         assert_eq!(p.status_before_suspend, None);
@@ -507,7 +550,145 @@ mod tests {
     #[test]
     fn only_a_suspended_profile_can_be_reinstated() {
         let mut p = verified();
-        assert_eq!(p.reinstate(), Err(WrongStatus(Verified)));
+        assert_eq!(p.reinstate(now()), Err(WrongStatus(Verified)));
+    }
+
+    fn later() -> DateTime<Utc> {
+        now() + chrono::Duration::days(3)
+    }
+
+    #[test]
+    fn starting_re_review_stamps_the_time_of_the_change() {
+        let mut p = verified();
+        assert_eq!(p.review_requested_at, Some(now()));
+        p.update(legal_change("Ada King"), later());
+        assert_eq!(p.review_status, AwaitingReReview);
+        assert_eq!(p.review_requested_at, Some(later()));
+    }
+
+    #[test]
+    fn reinstating_into_re_review_stamps_the_time() {
+        let mut p = verified();
+        p.suspend().unwrap();
+        p.update(legal_change("Ada King"), now());
+        p.reinstate(later()).unwrap();
+        assert_eq!(p.review_status, AwaitingReReview);
+        assert_eq!(p.review_requested_at, Some(later()));
+    }
+
+    #[test]
+    fn reinstating_to_a_waiting_re_review_keeps_its_place_in_the_queue() {
+        let mut p = verified();
+        p.update(legal_change("Ada King"), later());
+        p.suspend().unwrap();
+        p.reinstate(later() + chrono::Duration::days(1)).unwrap();
+        assert_eq!(p.review_status, AwaitingReReview);
+        assert_eq!(p.review_requested_at, Some(later()));
+    }
+
+    #[test]
+    fn optional_fields_can_be_cleared() {
+        let mut p = complete();
+        p.update(
+            ProfileChanges {
+                organisation: Change::Set(Organisation::new("Acme").unwrap()),
+                website: Change::Set(Website::new("https://example.com").unwrap()),
+                country: Change::Set(Country::new("GB").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
+        let update = p.update(
+            ProfileChanges {
+                website: Change::Clear,
+                country: Change::Clear,
+                ..Default::default()
+            },
+            now(),
+        );
+        assert_eq!(update.changed_fields, ["website", "country"]);
+        assert!(p.website.is_none() && p.country.is_none() && p.organisation.is_some());
+    }
+
+    #[test]
+    fn clearing_an_empty_field_changes_nothing() {
+        let mut p = complete();
+        let update = p.update(
+            ProfileChanges {
+                organisation: Change::Clear,
+                ..Default::default()
+            },
+            now(),
+        );
+        assert!(update.changed_fields.is_empty() && !update.re_review);
+    }
+
+    #[test]
+    fn clearing_the_organisation_on_a_verified_profile_starts_re_review() {
+        let mut p = verified();
+        p.update(
+            ProfileChanges {
+                organisation: Change::Set(Organisation::new("Acme").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
+        p.verify().unwrap();
+        let update = p.update(
+            ProfileChanges {
+                organisation: Change::Clear,
+                ..Default::default()
+            },
+            later(),
+        );
+        assert_eq!(update.changed_fields, ["organisation"]);
+        assert!(update.re_review);
+        assert_eq!(p.review_status, AwaitingReReview);
+        assert!(p.organisation.is_none());
+    }
+
+    #[test]
+    fn clearing_the_website_or_country_never_starts_re_review() {
+        let mut p = verified();
+        p.update(
+            ProfileChanges {
+                website: Change::Set(Website::new("https://example.com").unwrap()),
+                country: Change::Set(Country::new("GB").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
+        let update = p.update(
+            ProfileChanges {
+                website: Change::Clear,
+                country: Change::Clear,
+                ..Default::default()
+            },
+            now(),
+        );
+        assert_eq!(update.changed_fields, ["website", "country"]);
+        assert!(!update.re_review);
+        assert_eq!(p.review_status, Verified);
+    }
+
+    #[test]
+    fn a_legal_name_change_while_suspended_from_rejected_is_not_re_review() {
+        let mut p = with_status(Rejected);
+        p.suspend().unwrap();
+        p.update(legal_change("Ada King"), now());
+        assert!(!p.re_review_pending);
+        p.reinstate(now()).unwrap();
+        assert_eq!(p.review_status, Rejected);
+    }
+
+    #[test]
+    fn a_legal_name_change_while_suspended_from_re_review_keeps_re_review() {
+        let mut p = with_status(AwaitingReReview);
+        p.suspend().unwrap();
+        p.update(legal_change("Ada King"), now());
+        assert!(!p.re_review_pending);
+        p.reinstate(now()).unwrap();
+        assert_eq!(p.review_status, AwaitingReReview);
     }
 
     #[test]
