@@ -8,10 +8,10 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
-use crate::outbound::tokens::token_utils::digest;
 use crate::outbound::email::{
     INVITE_SUBJECT, confirmation_link, confirmation_subject, escape_html, invite_link,
 };
+use crate::outbound::tokens::token_utils::digest;
 use serde::Serialize;
 use uuid::Uuid;
 
