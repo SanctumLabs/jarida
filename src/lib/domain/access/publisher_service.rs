@@ -21,8 +21,8 @@ use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::access::values::{
-    AccountStatus, Password, Reason, Role, VerificationExpiry, VerificationRequestLimit,
-    VerificationToken,
+    AccountStatus, Password, Reason, ReviewStatus, Role, VerificationExpiry,
+    VerificationRequestLimit, VerificationToken,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -395,12 +395,13 @@ where
     async fn review_queue(
         &self,
         caller: &AuthenticatedAccount,
+        status: Option<ReviewStatus>,
         page: Page,
     ) -> Result<Vec<PublisherProfile>, ReviewQueueError> {
         if !is_staff(caller) {
             return Err(ReviewQueueError::Forbidden);
         }
-        Ok(self.datastore.list_review_queue(page).await?)
+        Ok(self.datastore.list_review_queue(status, page).await?)
     }
 
     #[tracing::instrument(name = "Get publisher", skip_all)]
@@ -1093,26 +1094,30 @@ mod tests {
 
         async fn list_review_queue(
             &self,
+            status: Option<ReviewStatus>,
             page: Page,
         ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
             let state = self.state.lock().unwrap();
-            let rank = |status: ReviewStatus| match status {
-                ReviewStatus::AwaitingReReview => Some(0),
-                ReviewStatus::AwaitingReview => Some(1),
-                _ => None,
+            let rank = |p: &PublisherProfile| match (status, p.review_status) {
+                (Some(wanted), actual) => (wanted == actual).then_some(0),
+                (None, ReviewStatus::AwaitingReReview) => Some(0),
+                (None, ReviewStatus::AwaitingReview) => Some(1),
+                (None, _) => None,
             };
             let mut queue: Vec<_> = state
                 .profiles
                 .iter()
                 .filter(|p| !Self::is_removed(&state, &p.account_id))
-                .filter_map(|p| rank(p.review_status).map(|r| (r, p.review_requested_at, p)))
+                .filter_map(|p| {
+                    rank(p).map(|r| (r, p.review_requested_at, p.account_id.as_uuid(), p))
+                })
                 .collect();
-            queue.sort_by_key(|(rank, requested_at, _)| (*rank, *requested_at));
+            queue.sort_by_key(|(rank, requested_at, id, _)| (*rank, *requested_at, *id));
             Ok(queue
                 .into_iter()
                 .skip(page.offset() as usize)
                 .take(page.per_page() as usize)
-                .map(|(_, _, p)| p.clone())
+                .map(|(_, _, _, p)| p.clone())
                 .collect())
         }
 
@@ -2048,10 +2053,10 @@ mod tests {
         }
         let admin = staff(&f);
 
-        let queue = f.service.review_queue(&admin, page()).await.unwrap();
+        let queue = f.service.review_queue(&admin, None, page()).await.unwrap();
         let second_page = f
             .service
-            .review_queue(&admin, Page::new(2, 3).unwrap())
+            .review_queue(&admin, None, Page::new(2, 3).unwrap())
             .await
             .unwrap();
 
@@ -2059,6 +2064,41 @@ mod tests {
         assert_eq!(order, vec![ids[3], ids[1], ids[2], ids[0]]);
         let rest: Vec<_> = second_page.iter().map(|p| p.account_id).collect();
         assert_eq!(rest, vec![ids[0]]);
+    }
+
+    #[tokio::test]
+    async fn the_queue_can_be_filtered_to_one_status() {
+        let f = fixture();
+        let at = |minutes| Utc::now() - TimeDelta::minutes(minutes);
+        let mut ids = Vec::new();
+        for (n, status, requested) in [
+            (1, ReviewStatus::Verified, at(30)),
+            (2, ReviewStatus::AwaitingReReview, at(10)),
+            (3, ReviewStatus::Verified, at(60)),
+            (4, ReviewStatus::Suspended, at(20)),
+        ] {
+            let publisher = publisher_in(&f, n, status);
+            let mut profile = f.datastore.profile(&publisher.account.id());
+            profile.review_requested_at = Some(requested);
+            f.datastore.with_profile(&profile);
+            ids.push(publisher.account.id());
+        }
+        let admin = staff(&f);
+
+        let verified = f
+            .service
+            .review_queue(&admin, Some(ReviewStatus::Verified), page())
+            .await
+            .unwrap();
+        let none = f
+            .service
+            .review_queue(&admin, Some(ReviewStatus::Rejected), page())
+            .await
+            .unwrap();
+
+        let order: Vec<_> = verified.iter().map(|p| p.account_id).collect();
+        assert_eq!(order, vec![ids[2], ids[0]]);
+        assert!(none.is_empty());
     }
 
     #[tokio::test]
@@ -2362,7 +2402,7 @@ mod tests {
         let before = f.datastore.profiles();
 
         assert_matches!(
-            f.service.review_queue(&me, page()).await,
+            f.service.review_queue(&me, None, page()).await,
             Err(ReviewQueueError::Forbidden)
         );
         assert_matches!(
@@ -2514,7 +2554,7 @@ mod tests {
         assert_eq!(profile.status_before_suspend, None);
         assert!(profile.review_requested_at.is_some_and(|at| at >= before));
         assert_eq!(f.datastore.profile(&id), profile);
-        let queue = f.service.review_queue(&admin, page()).await.unwrap();
+        let queue = f.service.review_queue(&admin, None, page()).await.unwrap();
         assert_eq!(queue, vec![profile]);
     }
 }

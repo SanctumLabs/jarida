@@ -1204,7 +1204,7 @@ async fn the_review_queue_puts_re_review_first_oldest_first_and_leaves_out_remov
         .unwrap();
 
     let queue = store
-        .list_review_queue(Page::new(1, 10).unwrap())
+        .list_review_queue(None, Page::new(1, 10).unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -1218,10 +1218,100 @@ async fn the_review_queue_puts_re_review_first_oldest_first_and_leaves_out_remov
     );
     assert_eq!(
         store
-            .list_review_queue(Page::new(2, 3).unwrap())
+            .list_review_queue(None, Page::new(2, 3).unwrap())
             .await
             .unwrap(),
         [second_review]
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn the_review_queue_can_be_filtered_to_one_status() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+
+    let (_, mut older) = active_publisher(&store, "a@example.com").await;
+    let (_, mut newer) = active_publisher(&store, "b@example.com").await;
+    let (_, mut waiting) = active_publisher(&store, "c@example.com").await;
+    let (_, first_idle) = active_publisher(&store, "d@example.com").await;
+    let (_, second_idle) = active_publisher(&store, "e@example.com").await;
+    let (removed, mut removed_verified) = active_publisher(&store, "f@example.com").await;
+    for (profile, requested_at) in [
+        (&mut newer, at(10)),
+        (&mut older, at(50)),
+        (&mut removed_verified, at(70)),
+    ] {
+        awaiting_review(&store, profile, requested_at).await;
+        save(
+            &store,
+            profile,
+            Actor::Account(admin.id()),
+            AuditAction::PublisherVerified,
+            |p| p.verify().unwrap(),
+        )
+        .await;
+    }
+    awaiting_review(&store, &mut waiting, at(30)).await;
+    let mut gone = removed.clone();
+    gone.remove();
+    store
+        .remove_account(
+            &gone,
+            &account_event(
+                Actor::Account(admin.id()),
+                AuditAction::AccountRemoved,
+                &gone.id(),
+            ),
+        )
+        .await
+        .unwrap();
+    let page = |number, per_page| Page::new(number, per_page).unwrap();
+
+    // Oldest request first, and a removed Account's Profile is left out.
+    assert_eq!(
+        store
+            .list_review_queue(Some(ReviewStatus::Verified), page(1, 10))
+            .await
+            .unwrap(),
+        [older.clone(), newer.clone()]
+    );
+    assert_eq!(
+        store
+            .list_review_queue(Some(ReviewStatus::Verified), page(2, 1))
+            .await
+            .unwrap(),
+        [newer]
+    );
+    assert_eq!(
+        store
+            .list_review_queue(Some(ReviewStatus::AwaitingReview), page(1, 10))
+            .await
+            .unwrap(),
+        [waiting.clone()]
+    );
+    // Never requested: by Account Id.
+    let mut idle = vec![first_idle, second_idle];
+    idle.sort_by_key(|p| p.account_id.as_uuid());
+    assert_eq!(
+        store
+            .list_review_queue(Some(ReviewStatus::NotSubmitted), page(1, 10))
+            .await
+            .unwrap(),
+        idle
+    );
+    assert!(
+        store
+            .list_review_queue(Some(ReviewStatus::Rejected), page(1, 10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Without a status it is still the queue: only what waits for an Admin.
+    assert_eq!(
+        store.list_review_queue(None, page(1, 10)).await.unwrap(),
+        [waiting]
     );
     assert_no_unmatched_changes(&db.pool()).await;
 }

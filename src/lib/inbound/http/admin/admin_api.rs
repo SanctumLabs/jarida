@@ -1,5 +1,6 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
 use crate::inbound::http::admin::handlers::invite_admin::handler::invite_admin;
@@ -9,6 +10,7 @@ use crate::inbound::http::admin::handlers::remove_account::handler::remove_accou
 use crate::inbound::http::admin::handlers::resend_invite::handler::resend_invite;
 use crate::inbound::http::admin::handlers::revoke_invite::handler::revoke_invite;
 use crate::inbound::http::admin::newsletters::newsletter_routes;
+use crate::inbound::http::admin::publishers::publisher_routes;
 use crate::inbound::http::admin::subscriptions::handlers::lookup_subscription::handler::lookup_subscription;
 use crate::inbound::http::admin::subscriptions::handlers::remove_subscription::handler::remove_subscription;
 use crate::inbound::http::auth::guard::staff_only;
@@ -20,7 +22,7 @@ pub struct AdminApiV1;
 
 impl AdminApiV1 {
     /// Routes for Owners and Admins, for managing Accounts, Newsletters and Subscriptions.
-    /// Handlers extract `web::Data<A>`, `web::Data<N>` and `web::Data<S>`, which [`ApiV1::scope`] registers: this
+    /// Handlers extract `web::Data<A>`, `web::Data<N>`, `web::Data<S>` and `web::Data<P>`, which [`ApiV1::scope`] registers: this
     /// scope is mounted inside it, so it needs no app data of its own.
     ///
     /// The whole scope is guarded: every request is authenticated before routing, and anyone who
@@ -31,6 +33,7 @@ impl AdminApiV1 {
         A: AuthenticationServicePort + AdminServicePort,
         N: NewsletterServicePort,
         S: SubscriptionServicePort,
+        P: PublisherServicePort,
     >() -> impl HttpServiceFactory + 'static {
         scope("admin")
             .wrap(from_fn(staff_only::<A, _>))
@@ -40,6 +43,7 @@ impl AdminApiV1 {
             .route("/accounts/{id}/invite", post().to(resend_invite::<A>))
             .route("/accounts/{id}/invite", delete().to(revoke_invite::<A>))
             .route("/accounts/{id}", delete().to(remove_account::<A>))
+            .service(publisher_routes::<P>())
             .service(
                 newsletter_routes::<N>(scope("/newsletters"))
                     .route(
@@ -117,6 +121,20 @@ mod tests {
                 format!("{newsletters}/{id}/subscriptions/{other}/removal"),
                 Some("{}"),
             ),
+            ("GET", format!("{base}/publishers"), None),
+            ("GET", format!("{base}/publishers/{id}"), None),
+            ("POST", format!("{base}/publishers/{id}/verify"), None),
+            (
+                "POST",
+                format!("{base}/publishers/{id}/reject"),
+                Some(r#"{"reason": "Not enough detail"}"#),
+            ),
+            (
+                "POST",
+                format!("{base}/publishers/{id}/suspend"),
+                Some(r#"{"reason": "Complaints"}"#),
+            ),
+            ("POST", format!("{base}/publishers/{id}/reinstate"), None),
             // A path that names no route is refused too: the guard runs before routing.
             ("GET", format!("{base}/no-such-route"), None),
         ]

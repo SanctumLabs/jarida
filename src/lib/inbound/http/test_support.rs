@@ -653,6 +653,12 @@ impl NewsletterServicePort for StubNewsletterService {
         if self.hidden_from(caller, id) {
             return Err(UpdateNewsletterError::NotFound);
         }
+        if caller
+            .publisher
+            .is_some_and(|standing| !standing.review_status.may_write())
+        {
+            return Err(UpdateNewsletterError::Forbidden);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(UpdateNewsletterError::Forbidden),
@@ -1267,6 +1273,7 @@ macro_rules! unimplemented_publisher_review_operations {
         async fn review_queue(
             &self,
             _: &AuthenticatedAccount,
+            _: Option<crate::domain::access::values::ReviewStatus>,
             _: Page,
         ) -> Result<
             Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
@@ -1408,7 +1415,9 @@ pub(crate) enum PublisherOutcome {
     Expired,
     /// `update_profile`: other writes kept storing the Profile.
     Conflict,
-    /// `request_review`: the Review Status does not allow it.
+    /// The review operations: no such Publisher.
+    NotFound,
+    /// `request_review` and the review operations: the Review Status does not allow it.
     WrongStatus,
     /// `request_review`: these fields are missing.
     Missing(Vec<&'static str>),
@@ -1426,16 +1435,29 @@ pub(crate) enum PublisherOutcome {
 pub(crate) struct StubPublisherService {
     pub outcome: PublisherOutcome,
     pub profile: crate::domain::access::entities::publisher_profile::PublisherProfile,
+    /// What `review_queue` lists, in this order: the stub does not sort or filter.
+    pub queue: Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
+    /// What `get_publisher` shows.
+    pub detail: crate::domain::access::ports::dto::publisher::PublisherDetail,
     pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl StubPublisherService {
     pub fn new(outcome: PublisherOutcome) -> Self {
         use crate::domain::access::entities::publisher_profile::PublisherProfile;
+        use crate::domain::access::ports::dto::publisher::PublisherDetail;
         use crate::domain::access::values::DisplayName;
+        let profile = PublisherProfile::new(AccountId::new(), DisplayName::new("Ada").unwrap());
         Self {
             outcome,
-            profile: PublisherProfile::new(AccountId::new(), DisplayName::new("Ada").unwrap()),
+            detail: PublisherDetail {
+                profile: profile.clone(),
+                email: EmailAddress::new("ada@example.com").unwrap(),
+                created_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+                newsletters: Vec::new(),
+            },
+            queue: Vec::new(),
+            profile,
             calls: Default::default(),
         }
     }
@@ -1446,6 +1468,29 @@ impl StubPublisherService {
 
     fn record(&self, call: String) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    /// A review operation's answer: the Profile in `now`, or the `outcome`'s refusal.
+    fn reviewed(
+        &self,
+        operation: &str,
+        now: crate::domain::access::values::ReviewStatus,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ReviewError;
+        match self.outcome {
+            PublisherOutcome::Succeeds => {
+                let mut profile = self.profile.clone();
+                profile.review_status = now;
+                Ok(profile)
+            }
+            PublisherOutcome::Forbidden => Err(ReviewError::Forbidden),
+            PublisherOutcome::NotFound => Err(ReviewError::NotFound),
+            PublisherOutcome::WrongStatus => Err(ReviewError::WrongStatus),
+            _ => Err(self.unexpected(operation).into()),
+        }
     }
 
     fn unexpected(&self, operation: &str) -> anyhow::Error {
@@ -1557,7 +1602,108 @@ impl crate::domain::access::ports::publisher_service::PublisherServicePort
         }
     }
 
-    unimplemented_publisher_review_operations!();
+    async fn review_queue(
+        &self,
+        _: &AuthenticatedAccount,
+        status: Option<crate::domain::access::values::ReviewStatus>,
+        page: Page,
+    ) -> Result<
+        Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
+        crate::domain::access::ports::dto::publisher::ReviewQueueError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ReviewQueueError;
+        self.record(format!(
+            "review_queue {:?} {} {}",
+            status.map(|s| s.as_str()),
+            page.number(),
+            page.per_page()
+        ));
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(self.queue.clone()),
+            PublisherOutcome::Forbidden => Err(ReviewQueueError::Forbidden),
+            _ => Err(self.unexpected("review_queue").into()),
+        }
+    }
+
+    async fn get_publisher(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<
+        crate::domain::access::ports::dto::publisher::PublisherDetail,
+        crate::domain::access::ports::dto::publisher::GetPublisherError,
+    > {
+        use crate::domain::access::ports::dto::publisher::GetPublisherError;
+        self.record(format!("get_publisher {}", id.as_uuid()));
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(self.detail.clone()),
+            PublisherOutcome::Forbidden => Err(GetPublisherError::Forbidden),
+            PublisherOutcome::NotFound => Err(GetPublisherError::NotFound),
+            _ => Err(self.unexpected("get_publisher").into()),
+        }
+    }
+
+    async fn verify(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("verify {}", id.as_uuid()));
+        self.reviewed(
+            "verify",
+            crate::domain::access::values::ReviewStatus::Verified,
+        )
+    }
+
+    async fn reject(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &crate::domain::access::values::Reason,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("reject {} {}", id.as_uuid(), reason.as_ref()));
+        self.reviewed(
+            "reject",
+            crate::domain::access::values::ReviewStatus::Rejected,
+        )
+    }
+
+    async fn suspend(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &crate::domain::access::values::Reason,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("suspend {} {}", id.as_uuid(), reason.as_ref()));
+        self.reviewed(
+            "suspend",
+            crate::domain::access::values::ReviewStatus::Suspended,
+        )
+    }
+
+    async fn reinstate(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("reinstate {}", id.as_uuid()));
+        self.reviewed(
+            "reinstate",
+            crate::domain::access::values::ReviewStatus::Verified,
+        )
+    }
 }
 
 /// What a request to `/api/v1` answered: the status, the headers and the body as JSON (`Null`

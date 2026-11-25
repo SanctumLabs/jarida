@@ -4,7 +4,7 @@ use crate::domain::access::ports::dto::publisher::{
     GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ResendVerificationError,
     ReviewError, ReviewQueueError, SignUp, SignUpError, VerifyEmailError,
 };
-use crate::domain::access::values::{Password, Reason, VerificationToken};
+use crate::domain::access::values::{Password, Reason, ReviewStatus, VerificationToken};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
@@ -94,7 +94,8 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<PublisherProfile, RequestReviewError>> + Send;
 
     /// The Profiles waiting for an Admin: awaiting re-review first, then awaiting review, each
-    /// oldest request first.
+    /// oldest request first. With a `status`, the Profiles in that Review Status instead, oldest
+    /// request first and then by Account Id. Removed Accounts are left out either way.
     ///
     /// # Errors
     ///
@@ -102,6 +103,7 @@ pub trait PublisherServicePort: Send + Sync + Clone + 'static {
     fn review_queue(
         &self,
         caller: &AuthenticatedAccount,
+        status: Option<ReviewStatus>,
         page: Page,
     ) -> impl Future<Output = Result<Vec<PublisherProfile>, ReviewQueueError>> + Send;
 

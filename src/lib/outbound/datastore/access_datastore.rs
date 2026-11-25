@@ -1536,7 +1536,13 @@ impl AccessDatastorePort for AccessDatastore {
     }
 
     #[tracing::instrument(name = "List the publisher review queue in the database", skip_all)]
-    async fn list_review_queue(&self, page: Page) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+    async fn list_review_queue(
+        &self,
+        status: Option<ReviewStatus>,
+        page: Page,
+    ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+        // With no status: waiting for an Admin, re-reviews first. With one, that status alone, so
+        // the first sort key is the same for every row and the rest orders them.
         sqlx::query_as!(
             ProfileRow,
             r#"SELECT p.account_id, p.display_name, p.legal_name, p.organisation, p.website,
@@ -1544,10 +1550,15 @@ impl AccessDatastorePort for AccessDatastore {
                 p.re_review_pending, p.review_requested_at, p.version
             FROM publisher_profiles p
             JOIN accounts a ON a.id = p.account_id
-            WHERE p.review_status IN ('awaiting_re_review', 'awaiting_review')
-              AND a.status <> 'removed'
+            WHERE a.status <> 'removed'
+              AND CASE
+                    WHEN $1::text IS NULL
+                        THEN p.review_status IN ('awaiting_re_review', 'awaiting_review')
+                    ELSE p.review_status = $1
+                  END
             ORDER BY p.review_status = 'awaiting_review', p.review_requested_at, p.account_id
-            LIMIT $1 OFFSET $2"#,
+            LIMIT $2 OFFSET $3"#,
+            status.map(|s| s.as_str()),
             i64::from(page.per_page()),
             i64::try_from(page.offset()).context("the page offset is too large")?,
         )

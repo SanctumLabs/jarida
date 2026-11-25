@@ -1284,6 +1284,7 @@ mod tests {
 
         async fn list_review_queue(
             &self,
+            _status: Option<ReviewStatus>,
             _page: Page,
         ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
             Err(anyhow::anyhow!(

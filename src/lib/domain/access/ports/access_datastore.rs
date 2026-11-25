@@ -3,7 +3,7 @@ use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, InviteToken, PasswordHash, RefreshToken, VerificationToken,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
 };
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -451,9 +451,12 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Option<PublisherDetail>, anyhow::Error>> + Send;
 
     /// The `page` of Profiles awaiting re-review, then those awaiting review, each by
-    /// `review_requested_at`, oldest first. Profiles of Removed Accounts are left out.
+    /// `review_requested_at`, oldest first. With a `status`, the `page` of Profiles in that
+    /// Review Status instead, by `review_requested_at` (oldest first, never requested last) and
+    /// then Account Id. Profiles of Removed Accounts are left out.
     fn list_review_queue(
         &self,
+        status: Option<ReviewStatus>,
         page: Page,
     ) -> impl Future<Output = Result<Vec<PublisherProfile>, anyhow::Error>> + Send;
 

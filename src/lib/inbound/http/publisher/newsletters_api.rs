@@ -119,6 +119,39 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn a_suspended_publishers_token_cannot_write() {
+        let publisher = StubAccessService::publisher(ReviewStatus::Suspended);
+        let theirs = owned_fixture(
+            "Mine",
+            NewsletterStatus::Published,
+            publisher.caller.account.id(),
+        );
+        let id = theirs.id().as_uuid().to_string();
+        let service = StubNewsletterService::new(vec![theirs]);
+
+        let answer = send_newsletters_as(
+            &service,
+            &publisher,
+            request(
+                "PATCH",
+                &format!("{BASE}/{id}"),
+                Some(r#"{"name": "Renamed"}"#),
+            ),
+        )
+        .await;
+
+        assert_eq!(answer.status, 403, "{}", answer.body);
+        // They can still read.
+        let got = send_newsletters_as(
+            &service,
+            &publisher,
+            request("GET", &format!("{BASE}/{id}"), None),
+        )
+        .await;
+        assert_eq!(got.status, 200, "{}", got.body);
+    }
+
+    #[actix_web::test]
     async fn a_publisher_who_may_not_publish_is_told_to_get_verified() {
         let publisher = StubAccessService::publisher(ReviewStatus::NotSubmitted);
         let service = StubNewsletterService::admin(NewsletterOutcome::Forbidden, Vec::new());

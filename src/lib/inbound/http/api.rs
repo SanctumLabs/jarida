@@ -38,7 +38,7 @@ impl ApiV1 {
             .service(newsletters_api::NewslettersApiV1::routes::<S, N>())
             .service(subscriptions_api::SubscriptionsApiV1::routes::<S>())
             .service(auth_api::AuthApiV1::routes::<A>())
-            .service(admin_api::AdminApiV1::routes::<A, N, S>())
+            .service(admin_api::AdminApiV1::routes::<A, N, S, P>())
             .service(publishers_api::PublishersApiV1::routes::<P>())
             .service(publisher_api::PublisherApiV1::routes::<A, N, P>())
     }
