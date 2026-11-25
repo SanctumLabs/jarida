@@ -557,8 +557,8 @@ mod tests {
     use crate::domain::access::entities::publisher_profile::PublisherProfile;
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-        InsertPublisherError, RemoveAccountStoreError, RotateOutcome, SaveInviteError,
-        StartSessionError, StoredRefreshToken, StoredVerification,
+        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
+        SaveInviteError, StartSessionError, StoredRefreshToken, StoredVerification,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -1183,11 +1183,13 @@ mod tests {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
 
-        async fn count_verification_requests(
+        async fn record_verification_request(
             &self,
             _email: &EmailAddress,
-            _since: DateTime<Utc>,
-        ) -> Result<usize, anyhow::Error> {
+            _now: DateTime<Utc>,
+            _period_start: DateTime<Utc>,
+            _max: usize,
+        ) -> Result<RequestOutcome, anyhow::Error> {
             Err(anyhow::anyhow!(
                 "publishers are tested in publisher_service"
             ))
@@ -1198,6 +1200,7 @@ mod tests {
             _id: &AccountId,
             _token: &VerificationToken,
             _expires_at: DateTime<Utc>,
+            _event: &AuditEvent,
         ) -> Result<(), anyhow::Error> {
             Err(anyhow::anyhow!(
                 "publishers are tested in publisher_service"

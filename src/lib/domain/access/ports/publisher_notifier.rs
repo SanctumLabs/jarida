@@ -8,6 +8,10 @@ use crate::domain::shared::values::email::EmailAddress;
 /// implementation details or underlying technology of any external code.
 ///
 /// Every method fails with any failure to hand the message over for delivery.
+///
+/// Implementations MUST hand the message off and return without awaiting its delivery (for
+/// example by spawning the send). Sign-up and resend call these only for some addresses, so a
+/// slow send would let a caller tell by the response time which addresses have an Account.
 pub trait PublisherNotifierPort: Send + Sync + Clone + 'static {
     /// Send `email` the link that verifies their Email Address by presenting `token`.
     fn send_verification(

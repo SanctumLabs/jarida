@@ -6,7 +6,7 @@ how someone signs up as a Publisher and proves they own their Email Address.
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
-    AccessDatastorePort, ConsumeVerificationError, InsertPublisherError,
+    AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
 };
 use crate::domain::access::ports::dto::publisher::{
     ResendVerificationError, SignUp, SignUpError, VerifyEmailError,
@@ -59,14 +59,18 @@ where
         }
     }
 
-    /// Whether `email` already made as many verification requests as the limit allows.
-    async fn over_limit(&self, email: &EmailAddress) -> Result<bool, anyhow::Error> {
-        let since = self.request_limit.period_start(&Utc::now());
-        let made = self
-            .datastore
-            .count_verification_requests(email, since)
-            .await?;
-        Ok(self.request_limit.is_reached(made))
+    /// Record a verification request for `email`, and say whether it is within the limit. Every
+    /// request counts, whether or not the address has an Account.
+    async fn record_request(&self, email: &EmailAddress) -> Result<RequestOutcome, anyhow::Error> {
+        let now = Utc::now();
+        self.datastore
+            .record_verification_request(
+                email,
+                now,
+                self.request_limit.period_start(&now),
+                self.request_limit.requests(),
+            )
+            .await
     }
 
     /// Whether the Account is a Publisher still waiting to verify its Email Address.
@@ -81,14 +85,20 @@ where
     async fn renew_and_send(&self, account: &Account) -> Result<(), anyhow::Error> {
         let token = VerificationToken::generate();
         let expires_at = self.verification_expiry.expires_at(&Utc::now());
+        let event = AuditEvent::now(
+            Actor::Account(account.id()),
+            AuditAction::PublisherVerificationResent,
+            Resource::account(&account.id()),
+        );
         self.datastore
-            .replace_verification_token(&account.id(), &token, expires_at)
+            .replace_verification_token(&account.id(), &token, expires_at, &event)
             .await?;
         self.send_verification(account.email(), &token).await;
         Ok(())
     }
 
     async fn send_verification(&self, email: &EmailAddress, token: &VerificationToken) {
+        // The notifier returns without awaiting delivery, so this costs the same as no send.
         if let Err(e) = self.notifier.send_verification(email, token).await {
             tracing::error!(error = ?e, "failed to send a verification email");
         }
@@ -106,7 +116,7 @@ where
         // Hash whichever the outcome, so the time taken does not reveal whether the address has
         // an Account.
         let hash = self.hasher.hash(&req.password).await?;
-        let limited = self.over_limit(&req.email).await?;
+        let limited = self.record_request(&req.email).await? == RequestOutcome::Limited;
 
         let Some(existing) = self.datastore.find_account_by_email(&req.email).await? else {
             // The limit applies only to sending: a new address always gets its Account, even
@@ -145,7 +155,12 @@ where
         }
         if Self::is_unverified_publisher(&existing) {
             self.renew_and_send(&existing).await?;
-        } else if let Err(e) = self.notifier.send_already_registered(&req.email).await {
+        } else if let Err(e) = self
+            // The notifier returns without awaiting delivery, so this costs the same as no send.
+            .notifier
+            .send_already_registered(&req.email)
+            .await
+        {
             tracing::error!(error = ?e, "failed to send an already registered email");
         }
         Ok(())
@@ -182,7 +197,7 @@ where
         &self,
         email: &EmailAddress,
     ) -> Result<(), ResendVerificationError> {
-        let limited = self.over_limit(email).await?;
+        let limited = self.record_request(email).await? == RequestOutcome::Limited;
         let account = self.datastore.find_account_by_email(email).await?;
         if let Some(account) = account.filter(Self::is_unverified_publisher)
             && !limited
@@ -201,8 +216,8 @@ mod tests {
     use crate::domain::access::entities::publisher_profile::PublisherProfile;
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-        InsertPublisherError, RemoveAccountStoreError, RotateOutcome, SaveInviteError,
-        StartSessionError, StoredRefreshToken, StoredVerification,
+        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
+        SaveInviteError, StartSessionError, StoredRefreshToken, StoredVerification,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -232,7 +247,6 @@ mod tests {
     struct StoredVerificationToken {
         account_id: AccountId,
         token: VerificationToken,
-        issued_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         used: bool,
         replaced: bool,
@@ -246,6 +260,7 @@ mod tests {
         tokens: Vec<StoredVerificationToken>,
         attempts: Vec<(EmailAddress, DateTime<Utc>, bool)>,
         audit: Vec<AuditEvent>,
+        requests: Vec<(EmailAddress, DateTime<Utc>)>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -493,7 +508,6 @@ mod tests {
             state.tokens.push(StoredVerificationToken {
                 account_id: account.id(),
                 token: token.clone(),
-                issued_at: Utc::now(),
                 expires_at,
                 used: false,
                 replaced: false,
@@ -548,23 +562,24 @@ mod tests {
             Ok(())
         }
 
-        async fn count_verification_requests(
+        async fn record_verification_request(
             &self,
             email: &EmailAddress,
-            since: DateTime<Utc>,
-        ) -> Result<usize, anyhow::Error> {
-            let state = self.state.lock().unwrap();
-            Ok(state
-                .tokens
+            now: DateTime<Utc>,
+            period_start: DateTime<Utc>,
+            max: usize,
+        ) -> Result<RequestOutcome, anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            let made = state
+                .requests
                 .iter()
-                .filter(|t| t.issued_at > since)
-                .filter(|t| {
-                    state
-                        .accounts
-                        .iter()
-                        .any(|a| a.id() == t.account_id && same_email(a.email(), email))
-                })
-                .count())
+                .filter(|(e, at)| same_email(e, email) && *at > period_start)
+                .count();
+            if made >= max {
+                return Ok(RequestOutcome::Limited);
+            }
+            state.requests.push((email.clone(), now));
+            Ok(RequestOutcome::Allowed)
         }
 
         async fn replace_verification_token(
@@ -572,15 +587,23 @@ mod tests {
             id: &AccountId,
             token: &VerificationToken,
             expires_at: DateTime<Utc>,
+            event: &AuditEvent,
         ) -> Result<(), anyhow::Error> {
             let mut state = self.state.lock().unwrap();
+            let unverified = state
+                .accounts
+                .iter()
+                .any(|a| a.id() == *id && a.status() == AccountStatus::Unverified);
+            if !unverified {
+                return Ok(());
+            }
+            state.audit.push(event.clone());
             for old in state.tokens.iter_mut().filter(|t| t.account_id == *id) {
                 old.replaced = true;
             }
             state.tokens.push(StoredVerificationToken {
                 account_id: *id,
                 token: token.clone(),
-                issued_at: Utc::now(),
                 expires_at,
                 used: false,
                 replaced: false,
@@ -829,13 +852,156 @@ mod tests {
 
     #[tokio::test]
     async fn sign_up_hashes_the_password_whichever_the_outcome() {
+        for case in ["new", "unverified", "owner", "removed", "over the limit"] {
+            let f = fixture();
+            match case {
+                "unverified" => {
+                    f.datastore
+                        .with_account(&Account::unverified_publisher(email()), "x");
+                }
+                "owner" => f.datastore.with_account(&Account::owner(email()), "x"),
+                "removed" => {
+                    let mut account = Account::owner(email());
+                    account.remove();
+                    f.datastore.with_account(&account, "x");
+                }
+                "over the limit" => {
+                    for _ in 0..3 {
+                        f.service.resend_verification(&email()).await.unwrap();
+                    }
+                }
+                _ => {}
+            }
+            let before = f.hasher.hashed.load(Ordering::SeqCst);
+
+            f.service.sign_up(&sign_up_request()).await.unwrap();
+
+            assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), before + 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limit_covers_sign_ups_against_an_active_address() {
         let f = fixture();
         f.datastore
             .with_account(&Account::owner(email()), "another password!");
 
-        f.service.sign_up(&sign_up_request()).await.unwrap();
+        for _ in 0..4 {
+            assert_ok!(f.service.sign_up(&sign_up_request()).await);
+        }
 
-        assert_eq!(f.hasher.hashed.load(Ordering::SeqCst), 1);
+        assert_eq!(f.notifier.sent(), vec![Sent::AlreadyRegistered(email()); 3]);
+    }
+
+    #[tokio::test]
+    async fn the_limit_covers_removed_addresses() {
+        let f = fixture();
+        let mut account = Account::owner(email());
+        account.remove();
+        f.datastore.with_account(&account, "another password!");
+
+        for _ in 0..4 {
+            assert_ok!(f.service.sign_up(&sign_up_request()).await);
+        }
+
+        assert_eq!(f.notifier.sent().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_unverified_address_over_the_limit_gets_nothing() {
+        let f = fixture();
+        f.datastore
+            .with_account(&Account::unverified_publisher(email()), "x");
+        for _ in 0..3 {
+            f.service.sign_up(&sign_up_request()).await.unwrap();
+        }
+        let sent = f.notifier.sent().len();
+        let tokens = f.datastore.token_count();
+
+        assert_ok!(f.service.sign_up(&sign_up_request()).await);
+        assert_ok!(f.service.resend_verification(&email()).await);
+
+        assert_eq!(f.notifier.sent().len(), sent);
+        assert_eq!(f.datastore.token_count(), tokens);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_over_the_limit_still_gets_its_account_but_no_email() {
+        let f = fixture();
+        for _ in 0..3 {
+            f.service.resend_verification(&email()).await.unwrap();
+        }
+
+        assert_ok!(f.service.sign_up(&sign_up_request()).await);
+
+        assert_eq!(f.datastore.accounts().len(), 1);
+        assert!(f.notifier.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn limits_are_per_address_and_ignore_letter_case() {
+        let f = fixture();
+        for _ in 0..3 {
+            f.service.resend_verification(&email()).await.unwrap();
+        }
+        let shouting = EmailAddress::new("GRACE@example.com").unwrap();
+        let other = EmailAddress::new("alan@example.com").unwrap();
+        let now = Utc::now();
+        let since = now - TimeDelta::minutes(60);
+
+        let limited = f
+            .datastore
+            .record_verification_request(&shouting, now, since, 3)
+            .await
+            .unwrap();
+        let allowed = f
+            .datastore
+            .record_verification_request(&other, now, since, 3)
+            .await
+            .unwrap();
+
+        assert_eq!(limited, RequestOutcome::Limited);
+        assert_eq!(allowed, RequestOutcome::Allowed);
+    }
+
+    #[tokio::test]
+    async fn a_resend_is_audited_with_the_account_as_actor() {
+        let f = signed_up().await;
+
+        f.service.resend_verification(&email()).await.unwrap();
+
+        let audit = f.datastore.audit();
+        let last = audit.last().unwrap();
+        assert_eq!(last.action(), AuditAction::PublisherVerificationResent);
+        assert_eq!(
+            last.actor(),
+            &Actor::Account(f.datastore.accounts()[0].id())
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_a_token_does_nothing_unless_the_account_is_unverified() {
+        let f = fixture();
+        let owner = Account::owner(email());
+        f.datastore.with_account(&owner, "another password!");
+        let event = AuditEvent::now(
+            Actor::Account(owner.id()),
+            AuditAction::PublisherVerificationResent,
+            crate::domain::audit::Resource::account(&owner.id()),
+        );
+
+        f.datastore
+            .replace_verification_token(
+                &owner.id(),
+                &VerificationToken::generate(),
+                Utc::now() + TimeDelta::hours(1),
+                &event,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(f.datastore.token_count(), 0);
+        assert!(f.datastore.audit().is_empty());
     }
 
     #[tokio::test]

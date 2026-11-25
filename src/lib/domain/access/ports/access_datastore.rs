@@ -36,6 +36,15 @@ pub struct StoredVerification {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Whether a verification request is within the rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// It was recorded, and may be acted on.
+    Allowed,
+    /// The address is over the limit; nothing was recorded.
+    Limited,
+}
+
 #[derive(Debug, Error)]
 pub enum InsertPublisherError {
     /// Another Account has the Email Address: a concurrent sign-up stored its own Account first.
@@ -345,21 +354,30 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), ConsumeVerificationError>> + Send;
 
-    /// How many verification requests, sign-ups and resends alike, the Email Address (matched
-    /// regardless of letter case, as in [Self::find_account_by_email]) made since `since` that
-    /// issued a Verification Token.
-    fn count_verification_requests(
+    /// Record a verification request, a sign-up or a resend, for the Email Address (matched
+    /// regardless of letter case, as in [Self::find_account_by_email]) at `now`, if the address
+    /// made fewer than `max` recorded requests since `period_start`; otherwise record nothing.
+    ///
+    /// Every request counts, whatever the state of the address's Account, or whether it has
+    /// one. MUST be atomic: counting and recording happen in one step, serialised per address,
+    /// so concurrent requests cannot burst past `max`. Requests before `period_start` may be
+    /// forgotten. This is a rate-limit log, not an audit trail: it gets no [AuditEvent].
+    fn record_verification_request(
         &self,
         email: &EmailAddress,
-        since: DateTime<Utc>,
-    ) -> impl Future<Output = Result<usize, anyhow::Error>> + Send;
+        now: DateTime<Utc>,
+        period_start: DateTime<Utc>,
+        max: usize,
+    ) -> impl Future<Output = Result<RequestOutcome, anyhow::Error>> + Send;
 
     /// Replace the Unverified Account's usable Verification Tokens with `token`, expiring at
-    /// `expires_at`. MUST do nothing if the Account is no longer Unverified.
+    /// `expires_at`, and store `event`, in one transaction. MUST do nothing, and store no event,
+    /// if the Account is no longer Unverified.
     fn replace_verification_token(
         &self,
         id: &AccountId,
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
+        event: &AuditEvent,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 }

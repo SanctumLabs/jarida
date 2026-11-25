@@ -3,7 +3,7 @@ use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-    InsertPublisherError, RemoveAccountStoreError, RotateOutcome, SaveInviteError,
+    InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome, SaveInviteError,
     StartSessionError, StoredRefreshToken, StoredVerification,
 };
 use crate::domain::access::values::{
@@ -906,11 +906,13 @@ impl AccessDatastorePort for AccessDatastore {
         Err(anyhow!("implemented in Task 6").into())
     }
 
-    async fn count_verification_requests(
+    async fn record_verification_request(
         &self,
         _email: &EmailAddress,
-        _since: DateTime<Utc>,
-    ) -> Result<usize, anyhow::Error> {
+        _now: DateTime<Utc>,
+        _period_start: DateTime<Utc>,
+        _max: usize,
+    ) -> Result<RequestOutcome, anyhow::Error> {
         Err(anyhow!("implemented in Task 6"))
     }
 
@@ -919,6 +921,7 @@ impl AccessDatastorePort for AccessDatastore {
         _id: &AccountId,
         _token: &VerificationToken,
         _expires_at: DateTime<Utc>,
+        _event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
         Err(anyhow!("implemented in Task 6"))
     }

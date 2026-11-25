@@ -41,6 +41,7 @@ pub enum AuditAction {
     PublisherRejected,
     PublisherSuspended,
     PublisherReinstated,
+    PublisherVerificationResent,
     NewsletterUnpublished,
 }
 
@@ -78,6 +79,7 @@ impl AuditAction {
             AuditAction::PublisherRejected => "publisher.rejected",
             AuditAction::PublisherSuspended => "publisher.suspended",
             AuditAction::PublisherReinstated => "publisher.reinstated",
+            AuditAction::PublisherVerificationResent => "publisher.verification_resent",
             AuditAction::NewsletterUnpublished => "newsletter.unpublished",
         }
     }
@@ -252,6 +254,10 @@ mod tests {
             (AuditAction::PublisherRejected, "publisher.rejected"),
             (AuditAction::PublisherSuspended, "publisher.suspended"),
             (AuditAction::PublisherReinstated, "publisher.reinstated"),
+            (
+                AuditAction::PublisherVerificationResent,
+                "publisher.verification_resent",
+            ),
             (AuditAction::NewsletterUnpublished, "newsletter.unpublished"),
         ];
         for (action, name) in expected {

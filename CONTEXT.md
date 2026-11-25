@@ -218,6 +218,10 @@ _Avoid_: activation code, verification link (the link only carries the token), C
 How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email, and the caller is told nothing different. A new address still gets its Account.
 _Avoid_: resend limit
 
+**Review Reason**:
+The text an Admin gives when rejecting or suspending a Publisher, required and at most 1000 characters. It is mailed to the Publisher and kept in the Audit Event. In code, `Reason`.
+_Avoid_: Removal Reason (that is for ending a Subscription), note, comment
+
 **Credential**:
 How an Account proves who it is. Only the password kind exists now; OAuth is a later kind.
 _Avoid_: login, auth

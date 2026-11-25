@@ -1,6 +1,8 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use thiserror::Error;
 
+const MAX_PERIOD_MINUTES: u32 = 1440;
+
 /// How many verification requests (sign-ups and resends alike) an Email Address can make within a
 /// rolling period, so nobody can flood an address by signing up or asking for a resend over and
 /// over.
@@ -17,6 +19,9 @@ pub enum VerificationRequestLimitError {
 
     #[error("verification request period must be at least one minute")]
     EmptyPeriod,
+
+    #[error("verification request period must be at most 1440 minutes")]
+    PeriodTooLong,
 }
 
 impl VerificationRequestLimit {
@@ -26,6 +31,9 @@ impl VerificationRequestLimit {
         }
         if period_minutes == 0 {
             return Err(VerificationRequestLimitError::EmptyPeriod);
+        }
+        if period_minutes > MAX_PERIOD_MINUTES {
+            return Err(VerificationRequestLimitError::PeriodTooLong);
         }
         Ok(Self {
             requests: requests as usize,
@@ -38,9 +46,9 @@ impl VerificationRequestLimit {
         *now - self.period
     }
 
-    /// Whether an address that made `made` requests in the period may not make another.
-    pub fn is_reached(&self, made: usize) -> bool {
-        made >= self.requests
+    /// How many requests an address may make within the period.
+    pub fn requests(&self) -> usize {
+        self.requests
     }
 }
 
@@ -63,11 +71,17 @@ mod tests {
     }
 
     #[test]
-    fn the_fourth_request_in_a_period_of_three_is_refused() {
-        let limit = VerificationRequestLimit::new(3, 60).unwrap();
-        assert!(!limit.is_reached(2));
-        assert!(limit.is_reached(3));
-        assert!(limit.is_reached(4));
+    fn the_period_is_at_most_a_day() {
+        assert!(VerificationRequestLimit::new(3, 1440).is_ok());
+        assert_err_eq!(
+            VerificationRequestLimit::new(3, 1441),
+            VerificationRequestLimitError::PeriodTooLong
+        );
+    }
+
+    #[test]
+    fn it_allows_the_requests_it_was_given() {
+        assert_eq!(VerificationRequestLimit::new(3, 60).unwrap().requests(), 3);
     }
 
     #[test]
