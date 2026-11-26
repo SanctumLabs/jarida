@@ -470,6 +470,14 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         max: usize,
     ) -> impl Future<Output = Result<RequestOutcome, anyhow::Error>> + Send;
 
+    /// Delete every recorded verification request from strictly before `before`, and say how
+    /// many were deleted. Requests that old no longer count towards any limit, and keeping them
+    /// would let the log grow without bound.
+    fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> impl Future<Output = Result<u64, anyhow::Error>> + Send;
+
     /// Replace the Unverified Account's usable Verification Tokens with `token`, expiring at
     /// `expires_at`, and store `event`, in one transaction. MUST do nothing, and store no event,
     /// if the Account is no longer Unverified.

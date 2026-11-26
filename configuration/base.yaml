@@ -91,6 +91,13 @@ publishers:
   # An unreviewed Publisher (not_submitted, awaiting_review or rejected) may own at most this many
   # Newsletters that are not Permanently Deleted. At least 1.
   max_unreviewed_newsletters: 3
+  # At most this many sign-ups and resends per client IP in any window of this length, across
+  # all addresses. Counted in memory, so per server instance.
+  sign_up_requests_per_ip: 10
+  sign_up_ip_period_minutes: 60
+  # Read the client IP from the right-most hop of Forwarded or X-Forwarded-For instead of the
+  # TCP peer. Only behind a reverse proxy that sets that header.
+  trust_forwarded_for: false
   # `verification_url` has no default: the page a verification link opens, with the token
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_PUBLISHERS__VERIFICATION_URL.

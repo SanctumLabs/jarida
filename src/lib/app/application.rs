@@ -1,5 +1,8 @@
 use crate::app::config::email_settings::EmailProvider;
 use crate::app::config::settings::Settings;
+use crate::domain::access::ports::access_datastore::AccessDatastorePort;
+use crate::domain::access::ports::password_hasher::PasswordHasherPort;
+use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
@@ -10,6 +13,7 @@ use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
+use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
@@ -69,6 +73,39 @@ impl Application {
         self.server.await
     }
 }
+
+/// How often the verification requests that no longer count towards any limit are deleted.
+const FORGET_VERIFICATION_REQUESTS_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Starts the background task that deletes, every [`FORGET_VERIFICATION_REQUESTS_EVERY`] and
+/// once at startup, the verification requests from before the limit's period, so the request
+/// log stays bounded. It runs for the life of the runtime; a failed run is logged and the next
+/// one tries again.
+fn forget_old_verification_requests<D, H, N>(publishers: web::Data<PublisherService<D, H, N>>)
+where
+    D: AccessDatastorePort,
+    H: PasswordHasherPort,
+    N: PublisherNotifierPort,
+{
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(FORGET_VERIFICATION_REQUESTS_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            every.tick().await;
+            match publishers
+                .forget_old_verification_requests(chrono::Utc::now())
+                .await
+            {
+                Ok(forgotten) => tracing::debug!(forgotten, "forgot old verification requests"),
+                Err(e) => tracing::warn!(error = ?e, "could not forget old verification requests"),
+            }
+        }
+    });
+}
+
+/// How many client IPs the per-IP sign-up limit tracks at once. A window is a few dozen bytes, so
+/// this bounds its memory to a few megabytes; past it, new clients are refused until windows end.
+const MAX_SIGN_UP_CLIENTS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(100_000).unwrap();
 
 /// Configures and starts the [`HttpServer`].
 ///
@@ -142,6 +179,21 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
             .map_err(std::io::Error::other)?,
     ));
 
+    // The verification request log only matters over the limit's period; forget the rest.
+    forget_old_verification_requests(publisher_service.clone());
+
+    // One per-IP limit for every worker, shared by sign-up and resend.
+    let (sign_up_requests_per_ip, sign_up_ip_period) = configuration
+        .publishers
+        .sign_up_ip_limit()
+        .map_err(std::io::Error::other)?;
+    let sign_up_ip_limit = web::Data::new(SignUpIpLimit::new(
+        sign_up_requests_per_ip,
+        sign_up_ip_period,
+        MAX_SIGN_UP_CLIENTS,
+        configuration.publishers.trust_forwarded_for,
+    ));
+
     // let openapi = ApiDoc::openapi();
 
     let server = HttpServer::new(move || {
@@ -158,6 +210,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
                 newsletter_service.clone(),
                 publisher_service.clone(),
                 pending_sign_ups.clone(),
+                sign_up_ip_limit.clone(),
             ))
             .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")

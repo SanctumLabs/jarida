@@ -837,6 +837,46 @@ async fn a_takeover_waiting_on_a_resend_is_refused() {
 }
 
 #[tokio::test]
+async fn old_verification_requests_are_deleted_and_recent_ones_kept() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let now = Utc::now();
+    for (raw_email, minutes_ago) in [
+        ("ada@example.com", 120),
+        ("grace@example.com", 61),
+        ("ada@example.com", 59),
+        ("grace@example.com", 0),
+    ] {
+        store
+            .record_verification_request(
+                &email(raw_email),
+                now - TimeDelta::minutes(minutes_ago),
+                now - TimeDelta::days(1),
+                100,
+            )
+            .await
+            .unwrap();
+    }
+
+    let deleted = store
+        .delete_verification_requests_before(now - TimeDelta::minutes(60))
+        .await
+        .unwrap();
+
+    assert_eq!(deleted, 2);
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM verification_requests").await,
+        2
+    );
+    let oldest: DateTime<Utc> =
+        sqlx::query_scalar("SELECT min(requested_at) FROM verification_requests")
+            .fetch_one(&db.pool())
+            .await
+            .unwrap();
+    assert!(oldest >= now - TimeDelta::minutes(60), "{oldest}");
+}
+
+#[tokio::test]
 async fn a_resend_replaces_the_usable_token_of_an_unverified_account() {
     let db = spawn_db().await;
     let store = store(&db);

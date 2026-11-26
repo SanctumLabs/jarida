@@ -28,7 +28,7 @@ use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 /// Canonical implementation of the [PublisherServicePort], through which Publisher sign-up is
 /// consumed.
@@ -66,6 +66,18 @@ where
             request_limit,
             verification_expiry,
         }
+    }
+
+    /// Forget the verification requests that no longer count towards the limit at `now`: those
+    /// from before its period. Run periodically, so the request log stays bounded. Says how many
+    /// were forgotten.
+    pub async fn forget_old_verification_requests(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<u64, anyhow::Error> {
+        self.datastore
+            .delete_verification_requests_before(self.request_limit.period_start(&now))
+            .await
     }
 
     /// Record a verification request for `email`, and say whether it is within the limit. Every
@@ -781,6 +793,10 @@ mod tests {
                 .any(|a| a.id() == *id && a.status() == AccountStatus::Removed)
         }
 
+        fn request_count(&self) -> usize {
+            self.state.lock().unwrap().requests.len()
+        }
+
         fn token_count(&self) -> usize {
             self.state.lock().unwrap().tokens.len()
         }
@@ -834,6 +850,16 @@ mod tests {
             _event: &AuditEvent,
         ) -> Result<(), InsertOwnerError> {
             unreachable!("not used by publisher sign-up")
+        }
+
+        async fn delete_verification_requests_before(
+            &self,
+            before: DateTime<Utc>,
+        ) -> Result<u64, anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            let held = state.requests.len();
+            state.requests.retain(|(_, at)| *at >= before);
+            Ok((held - state.requests.len()) as u64)
         }
 
         async fn take_over_abandoned_sign_up(
@@ -1750,6 +1776,33 @@ mod tests {
         assert_ne!(fresh, first);
         assert_ok!(f.service.verify_email(&fresh, &chosen()).await);
         assert_eq!(f.datastore.accounts()[0].status(), AccountStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn requests_older_than_the_limit_period_are_forgotten() {
+        let f = fixture();
+        let now = Utc::now();
+        for minutes_ago in [61, 120, 59, 0] {
+            f.datastore
+                .record_verification_request(
+                    &email(),
+                    now - TimeDelta::minutes(minutes_ago),
+                    now - TimeDelta::days(1),
+                    100,
+                )
+                .await
+                .unwrap();
+        }
+
+        let forgotten = f
+            .service
+            .forget_old_verification_requests(now)
+            .await
+            .unwrap();
+
+        // The limit counts the last 60 minutes, so only the two older requests could go.
+        assert_eq!(forgotten, 2);
+        assert_eq!(f.datastore.request_count(), 2);
     }
 
     #[tokio::test]

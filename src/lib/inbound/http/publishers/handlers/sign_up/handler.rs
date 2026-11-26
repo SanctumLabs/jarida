@@ -5,10 +5,11 @@ use crate::inbound::http::publishers::handlers::sign_up::sign_up_request_dto::{
     ParseSignUpHttpRequestError, SignUpRequestDto,
 };
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
+use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
-use actix_web::web;
+use actix_web::{HttpRequest, web};
 use tracing::Instrument;
 
 /// Sign-up and resend answer with this whatever happened, so the answer cannot tell anyone
@@ -35,12 +36,19 @@ impl From<ParseSignUpHttpRequestError> for ApiError {
 ///
 /// Each detached sign-up holds a permit from [`PendingSignUps`], shared with resend. When none
 /// is free the sign-up is dropped, logged without the address, and answered the same `202`.
+///
+/// Before anything else, the client IP is counted against [`SignUpIpLimit`], shared with resend.
+/// Over it the answer is `429` with `Retry-After`. That tells nothing about any Account, so it
+/// does not break the rule above.
 #[tracing::instrument(name = "Publisher sign-up request", skip_all)]
 pub async fn sign_up<P: PublisherServicePort>(
+    http_request: HttpRequest,
     request: web::Json<SignUpRequestDto>,
     publisher_service: web::Data<P>,
     pending_sign_ups: web::Data<PendingSignUps>,
+    ip_limit: web::Data<SignUpIpLimit>,
 ) -> Result<ApiSuccess<MessageResponseDto>, ApiError> {
+    check_ip_limit(&ip_limit, &http_request)?;
     let sign_up = request.try_into_domain()?;
     let Some(permit) = pending_sign_ups.try_start() else {
         shed("sign_up");
@@ -67,6 +75,26 @@ pub(crate) fn check_your_email() -> ApiSuccess<MessageResponseDto> {
     )
 }
 
+/// Counts the request against the per-IP limit shared by sign-up and resend: a `429` with
+/// `Retry-After` when the client is over it.
+pub(crate) fn check_ip_limit(limit: &SignUpIpLimit, request: &HttpRequest) -> Result<(), ApiError> {
+    limit.check(request).map_err(|wait| {
+        tracing::info!(
+            monotonic_counter.publisher_sign_up_ip_limited = 1_u64,
+            "a client is over the sign-up limit per IP"
+        );
+        ApiError::TooManyRequests {
+            message: "too many sign-up requests from your network; try again later".to_string(),
+            // Round up, so a client that waits exactly this long is allowed.
+            retry_after_seconds: wait
+                .as_millis()
+                .div_ceil(1000)
+                .try_into()
+                .unwrap_or(u64::MAX),
+        }
+    })
+}
+
 /// Logs a sign-up or resend dropped because [`PendingSignUps`] had no permit free, without the
 /// address. `monotonic_counter.*` follows the tracing-opentelemetry naming, so the count can
 /// become a metric.
@@ -81,9 +109,10 @@ pub(crate) fn shed(operation: &'static str) {
 #[cfg(test)]
 mod tests {
     use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
+    use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
     use crate::inbound::http::test_support::{
         Answer, PublisherOutcome, STUB_CAUSE, StubAccessService, StubPublisherService,
-        send_publishers, send_publishers_capped,
+        send_publishers, send_publishers_capped, send_publishers_limited,
     };
     use actix_web::http::header::DATE;
     use actix_web::test::TestRequest;
@@ -284,5 +313,79 @@ mod tests {
         gate.add_permits(1);
         service.finished(1).await;
         assert_eq!(service.calls(), ["sign_up new@example.com Ada"]);
+    }
+
+    /// One sign-up or resend per client IP a minute, trusting forwarded headers or not.
+    fn one_per_ip(trust_forwarded_for: bool) -> actix_web::web::Data<SignUpIpLimit> {
+        actix_web::web::Data::new(SignUpIpLimit::new(
+            std::num::NonZeroU32::new(1).unwrap(),
+            std::time::Duration::from_secs(60),
+            std::num::NonZeroUsize::new(16).unwrap(),
+            trust_forwarded_for,
+        ))
+    }
+
+    const BODY: &str = r#"{"email": "new@example.com", "display_name": "Ada"}"#;
+
+    fn sign_up_from(peer: &str) -> TestRequest {
+        sign_up(BODY).peer_addr(peer.parse().unwrap())
+    }
+
+    #[actix_web::test]
+    async fn a_client_over_its_ip_limit_gets_429_with_retry_after_and_no_sign_up() {
+        let service = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let pending = PendingSignUps::new(std::num::NonZeroUsize::new(4).unwrap());
+        let limit = one_per_ip(false);
+
+        let first =
+            send_publishers_limited(&service, &pending, &limit, sign_up_from("192.0.2.1:1000"))
+                .await;
+        let second =
+            send_publishers_limited(&service, &pending, &limit, sign_up_from("192.0.2.1:2000"))
+                .await;
+        let other =
+            send_publishers_limited(&service, &pending, &limit, sign_up_from("192.0.2.2:1000"))
+                .await;
+        pending.wait_until_idle().await;
+
+        assert_eq!(first.status, 202);
+        assert_eq!(second.status, 429);
+        assert_eq!(second.headers.get("Retry-After").unwrap(), "60");
+        assert_eq!(
+            second.body["data"]["message"],
+            "too many sign-up requests from your network; try again later"
+        );
+        assert_eq!(other.status, 202);
+        // The refused request reached no service.
+        assert_eq!(service.calls().len(), 2, "{:?}", service.calls());
+    }
+
+    #[actix_web::test]
+    async fn behind_a_trusted_proxy_the_forwarded_client_is_limited() {
+        let service = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let pending = PendingSignUps::new(std::num::NonZeroUsize::new(4).unwrap());
+        let limit = one_per_ip(true);
+        // Every request comes through the proxy; the client sets the left-most hop itself.
+        let via_proxy = |forwarded_for: &str| {
+            sign_up_from("10.0.0.1:443")
+                .insert_header(("X-Forwarded-For", forwarded_for.to_string()))
+        };
+
+        let first =
+            send_publishers_limited(&service, &pending, &limit, via_proxy("198.51.100.1")).await;
+        let spoofed = send_publishers_limited(
+            &service,
+            &pending,
+            &limit,
+            via_proxy("203.0.113.77, 198.51.100.1"),
+        )
+        .await;
+        let other =
+            send_publishers_limited(&service, &pending, &limit, via_proxy("198.51.100.2")).await;
+        pending.wait_until_idle().await;
+
+        assert_eq!(first.status, 202);
+        assert_eq!(spoofed.status, 429);
+        assert_eq!(other.status, 202);
     }
 }

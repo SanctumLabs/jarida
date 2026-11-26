@@ -265,6 +265,8 @@ Every new write records an Audit Event first, in the same transaction, with `jar
 - `publishers.verification_url`, which is required, has no default, and must be https in production.
 - `publishers.verification_requests_per_period` and `publishers.verification_request_period_minutes`, defaults 3 and 60.
 - `publishers.max_unreviewed_newsletters`, default 3, at least 1. *User decision.*
+- `publishers.sign_up_requests_per_ip` (default 10), `publishers.sign_up_ip_period_minutes` (default 60, at most 1440) and `publishers.trust_forwarded_for` (default false). *User decision:* the per-address limit cannot stop a script that sprays distinct addresses, so sign-up and resend share a per-client-IP limit. Over it the handler answers `429` with `Retry-After` before any service work; a per-IP `429` says nothing about any Account, so it keeps the timing rule. The client IP is the TCP peer, or with `trust_forwarded_for` the right-most hop of `Forwarded` or `X-Forwarded-For` (never the client-supplied left-most one). The limiter lives in memory in the inbound layer, built once in `application.rs` and shared by every worker, so the limit is per server instance; it evicts expired windows, tracks at most 100 000 clients, and when full refuses a new client (fail closed) and logs it.
+- *User decision:* a background task started from `application.rs` deletes `verification_requests` rows from before the per-address period every 15 minutes, through the access datastore port.
 
 ### CONTEXT.md
 

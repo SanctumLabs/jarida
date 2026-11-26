@@ -981,6 +981,15 @@ mod tests {
             Ok(())
         }
 
+        async fn delete_verification_requests_before(
+            &self,
+            _before: DateTime<Utc>,
+        ) -> Result<u64, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
         async fn take_over_abandoned_sign_up(
             &self,
             account: &Account,

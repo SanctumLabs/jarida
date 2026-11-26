@@ -135,6 +135,7 @@ mod tests {
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
             crate::inbound::http::test_support::pending_sign_ups(),
+            crate::inbound::http::test_support::sign_up_ip_limit(),
         )))
         .await;
         let response = test::call_service(&app, subscribe_request(uri, body).to_request()).await;
@@ -238,6 +239,7 @@ mod tests {
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
             crate::inbound::http::test_support::pending_sign_ups(),
+            crate::inbound::http::test_support::sign_up_ip_limit(),
         )))
         .await;
         let request = subscribe_request(

@@ -1452,6 +1452,22 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(())
     }
 
+    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
+    async fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, anyhow::Error> {
+        let deleted = sqlx::query!(
+            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
+            before,
+        )
+        .execute(self.client.pool())
+        .await
+        .context("failed to delete old verification requests")?
+        .rows_affected();
+        Ok(deleted)
+    }
+
     #[tracing::instrument(name = "Record a verification request in the database", skip_all)]
     async fn record_verification_request(
         &self,

@@ -39,6 +39,7 @@ use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
+use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 
 /// Implements [`AdminServicePort`] for `$service`, every method `unimplemented!()`, for tests of
 /// handlers that never call it.
@@ -367,6 +368,7 @@ pub(crate) async fn send_admin_subscriptions(
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
         pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1149,6 +1151,7 @@ pub(crate) async fn send(
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
         pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1173,6 +1176,7 @@ pub(crate) async fn send_newsletters(
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
         pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1213,6 +1217,7 @@ pub(crate) async fn get_public(
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
         pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
@@ -1795,6 +1800,16 @@ pub(crate) fn pending_sign_ups() -> actix_web::web::Data<PendingSignUps> {
     ))
 }
 
+/// A per-IP limit on sign-ups and resends for tests that never reach it.
+pub(crate) fn sign_up_ip_limit() -> actix_web::web::Data<SignUpIpLimit> {
+    actix_web::web::Data::new(SignUpIpLimit::new(
+        std::num::NonZeroU32::MAX,
+        std::time::Duration::from_secs(60),
+        std::num::NonZeroUsize::new(1024).unwrap(),
+        false,
+    ))
+}
+
 /// Sends `request` to `/api/v1` backed by these services.
 pub(crate) async fn send_to<S, A, N, P>(
     subscriptions: S,
@@ -1836,6 +1851,35 @@ where
     N: NewsletterServicePort,
     P: crate::domain::access::ports::publisher_service::PublisherServicePort,
 {
+    send_to_limited(
+        subscriptions,
+        access,
+        newsletters,
+        publishers,
+        pending,
+        sign_up_ip_limit(),
+        request,
+    )
+    .await
+}
+
+/// [`send_to_capped`], with `ip_limit` as the per-IP limit on sign-ups and resends. Pass clones
+/// of one [`SignUpIpLimit`] to share its windows across requests.
+pub(crate) async fn send_to_limited<S, A, N, P>(
+    subscriptions: S,
+    access: A,
+    newsletters: N,
+    publishers: P,
+    pending: actix_web::web::Data<PendingSignUps>,
+    ip_limit: actix_web::web::Data<SignUpIpLimit>,
+    request: actix_web::test::TestRequest,
+) -> Answer
+where
+    S: SubscriptionServicePort,
+    A: AuthenticationServicePort + AdminServicePort,
+    N: NewsletterServicePort,
+    P: crate::domain::access::ports::publisher_service::PublisherServicePort,
+{
     use crate::inbound::http::api::ApiV1;
     use actix_web::{App, test, web};
 
@@ -1845,6 +1889,7 @@ where
         web::Data::new(newsletters),
         web::Data::new(publishers),
         pending,
+        ip_limit,
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1887,6 +1932,25 @@ pub(crate) async fn send_publishers_capped(
         UnusedNewsletterService,
         publishers.clone(),
         actix_web::web::Data::new(pending.clone()),
+        request,
+    )
+    .await
+}
+
+/// [`send_publishers_capped`], with `ip_limit` as the per-IP limit on sign-ups and resends.
+pub(crate) async fn send_publishers_limited(
+    publishers: &StubPublisherService,
+    pending: &PendingSignUps,
+    ip_limit: &actix_web::web::Data<SignUpIpLimit>,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to_limited(
+        UnusedSubscriptionService,
+        StubAccessService::owner(Outcome::Succeeds),
+        UnusedNewsletterService,
+        publishers.clone(),
+        actix_web::web::Data::new(pending.clone()),
+        ip_limit.clone(),
         request,
     )
     .await

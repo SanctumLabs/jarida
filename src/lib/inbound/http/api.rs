@@ -9,6 +9,7 @@ use crate::inbound::http::newsletters::newsletters_api;
 use crate::inbound::http::publisher::publisher_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::publishers_api;
+use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 use crate::inbound::http::subscriptions::subscriptions_api;
 use actix_web::{Scope, web};
 
@@ -19,14 +20,16 @@ impl ApiV1 {
     ///
     /// Registration and routes share the type parameters `S`, `A`, `N` and `P`, so every
     /// `web::Data` a handler extracts is guaranteed to be registered. `pending_sign_ups` caps
-    /// the detached sign-ups and resends; it is not generic, and is registered here beside the
-    /// services for the same reason.
+    /// the detached sign-ups and resends, and `sign_up_ip_limit` the sign-ups and resends per
+    /// client IP; they are not generic, and are registered here beside the services for the same
+    /// reason.
     pub fn scope<S, A, N, P>(
         subscription_service: web::Data<S>,
         access_service: web::Data<A>,
         newsletter_service: web::Data<N>,
         publisher_service: web::Data<P>,
         pending_sign_ups: web::Data<PendingSignUps>,
+        sign_up_ip_limit: web::Data<SignUpIpLimit>,
     ) -> Scope
     where
         S: SubscriptionServicePort,
@@ -40,6 +43,7 @@ impl ApiV1 {
             .app_data(newsletter_service)
             .app_data(publisher_service)
             .app_data(pending_sign_ups)
+            .app_data(sign_up_ip_limit)
             .service(newsletters_api::NewslettersApiV1::routes::<S, N>())
             .service(subscriptions_api::SubscriptionsApiV1::routes::<S>())
             .service(auth_api::AuthApiV1::routes::<A>())

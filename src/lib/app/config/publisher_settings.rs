@@ -3,7 +3,8 @@ use super::validation::validate_token_url;
 use crate::domain::access::values::{VerificationExpiry, VerificationRequestLimit};
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
 
 /// Rules for Publisher sign-up and email verification.
 #[derive(Debug, Deserialize, Clone)]
@@ -33,6 +34,17 @@ pub struct PublisherSettings {
     /// Admin has reviewed them. At least 1.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub max_unreviewed_newsletters: u32,
+    /// How many sign-ups and resends one client IP may make per `sign_up_ip_period_minutes`,
+    /// across all addresses. Counted in memory, so per server instance. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub sign_up_requests_per_ip: u32,
+    /// The window of the per-IP limit, from 1 to 1440 minutes.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub sign_up_ip_period_minutes: u32,
+    /// Whether the client IP is read from the `Forwarded` or `X-Forwarded-For` header (its
+    /// right-most hop) instead of the TCP peer. Set it only behind a reverse proxy that sets that
+    /// header; otherwise any client could pick its own IP.
+    pub trust_forwarded_for: bool,
 }
 
 impl PublisherSettings {
@@ -88,6 +100,22 @@ impl PublisherSettings {
             })
     }
 
+    /// How many sign-ups and resends one client IP may make, and over what window.
+    ///
+    /// # Errors
+    /// Returns an error if `sign_up_requests_per_ip` is 0, or `sign_up_ip_period_minutes` is 0
+    /// or more than 1440.
+    pub fn sign_up_ip_limit(&self) -> anyhow::Result<(NonZeroU32, Duration)> {
+        let requests = NonZeroU32::new(self.sign_up_requests_per_ip).ok_or_else(|| {
+            anyhow::anyhow!("publishers.sign_up_requests_per_ip must be at least 1")
+        })?;
+        if !(1..=1440).contains(&self.sign_up_ip_period_minutes) {
+            anyhow::bail!("publishers.sign_up_ip_period_minutes must be from 1 to 1440");
+        }
+        let period = Duration::from_secs(u64::from(self.sign_up_ip_period_minutes) * 60);
+        Ok((requests, period))
+    }
+
     /// How many sign-ups and resends may run at once.
     ///
     /// # Errors
@@ -112,6 +140,44 @@ mod tests {
             verification_request_period_minutes: 60,
             max_pending_sign_ups: 32,
             max_unreviewed_newsletters: 3,
+            sign_up_requests_per_ip: 10,
+            sign_up_ip_period_minutes: 60,
+            trust_forwarded_for: false,
+        }
+    }
+
+    #[test]
+    fn the_per_ip_limit_allows_a_request_over_at_most_a_day() {
+        let mut settings = settings_with_verification_url("https://example.com/verify-email");
+        let (requests, period) = settings.sign_up_ip_limit().unwrap();
+        assert_eq!(requests.get(), 10);
+        assert_eq!(period, Duration::from_secs(3600));
+        settings.sign_up_ip_period_minutes = 1440;
+        assert!(settings.sign_up_ip_limit().is_ok());
+        for (requests, minutes, message) in [
+            (
+                0,
+                60,
+                "publishers.sign_up_requests_per_ip must be at least 1",
+            ),
+            (
+                10,
+                0,
+                "publishers.sign_up_ip_period_minutes must be from 1 to 1440",
+            ),
+            (
+                10,
+                1441,
+                "publishers.sign_up_ip_period_minutes must be from 1 to 1440",
+            ),
+        ] {
+            settings.sign_up_requests_per_ip = requests;
+            settings.sign_up_ip_period_minutes = minutes;
+            assert_eq!(
+                settings.sign_up_ip_limit().unwrap_err().to_string(),
+                message,
+                "{requests}/{minutes}"
+            );
         }
     }
 

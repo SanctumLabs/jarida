@@ -194,6 +194,23 @@ These routes take no bearer token.
   minutes (`publishers.verification_requests_per_period`,
   `publishers.verification_request_period_minutes`). A request over the limit still answers
   `202`, but sends nothing. A brand-new address still gets its Account; it can resend later.
+- Sign-up and resend also share one limit per client IP, across all addresses: at most
+  `publishers.sign_up_requests_per_ip` (10) in a window of `publishers.sign_up_ip_period_minutes`
+  (60) that starts at the client's first request. Over it the answer is
+  `429 too many sign-up requests from your network; try again later` with a `Retry-After` header
+  (seconds until the window ends), given before any other work. It says nothing about any
+  Account, so it keeps the timing rule. The windows are kept in memory, so the limit is **per
+  server instance**: behind a load balancer with several instances a client gets this many per
+  instance. At most 100 000 clients are tracked; when that many windows are all still running,
+  a new client gets the same `429` (fail closed) and a warning is logged.
+- The client IP is the TCP peer address. Behind a reverse proxy, set
+  `publishers.trust_forwarded_for: true` and the IP is read from the proxy's header instead: the
+  right-most `for=` of the last `Forwarded` element, or else the right-most `X-Forwarded-For`
+  entry, which is the address the proxy itself saw. The left-most entries are whatever the client
+  sent and are never used. A missing or unparseable header falls back to the peer address.
+  Never enable it without a proxy that sets the header, or any client can pick its own IP.
+- Recorded verification requests older than the per-address period are deleted by a background
+  task every 15 minutes (and at startup), so the request log stays bounded.
 - At most `publishers.max_pending_sign_ups` (32) sign-ups and resends are carried out at once,
   across all addresses. One that arrives while that many are still running is dropped: it
   answers the same `202`, does nothing (no Account, no email) and is logged as a warning without
@@ -591,6 +608,9 @@ The Publisher settings are:
 | `publishers.verification_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page a verification link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 | `publishers.verification_requests_per_period` | `3` | Verification requests (sign-ups and resends) allowed per address in a period. |
 | `publishers.verification_request_period_minutes` | `60` | The length of that rolling period. |
+| `publishers.sign_up_requests_per_ip` | `10` | Sign-ups and resends one client IP may make per window, across all addresses; at least 1. Per server instance. |
+| `publishers.sign_up_ip_period_minutes` | `60` | The length of that window, from 1 to 1440. |
+| `publishers.trust_forwarded_for` | `false` | Read the client IP from the right-most hop of `Forwarded` or `X-Forwarded-For`. Only behind a reverse proxy that sets the header. |
 | `publishers.max_unreviewed_newsletters` | `3` | Newsletters an unreviewed Publisher may own; at least 1. Every Newsletter they own that is not Permanently Deleted counts: Drafts, Published, Unpublished and Deleted ones still in their Restore Window. |
 | `publishers.max_pending_sign_ups` | `32` | Sign-ups and resends carried out at once, across all addresses; at least 1. One that arrives while this many are running answers the same `202` and does nothing. |
 | `email.max_pending_sends` | `64` | Publisher emails (verification, already-registered, review outcome, suspension, reinstatement) in delivery at once with the `resend` provider, retries included; at least 1. They are sent after the request answers, so one made while this many are still in delivery is dropped and logged as a warning without the address, never waited for: the response time stays the same. |
