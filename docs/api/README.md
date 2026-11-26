@@ -175,7 +175,13 @@ These routes take no bearer token.
   `?token=<Verification Token>` appended (`&token=` when the URL already has a query). The page it
   opens asks the Publisher to choose a password, then posts the token and the password to
   `verify-email`. A Verification Token works once and expires after
-  `publishers.verification_expiry_hours` (24).
+  `publishers.verification_expiry_hours` (24). Only the newest link works: a resend replaces
+  the token, even one already looked up by a verification in flight.
+
+  Because the token arrives in the link's query string, the frontend verification page must
+  send `Referrer-Policy: no-referrer`, and must not load any third-party asset (script, style,
+  font, image or analytics) before it has posted the token. Otherwise the full URL, token
+  included, can leak to those third parties in the `Referer` header or their logs.
 - **Verifying** sets the password (the same rules as an Invite: 12 to 128 characters) and makes
   the Account Active in one step; the Publisher then logs in. It answers `200`
   `{"message": "your email address is verified; you can log in"}`, `400` for a password that
