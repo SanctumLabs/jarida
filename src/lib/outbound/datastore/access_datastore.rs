@@ -1276,6 +1276,7 @@ impl AccessDatastorePort for AccessDatastore {
     )]
     async fn consume_verification(
         &self,
+        token: &VerificationToken,
         account: &Account,
         hash: &PasswordHash,
         event: &AuditEvent,
@@ -1299,6 +1300,26 @@ impl AccessDatastorePort for AccessDatastore {
         .with_context(|| format!("failed to verify account {}", account.id().as_uuid()))?;
         if updated.rows_affected() == 0 {
             tracing::debug!("account is no longer unverified");
+            return Err(ConsumeVerificationError::AlreadyUsed);
+        }
+
+        // The Account's row is held now, and a resend holds it while it replaces tokens, so this
+        // statement sees any resend that committed after the caller looked the token up. Locks
+        // are taken Account first, then tokens, as a resend takes them.
+        let usable = sqlx::query_scalar!(
+            r#"SELECT used_at IS NULL AND replaced_at IS NULL AS "usable!"
+            FROM verification_tokens
+            WHERE token_hash = $1 AND account_id = $2
+            FOR UPDATE"#,
+            tokens::digest(token.as_ref()),
+            account.id().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock the verification token")?;
+        if usable != Some(true) {
+            // Dropping the transaction rolls back the Account's activation.
+            tracing::debug!("the verification token was used or replaced since it was looked up");
             return Err(ConsumeVerificationError::AlreadyUsed);
         }
 

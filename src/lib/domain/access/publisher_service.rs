@@ -297,7 +297,7 @@ where
         );
         match self
             .datastore
-            .consume_verification(&account, &hash, &event)
+            .consume_verification(token, &account, &hash, &event)
             .await
         {
             Ok(()) => Ok(()),
@@ -637,6 +637,9 @@ mod tests {
         newsletters: Vec<(AccountId, NewsletterSummary)>,
         /// Writes a concurrent request stores, one before each of the next Profile saves.
         racing_saves: Vec<RacingSave>,
+        /// Whether a concurrent resend replaces the Account's tokens just before the next
+        /// verification is consumed.
+        resend_before_next_consume: bool,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -712,6 +715,12 @@ mod tests {
                 .unwrap()
                 .1
                 .status
+        }
+
+        /// Just before the next verification is consumed, a concurrent resend replaces every
+        /// usable token of the Account, as it would between the lookup and the write.
+        fn resend_before_next_consume(&self) {
+            self.state.lock().unwrap().resend_before_next_consume = true;
         }
 
         /// Just before the next Profile save (the one after, for a second call), a concurrent
@@ -1015,11 +1024,28 @@ mod tests {
 
         async fn consume_verification(
             &self,
+            token: &VerificationToken,
             account: &Account,
             hash: &PasswordHash,
             event: &AuditEvent,
         ) -> Result<(), ConsumeVerificationError> {
             let mut state = self.state.lock().unwrap();
+            if std::mem::take(&mut state.resend_before_next_consume) {
+                for t in state
+                    .tokens
+                    .iter_mut()
+                    .filter(|t| t.account_id == account.id() && !t.used)
+                {
+                    t.replaced = true;
+                }
+            }
+            if !state
+                .tokens
+                .iter()
+                .any(|t| t.token == *token && !t.used && !t.replaced)
+            {
+                return Err(ConsumeVerificationError::AlreadyUsed);
+            }
             let stored = state
                 .accounts
                 .iter_mut()
@@ -1790,6 +1816,27 @@ mod tests {
             f.service.verify_email(&token, &chosen()).await,
             Err(VerifyEmailError::UnknownToken)
         );
+    }
+
+    #[tokio::test]
+    async fn a_token_replaced_after_it_was_looked_up_does_not_verify() {
+        let f = signed_up().await;
+        let token = f.notifier.last_token();
+        f.datastore.resend_before_next_consume();
+        let audit = f.datastore.audit().len();
+
+        assert_matches!(
+            f.service.verify_email(&token, &chosen()).await,
+            Err(VerifyEmailError::UnknownToken)
+        );
+
+        let account = f.datastore.accounts().remove(0);
+        assert_eq!(account.status(), AccountStatus::Unverified);
+        assert_eq!(
+            f.datastore.find_password_hash(&account.id()).await.unwrap(),
+            None
+        );
+        assert_eq!(f.datastore.audit().len(), audit);
     }
 
     #[tokio::test]

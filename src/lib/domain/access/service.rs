@@ -1233,6 +1233,7 @@ mod tests {
 
         async fn consume_verification(
             &self,
+            _token: &VerificationToken,
             _account: &Account,
             _hash: &PasswordHash,
             _event: &AuditEvent,

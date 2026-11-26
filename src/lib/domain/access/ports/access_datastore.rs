@@ -59,8 +59,8 @@ pub enum InsertPublisherError {
 
 #[derive(Debug, Error)]
 pub enum ConsumeVerificationError {
-    /// The Account was no longer Unverified at the time of the write: a concurrent use of its
-    /// token verified it first.
+    /// The Account was no longer Unverified at the time of the write (a concurrent use of its
+    /// token verified it first), or the token was used or replaced after it was looked up.
     #[error("the verification was already used")]
     AlreadyUsed,
 
@@ -391,18 +391,19 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
 
     /// Store `account` (Active) and its password Credential `hash` (the Account has none yet),
     /// and mark its Verification Tokens used. MUST do so only if the stored Account is still
-    /// Unverified, atomically with the writes.
+    /// Unverified and `token`, the one the caller found with [Self::find_verification], is still
+    /// neither used nor replaced, both checked under lock atomically with the writes.
     ///
-    /// The guard is on the Account, not on the token the caller found with
-    /// [Self::find_verification]: a token that a concurrent resend replaced after that lookup can
-    /// still verify the Account. That is harmless, since both tokens were emailed to the same
-    /// address, and the Account is verified at most once.
+    /// The token is re-checked because a resend that commits after the lookup replaces it: the
+    /// newest link is then the only one that verifies, as the Publisher was told by the resend.
     ///
     /// # Errors
     ///
-    /// - [ConsumeVerificationError::AlreadyUsed] if it is not.
+    /// - [ConsumeVerificationError::AlreadyUsed] if the Account is no longer Unverified, or
+    ///   `token` was used or replaced since the lookup. Nothing is stored then.
     fn consume_verification(
         &self,
+        token: &VerificationToken,
         account: &Account,
         hash: &PasswordHash,
         event: &AuditEvent,

@@ -149,12 +149,21 @@ async fn sign_up(store: &AccessDatastore, raw_email: &str) -> SignedUp {
 
 async fn try_consume(
     store: &AccessDatastore,
+    signed_up: &SignedUp,
+) -> Result<(), ConsumeVerificationError> {
+    try_consume_with(store, &signed_up.account, &signed_up.token).await
+}
+
+async fn try_consume_with(
+    store: &AccessDatastore,
     account: &Account,
+    token: &VerificationToken,
 ) -> Result<(), ConsumeVerificationError> {
     let mut account = account.clone();
     account.verify_email().unwrap();
     store
         .consume_verification(
+            token,
             &account,
             &hash("publisher"),
             &account_event(
@@ -169,7 +178,7 @@ async fn try_consume(
 /// Signs up and verifies a Publisher, returning their Active Account and Profile.
 async fn active_publisher(store: &AccessDatastore, raw_email: &str) -> (Account, PublisherProfile) {
     let signed_up = sign_up(store, raw_email).await;
-    try_consume(store, &signed_up.account)
+    try_consume(store, &signed_up)
         .await
         .expect("Failed to verify the email address");
     let account = store
@@ -515,7 +524,8 @@ async fn a_verification_token_is_single_use() {
         .map(|_| {
             let store = store.clone();
             let account = signed_up.account.clone();
-            tokio::spawn(async move { try_consume(&store, &account).await })
+            let token = signed_up.token.clone();
+            tokio::spawn(async move { try_consume_with(&store, &account, &token).await })
         })
         .collect();
     wait_until_all_blocked(&db, "UPDATE accounts SET", &uses).await;
@@ -531,7 +541,7 @@ async fn a_verification_token_is_single_use() {
             .any(|o| matches!(o, Err(ConsumeVerificationError::AlreadyUsed)))
     );
     assert_matches!(
-        try_consume(&store, &signed_up.account).await,
+        try_consume(&store, &signed_up).await,
         Err(ConsumeVerificationError::AlreadyUsed)
     );
 
@@ -575,6 +585,51 @@ async fn a_verification_token_is_single_use() {
         .await,
         0
     );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// A resend that commits between the lookup of a token and its use replaces it, so the use is
+/// refused and changes nothing; the resent token still verifies.
+#[tokio::test]
+async fn a_token_replaced_after_its_lookup_does_not_verify() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.account.id();
+    assert_some!(store.find_verification(&signed_up.token).await.unwrap());
+    let fresh = VerificationToken::generate();
+    store
+        .replace_verification_token(
+            &id,
+            &fresh,
+            Utc::now() + TimeDelta::hours(24),
+            &account_event(
+                Actor::Account(id),
+                AuditAction::PublisherVerificationResent,
+                &id,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_matches!(
+        try_consume(&store, &signed_up).await,
+        Err(ConsumeVerificationError::AlreadyUsed)
+    );
+
+    let account = store.find_account(&id).await.unwrap().unwrap();
+    assert_eq!(account.status(), AccountStatus::Unverified);
+    assert_none!(store.find_password_hash(&id).await.unwrap());
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM audit_events WHERE action = 'publisher.email_verified'"
+        )
+        .await,
+        0
+    );
+    assert_some!(store.find_verification(&fresh).await.unwrap());
+    assert_ok!(try_consume_with(&store, &signed_up.account, &fresh).await);
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
@@ -1546,7 +1601,7 @@ async fn change_records_never_hold_the_legal_name() {
     let store = store(&db);
     let admin = owner(&store).await;
     let signed_up = sign_up(&store, "ada@example.com").await;
-    try_consume(&store, &signed_up.account).await.unwrap();
+    try_consume(&store, &signed_up).await.unwrap();
     let mut profile = signed_up.profile.clone();
     verified(&store, &mut profile, &admin).await;
     let resent = VerificationToken::generate();
