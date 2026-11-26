@@ -11,7 +11,9 @@ use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::{
     Newsletter, Publication, RestoreRefused, Unpublish, UnpublishRefused,
 };
-use crate::domain::newsletter::permission::{may_manage, may_publish, may_unpublish, may_write};
+use crate::domain::newsletter::permission::{
+    may_manage, may_publish, may_unpublish, may_upload_images, may_write,
+};
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
@@ -561,6 +563,9 @@ where
         if !may_write(caller) {
             return Err(ImageUploadError::Forbidden);
         }
+        if !may_upload_images(caller) {
+            return Err(ImageUploadError::NotReviewed);
+        }
         // A Deleted Newsletter takes no images; the check is the entity's.
         newsletter
             .set_image(kind, None)
@@ -624,6 +629,9 @@ where
                 .ok_or(ConfirmImageError::NotFound)?;
             if !may_write(caller) {
                 return Err(ConfirmImageError::Forbidden);
+            }
+            if !may_upload_images(caller) {
+                return Err(ConfirmImageError::NotReviewed);
             }
             // Fail on a Deleted Newsletter before looking at, let alone deleting, anything.
             newsletter
@@ -3379,6 +3387,108 @@ mod tests {
             newsletter
         );
         assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_reviewed_publisher_uploads_images_but_anyone_who_may_write_removes_them() {
+        for review_status in [
+            ReviewStatus::NotSubmitted,
+            ReviewStatus::AwaitingReview,
+            ReviewStatus::Rejected,
+        ] {
+            let f = fixture();
+            let unreviewed = publisher(&f, review_status);
+            let newsletter = created_as(&f, &unreviewed, "Weekly Rust").await;
+            // An Admin gave it an Icon, and started a Banner upload for them.
+            let icon = uploaded(&f, &newsletter, ImageKind::Icon).await;
+            f.service
+                .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, icon.clone())
+                .await
+                .unwrap();
+            let banner = uploaded(&f, &newsletter, ImageKind::Banner).await;
+            let audit = f.datastore.audit().len();
+            let issued = f.images.issued_count();
+
+            let started = f
+                .service
+                .start_image_upload(
+                    &unreviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    12,
+                )
+                .await;
+            let confirmed = f
+                .service
+                .confirm_image(
+                    &unreviewed,
+                    newsletter.id(),
+                    ImageKind::Banner,
+                    banner.clone(),
+                )
+                .await;
+
+            assert_matches!(started, Err(ImageUploadError::NotReviewed));
+            assert_eq!(
+                started.unwrap_err().to_string(),
+                "your publisher profile must be reviewed before you can upload images"
+            );
+            assert_matches!(confirmed, Err(ConfirmImageError::NotReviewed));
+            assert_eq!(f.datastore.audit().len(), audit, "{review_status:?}");
+            assert_eq!(f.images.issued_count(), issued);
+            assert!(!f.images.inspected().contains(&banner));
+            assert_matches!(
+                f.datastore.image_statuses(&banner).as_slice(),
+                [ImageStatus::Pending { .. }]
+            );
+
+            // Removing is cleaning up, so they may.
+            let removed = f
+                .service
+                .remove_image(&unreviewed, newsletter.id(), ImageKind::Icon)
+                .await
+                .unwrap();
+            assert_none!(removed.icon());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reviewed_publisher_uploads_images() {
+        for review_status in [ReviewStatus::Verified, ReviewStatus::AwaitingReReview] {
+            let f = fixture();
+            let reviewed = publisher(&f, review_status);
+            let newsletter = created_as(&f, &reviewed, "Weekly Rust").await;
+
+            let upload = f
+                .service
+                .start_image_upload(
+                    &reviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    12,
+                )
+                .await
+                .unwrap();
+            f.images.put(&upload.object_key, PNG_BYTES.to_vec());
+            let confirmed = f
+                .service
+                .confirm_image(
+                    &reviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    upload.object_key.clone(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                confirmed.icon(),
+                Some(&upload.object_key),
+                "{review_status:?}"
+            );
+        }
     }
 
     #[tokio::test]

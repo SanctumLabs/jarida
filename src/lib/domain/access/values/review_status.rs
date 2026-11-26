@@ -51,6 +51,22 @@ impl ReviewStatus {
     pub fn may_write(&self) -> bool {
         !matches!(self, ReviewStatus::Suspended)
     }
+
+    /// Whether an Admin has reviewed the Publisher and found them acceptable: Verified, or
+    /// Awaiting Re-review after an edit since. Not Submitted, Awaiting Review and Rejected
+    /// Publishers are unreviewed; a Suspended one is neither.
+    pub fn is_reviewed(&self) -> bool {
+        matches!(
+            self,
+            ReviewStatus::Verified | ReviewStatus::AwaitingReReview
+        )
+    }
+
+    /// Upload an Icon or Banner. Only a reviewed Publisher may, so the service hosts no images
+    /// for someone no Admin has looked at. Removing one is any write.
+    pub fn may_upload_images(&self) -> bool {
+        self.is_reviewed()
+    }
 }
 
 impl TryFrom<&str> for ReviewStatus {
@@ -107,20 +123,23 @@ mod tests {
 
     #[test]
     fn publishing_rights_follow_the_table() {
-        // (status, publish, unpublish, write)
+        // (status, publish, unpublish, write, reviewed). Only a reviewed Publisher may upload
+        // images.
         let table = [
-            (NotSubmitted, false, true, true),
-            (AwaitingReview, false, true, true),
-            (Verified, true, true, true),
-            (Rejected, false, true, true),
-            (AwaitingReReview, false, true, true),
-            (Suspended, false, false, false),
+            (NotSubmitted, false, true, true, false),
+            (AwaitingReview, false, true, true, false),
+            (Verified, true, true, true, true),
+            (Rejected, false, true, true, false),
+            (AwaitingReReview, false, true, true, true),
+            (Suspended, false, false, false, false),
         ];
         assert_eq!(table.len(), ALL.len());
-        for (status, publish, unpublish, write) in table {
+        for (status, publish, unpublish, write, reviewed) in table {
             assert_eq!(status.may_publish(), publish, "publish {status:?}");
             assert_eq!(status.may_unpublish(), unpublish, "unpublish {status:?}");
             assert_eq!(status.may_write(), write, "write {status:?}");
+            assert_eq!(status.is_reviewed(), reviewed, "reviewed {status:?}");
+            assert_eq!(status.may_upload_images(), reviewed, "images {status:?}");
         }
     }
 }

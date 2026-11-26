@@ -21,7 +21,9 @@ impl From<ParseStartImageUploadHttpRequestError> for ApiError {
 impl From<ImageUploadError> for ApiError {
     fn from(e: ImageUploadError) -> Self {
         match e {
-            ImageUploadError::Forbidden => Self::Forbidden(e.to_string()),
+            ImageUploadError::Forbidden | ImageUploadError::NotReviewed => {
+                Self::Forbidden(e.to_string())
+            }
             ImageUploadError::NotFound => Self::NotFound(e.to_string()),
             ImageUploadError::Deleted => Self::Conflict(e.to_string()),
             ImageUploadError::TooLarge | ImageUploadError::Empty => Self::BadRequest(e.to_string()),
@@ -154,6 +156,23 @@ mod tests {
 
         assert_eq!(status, 404);
         assert!(service.calls().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn an_unreviewed_publisher_is_403_saying_why() {
+        let service = StubNewsletterService::admin(NewsletterOutcome::NotReviewed, Vec::new());
+
+        let (status, body) = send_newsletters(
+            &service,
+            start(&uuid::Uuid::new_v4().to_string(), "icon", PNG),
+        )
+        .await;
+
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile must be reviewed before you can upload images"
+        );
     }
 
     #[actix_web::test]

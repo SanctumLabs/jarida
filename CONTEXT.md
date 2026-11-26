@@ -200,6 +200,14 @@ _Avoid_: publisher account, publisher details, bio
 
 **Review Status**:
 Where a Publisher Profile is in review, apart from the Account Status: **not_submitted** (never sent for review), **awaiting_review** (first review requested), **verified** (an Admin approved it; may publish), **rejected** (an Admin rejected it, with a reason; may not publish), **awaiting_re_review** (was verified, then changed Legal Name or Organisation; live Newsletters stay live) or **suspended** (an Admin suspended the Publisher, with a reason; read-only). Every Review Status but suspended may Unpublish its own live Newsletters; only verified may Publish.
+
+**Reviewed Publisher**:
+A Publisher whose Review Status is verified or awaiting_re_review: an Admin has looked at them and approved them, even if an edit since awaits a second look. Only a Reviewed Publisher may upload Newsletter Images.
+_Avoid_: approved publisher, trusted publisher
+
+**Unreviewed Publisher**:
+A Publisher whose Review Status is not_submitted, awaiting_review or rejected: no Admin has approved them. They may write Drafts but may not upload Newsletter Images. A suspended Publisher is neither Reviewed nor Unreviewed: they may only read.
+_Avoid_: new publisher, unverified publisher (Unverified is an Account Status)
 _Avoid_: approval status, verification status (Verification is about the Email Address)
 
 **Re-review**:

@@ -3,7 +3,8 @@ Who may do what to a Newsletter.
 
 Owners and Admins (staff) may manage every Newsletter and do anything to it. A Publisher may
 manage only the Newsletters they own, and what they may do to those follows their Review Status
-([ReviewStatus::may_publish], [ReviewStatus::may_unpublish], [ReviewStatus::may_write]). A
+([ReviewStatus::may_publish], [ReviewStatus::may_unpublish], [ReviewStatus::may_write],
+[ReviewStatus::may_upload_images]). A
 Publisher whose standing is not known may only read.
 
 A Newsletter the caller may not manage is to be answered as if it did not exist.
@@ -38,6 +39,12 @@ pub fn may_write(caller: &AuthenticatedAccount) -> bool {
     allows(caller, ReviewStatus::may_write)
 }
 
+/// Whether `caller` may upload an Icon or Banner (start and confirm an upload) to a Newsletter
+/// they may manage. Removing one needs only [may_write].
+pub fn may_upload_images(caller: &AuthenticatedAccount) -> bool {
+    allows(caller, ReviewStatus::may_upload_images)
+}
+
 /// Staff may do anything; a Publisher what their Review Status allows, and nothing when it is
 /// not known.
 fn allows(caller: &AuthenticatedAccount, right: fn(&ReviewStatus) -> bool) -> bool {
@@ -51,7 +58,7 @@ fn allows(caller: &AuthenticatedAccount, right: fn(&ReviewStatus) -> bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{may_manage, may_publish, may_unpublish, may_write};
+    use super::{may_manage, may_publish, may_unpublish, may_upload_images, may_write};
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::SessionId;
     use crate::domain::access::ports::dto::authenticated_account::{
@@ -100,6 +107,7 @@ mod tests {
             assert!(may_publish(&staff));
             assert!(may_unpublish(&staff));
             assert!(may_write(&staff));
+            assert!(may_upload_images(&staff));
         }
     }
 
@@ -125,23 +133,32 @@ mod tests {
 
     #[test]
     fn a_publishers_rights_follow_their_review_status() {
-        // (status, manage their own, publish or republish, unpublish, write). Taking content
-        // down is always safe, so every Publisher but a Suspended one may unpublish.
+        // (status, manage their own, publish or republish, unpublish, write, upload images).
+        // Taking content down is always safe, so every Publisher but a Suspended one may
+        // unpublish. Only a reviewed Publisher may upload images.
         let table = [
-            (ReviewStatus::NotSubmitted, true, false, true, true),
-            (ReviewStatus::AwaitingReview, true, false, true, true),
-            (ReviewStatus::Verified, true, true, true, true),
-            (ReviewStatus::Rejected, true, false, true, true),
-            (ReviewStatus::AwaitingReReview, true, false, true, true),
-            (ReviewStatus::Suspended, true, false, false, false),
+            (ReviewStatus::NotSubmitted, true, false, true, true, false),
+            (ReviewStatus::AwaitingReview, true, false, true, true, false),
+            (ReviewStatus::Verified, true, true, true, true, true),
+            (ReviewStatus::Rejected, true, false, true, true, false),
+            (
+                ReviewStatus::AwaitingReReview,
+                true,
+                false,
+                true,
+                true,
+                true,
+            ),
+            (ReviewStatus::Suspended, true, false, false, false, false),
         ];
-        for (status, manage, publish, unpublish, write) in table {
+        for (status, manage, publish, unpublish, write, images) in table {
             let publisher = caller(Role::Publisher, AccountStatus::Active, Some(status));
             let own = owned_by(publisher.account.id());
             assert_eq!(may_manage(&publisher, &own), manage, "manage {status:?}");
             assert_eq!(may_publish(&publisher), publish, "publish {status:?}");
             assert_eq!(may_unpublish(&publisher), unpublish, "unpublish {status:?}");
             assert_eq!(may_write(&publisher), write, "write {status:?}");
+            assert_eq!(may_upload_images(&publisher), images, "images {status:?}");
         }
     }
 
@@ -153,5 +170,6 @@ mod tests {
         assert!(!may_publish(&publisher));
         assert!(!may_unpublish(&publisher));
         assert!(!may_write(&publisher));
+        assert!(!may_upload_images(&publisher));
     }
 }

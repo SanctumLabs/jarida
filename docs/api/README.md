@@ -248,16 +248,24 @@ A Profile looks like this; unset optional fields are `null`:
 
 The Review Status belongs to the Publisher Profile, apart from the Account Status:
 
-| Status | Meaning | Publish or republish | Unpublish | Other writes |
-|---|---|---|---|---|
-| `not_submitted` | Signed up; never sent for review. | | ✓ | ✓ |
-| `awaiting_review` | First review requested. | | ✓ | ✓ |
-| `verified` | An Admin approved it. | ✓ | ✓ | ✓ |
-| `rejected` | An Admin rejected it, with a reason. | | ✓ | ✓ |
-| `awaiting_re_review` | Was `verified`, then changed `legal_name` or `organisation`. Live Newsletters stay live. | | ✓ | ✓ |
-| `suspended` | An Admin suspended the Publisher, with a reason. Read-only. | | | |
+| Status | Meaning | Publish or republish | Unpublish | Upload images | Other writes |
+|---|---|---|---|---|---|
+| `not_submitted` | Signed up; never sent for review. | | ✓ | | ✓ |
+| `awaiting_review` | First review requested. | | ✓ | | ✓ |
+| `verified` | An Admin approved it. | ✓ | ✓ | ✓ | ✓ |
+| `rejected` | An Admin rejected it, with a reason. | | ✓ | | ✓ |
+| `awaiting_re_review` | Was `verified`, then changed `legal_name` or `organisation`. Live Newsletters stay live. | | ✓ | ✓ | ✓ |
+| `suspended` | An Admin suspended the Publisher, with a reason. Read-only. | | | | |
 
-"Other writes" are creating, editing, deleting and restoring Newsletters, and their images.
+A **reviewed** Publisher is `verified` or `awaiting_re_review`; an **unreviewed** one is
+`not_submitted`, `awaiting_review` or `rejected`. "Upload images" is starting and confirming an
+Icon or Banner upload: an unreviewed Publisher gets
+`403 your publisher profile must be reviewed before you can upload images`, so the service hosts
+no images for someone no Admin has approved. Removing an image is one of the other writes, so
+anyone who may write can clean up.
+
+"Other writes" are creating, editing, deleting and restoring Newsletters, and removing their
+images.
 Restoring a Newsletter that was Published when it was deleted publishes it again, so it needs the
 right to publish. Unpublishing never does: taking content down is always safe, so every Publisher
 but a `suspended` one may unpublish their own live Newsletters (one an Admin published for them,

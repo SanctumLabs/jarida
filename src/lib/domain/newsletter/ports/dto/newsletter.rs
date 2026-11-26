@@ -190,6 +190,10 @@ pub enum ImageUploadError {
     #[error("your publisher profile does not allow changes")]
     Forbidden,
 
+    /// The caller is an unreviewed Publisher, who may write but not upload images.
+    #[error("your publisher profile must be reviewed before you can upload images")]
+    NotReviewed,
+
     #[error("no such newsletter")]
     NotFound,
 
@@ -212,6 +216,10 @@ pub enum ConfirmImageError {
     /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).
     #[error("your publisher profile does not allow changes")]
     Forbidden,
+
+    /// The caller is an unreviewed Publisher, who may write but not upload images.
+    #[error("your publisher profile must be reviewed before you can upload images")]
+    NotReviewed,
 
     #[error("no such newsletter")]
     NotFound,

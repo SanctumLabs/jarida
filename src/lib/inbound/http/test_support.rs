@@ -509,6 +509,8 @@ pub(crate) enum NewsletterOutcome {
     Forbidden,
     /// `restore`: the Publisher may write but must be Verified first.
     NotVerified,
+    /// Image uploads: the Publisher may write but must be reviewed first.
+    NotReviewed,
     NotFound,
     NameTaken,
     Deleted,
@@ -785,6 +787,7 @@ impl NewsletterServicePort for StubNewsletterService {
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.upload.clone()),
             NewsletterOutcome::Forbidden => Err(ImageUploadError::Forbidden),
+            NewsletterOutcome::NotReviewed => Err(ImageUploadError::NotReviewed),
             NewsletterOutcome::NotFound => Err(ImageUploadError::NotFound),
             NewsletterOutcome::Deleted => Err(ImageUploadError::Deleted),
             NewsletterOutcome::TooLarge => Err(ImageUploadError::TooLarge),
@@ -812,6 +815,7 @@ impl NewsletterServicePort for StubNewsletterService {
         match &self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(ConfirmImageError::Forbidden),
+            NewsletterOutcome::NotReviewed => Err(ConfirmImageError::NotReviewed),
             NewsletterOutcome::NotFound => Err(ConfirmImageError::NotFound),
             NewsletterOutcome::Deleted => Err(ConfirmImageError::Deleted),
             NewsletterOutcome::NotPending => Err(ConfirmImageError::NotPending),

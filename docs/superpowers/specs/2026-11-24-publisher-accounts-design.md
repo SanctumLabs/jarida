@@ -193,6 +193,7 @@ Re-review submission sends nothing. *My call.*
 - **`awaiting_re_review` Publisher:** may unpublish, but may not publish or republish. *My call:* "can't publish anything that isn't already live" also covers republishing.
 - **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish or republish (`403`, "your publisher profile must be verified first"). *User decision:* any of them with Newsletters still live (for example after a re-review was rejected and resubmitted, or an Admin published one for them) may unpublish them, since taking content down is always safe.
 - **`suspended` Publisher:** read-only. Create, edit, publish, republish, unpublish, delete and restore all answer `403`. They may log in and read.
+- **Image uploads.** *User decision:* only a **reviewed** Publisher (`verified` or `awaiting_re_review`), and Owners and Admins, may start or confirm an Icon or Banner upload (`may_upload_images`), so the service gives no CDN hosting to someone no Admin has approved. An **unreviewed** Publisher (`not_submitted`, `awaiting_review` or `rejected`) gets `403`, "your publisher profile must be reviewed before you can upload images"; a `suspended` one keeps "does not allow changes". Removing an image needs only the right to write, so anyone may clean up.
 - *My call:* Owners and Admins keep full override, including republishing a suspended Publisher's Newsletter. It is deliberate, and audited as the Admin.
 
 **Routes.**
