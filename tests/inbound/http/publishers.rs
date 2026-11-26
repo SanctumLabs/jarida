@@ -662,6 +662,62 @@ async fn publishers_cannot_see_each_other() {
     );
 }
 
+/// The id Postgres holds for the Account with `email`.
+async fn account_id(app: &TestApp, email: &str) -> String {
+    sqlx::query_scalar("SELECT id::text FROM accounts WHERE email = $1")
+        .bind(email)
+        .fetch_one(&app.get_test_db().pool())
+        .await
+        .expect("Failed to read the account.")
+}
+
+#[tokio::test]
+async fn inviting_a_removed_publisher_is_409_and_leaves_them_a_publisher() {
+    let app = spawn_app().await;
+    let Staff { owner, .. } = staff(&app).await;
+    sign_up_and_verify(&app, PUBLISHER_EMAIL, "Ada").await;
+    let id = account_id(&app, PUBLISHER_EMAIL).await;
+    let removed = status(
+        &app,
+        Method::DELETE,
+        &format!("/admin/accounts/{id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(removed, 204);
+
+    let refused = send(
+        &app,
+        Method::POST,
+        "/admin/accounts",
+        Some(&owner),
+        Some(json!({"email": PUBLISHER_EMAIL})),
+    )
+    .await;
+
+    assert_eq!(refused.status().as_u16(), 409);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(
+        body["data"]["message"],
+        "this address belongs to a publisher account and cannot be invited as an admin"
+    );
+    let row: (String, String) =
+        sqlx::query_as("SELECT role::text, status::text FROM accounts WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&app.get_test_db().pool())
+            .await
+            .expect("Failed to read the account.");
+    assert_eq!(row, ("publisher".to_string(), "removed".to_string()));
+    let invites: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM invites WHERE account_id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&app.get_test_db().pool())
+            .await
+            .expect("Failed to count the invites.");
+    assert_eq!(invites, 0);
+}
+
 #[tokio::test]
 async fn the_whole_flow_leaves_no_unmatched_changes() {
     let app = spawn_app().await;

@@ -13,7 +13,9 @@ impl From<InviteAdminError> for ApiError {
     fn from(e: InviteAdminError) -> Self {
         match e {
             InviteAdminError::Forbidden => Self::Forbidden(e.to_string()),
-            InviteAdminError::AlreadyActive => Self::Conflict(e.to_string()),
+            InviteAdminError::AlreadyActive | InviteAdminError::IsPublisher => {
+                Self::Conflict(e.to_string())
+            }
             InviteAdminError::NotFound => Self::NotFound(e.to_string()),
             InviteAdminError::Unknown(cause) => cause.into(),
         }
@@ -75,6 +77,19 @@ mod tests {
         let (status, _) = send(&service, post_invite(r#"{"email":"new@example.com"}"#)).await;
 
         assert_eq!(status, 409);
+    }
+
+    #[actix_web::test]
+    async fn inviting_a_publishers_email_is_409_with_why() {
+        let service = StubAccessService::owner(Outcome::IsPublisher);
+
+        let (status, body) = send(&service, post_invite(r#"{"email":"ada@example.com"}"#)).await;
+
+        assert_eq!(status, 409);
+        assert_eq!(
+            body["data"]["message"],
+            "this address belongs to a publisher account and cannot be invited as an admin"
+        );
     }
 
     #[actix_web::test]

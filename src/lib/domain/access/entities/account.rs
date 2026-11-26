@@ -19,9 +19,17 @@ pub struct Account {
 #[error("only an invited account can be activated")]
 pub struct AccountNotInvited;
 
+/// Why an Account cannot be invited again.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("an active account cannot be invited again")]
-pub struct AccountAlreadyActive;
+pub enum ReinviteRefused {
+    #[error("an active account cannot be invited again")]
+    AlreadyActive,
+
+    /// An Invite makes someone an Admin, and must never turn a Publisher into one, whatever
+    /// their Account Status.
+    #[error("a publisher account cannot be invited as an admin")]
+    Publisher,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("only an unverified account can verify its email address")]
@@ -98,10 +106,14 @@ impl Account {
 
     /// Invite the Account again: an Invited one stays Invited (with a new Invite), a Removed one
     /// becomes Invited. Invitations are for Admins, so the Account comes back as an Admin, even
-    /// if it was an Owner. An Active one has nothing to be invited to.
-    pub fn reinvite(&mut self) -> Result<(), AccountAlreadyActive> {
+    /// if it was an Owner. An Active one has nothing to be invited to, and a Publisher, in any
+    /// Account Status, is never made an Admin. Only Publishers are ever Unverified.
+    pub fn reinvite(&mut self) -> Result<(), ReinviteRefused> {
+        if self.role == Role::Publisher || self.status == AccountStatus::Unverified {
+            return Err(ReinviteRefused::Publisher);
+        }
         if self.status == AccountStatus::Active {
-            return Err(AccountAlreadyActive);
+            return Err(ReinviteRefused::AlreadyActive);
         }
         self.status = AccountStatus::Invited;
         self.role = Role::Admin;
@@ -115,7 +127,7 @@ impl Account {
 
 #[cfg(test)]
 mod tests {
-    use super::Account;
+    use super::{Account, ReinviteRefused};
     use crate::domain::access::values::{AccountStatus, Role};
     use crate::domain::shared::ids::AccountId;
     use crate::domain::shared::values::email::EmailAddress;
@@ -169,10 +181,29 @@ mod tests {
     }
 
     #[test]
+    fn a_publisher_in_any_status_cannot_be_reinvited() {
+        // An Invite makes someone an Admin, and must never turn a Publisher into one.
+        for status in [
+            AccountStatus::Removed,
+            AccountStatus::Unverified,
+            AccountStatus::Active,
+        ] {
+            let mut account = Account::restore(AccountId::new(), email(), Role::Publisher, status);
+            assert_eq!(
+                account.reinvite(),
+                Err(ReinviteRefused::Publisher),
+                "{status:?}"
+            );
+            assert_eq!(account.role(), Role::Publisher, "{status:?}");
+            assert_eq!(account.status(), status, "{status:?}");
+        }
+    }
+
+    #[test]
     fn an_active_admin_cannot_be_reinvited() {
         let mut account = invited();
         account.activate().unwrap();
-        assert!(account.reinvite().is_err());
+        assert_eq!(account.reinvite(), Err(ReinviteRefused::AlreadyActive));
         assert_eq!(account.status(), AccountStatus::Active);
     }
 

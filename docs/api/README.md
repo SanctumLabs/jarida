@@ -324,7 +324,11 @@ An Account looks like this; `role` is `owner`, `admin` or `publisher`, `status` 
 
 - **Inviting** (`POST /accounts`) creates an Invited Admin and emails them an Invite, which expires
   after 72 hours (`auth.invite_expiry_hours`). Inviting an Invited Account sends a fresh Invite;
-  inviting a Removed one invites the same Account again; an Active one gets `409`.
+  inviting a Removed one invites the same Account again; an Active one gets
+  `409 the account is already active`. The address of a Publisher Account, in any status
+  (Unverified, Active or Removed), gets
+  `409 this address belongs to a publisher account and cannot be invited as an admin`, and
+  nothing changes: an Invite never turns a Publisher into an Admin.
 - **Resending** (`POST /accounts/{id}/invite`) replaces the usable Invite with a new one, so the
   old link stops working. An Active Account gets `409`.
 - **Revoking** (`DELETE /accounts/{id}/invite`) stops the usable Invite working. The Account stays
@@ -425,8 +429,9 @@ Owners and Admins (bearer token) review Publisher Profiles. A Publisher gets `40
   `awaiting_re_review` first, then those `awaiting_review`, each oldest request first. With
   `?status=<Review Status>` it lists the Publishers in that status instead; an unknown status is
   `400`. `page` starts at 1 and `per_page` defaults to 20. Removed Accounts are left out, and so are
-  Accounts that are no longer Publishers (a former Publisher invited back as an Admin); the
-  detail of one answers `404`.
+  Accounts that are no longer Publishers (an Invite never makes a Publisher an Admin now, but
+  an Account invited back before that rule may still hold its old Profile); the detail of one
+  answers `404`.
 - **The detail** (`GET /publishers/{id}`) adds the whole Profile, the legal name included, the
   Account's `email` and `created_at`, `status_before_suspend` and `re_review_pending` (set while
   `suspended`), the Profile's `version`, and the Publisher's Newsletters in any status, as

@@ -89,6 +89,11 @@ pub enum InviteAdminError {
     #[error("the account is already active")]
     AlreadyActive,
 
+    /// The address belongs to a Publisher Account, in any Account Status. An Invite never turns
+    /// a Publisher into an Admin.
+    #[error("this address belongs to a publisher account and cannot be invited as an admin")]
+    IsPublisher,
+
     /// No such Account, or (when resending) one that was removed.
     #[error("account not found")]
     NotFound,

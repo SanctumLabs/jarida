@@ -207,7 +207,7 @@ A second review of a Verified Profile that changed its Legal Name or Organisatio
 _Avoid_: re-verification, recheck
 
 **Review Queue**:
-The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts, and of Accounts that are no longer Publishers (one invited back as an Admin keeps its old Profile), are left out. An Admin may instead list the Profiles in one Review Status (`?status=`), oldest request first.
+The Publisher Profiles waiting for an Admin: those awaiting_re_review first, then those awaiting_review, each oldest request first. Profiles of Removed Accounts, and of Accounts that are no longer Publishers, are left out. An Invite never turns a Publisher into an Admin, but an Account invited back as an Admin before that rule keeps its old Profile. An Admin may instead list the Profiles in one Review Status (`?status=`), oldest request first.
 _Avoid_: inbox, backlog, pending list
 
 **Viewed Version**:
@@ -243,7 +243,7 @@ How an Account proves who it is. Only the password kind exists now; OAuth is a l
 _Avoid_: login, auth
 
 **Invite**:
-The Owner's offer to make someone an Admin, delivered by email. It carries an Invite Token.
+The Owner's offer to make someone an Admin, delivered by email. It carries an Invite Token. The address of a Publisher Account, whatever its Account Status (Removed included), cannot be invited: an Invite never turns a Publisher into an Admin.
 _Avoid_: signup link, registration
 
 **Invite Token**:

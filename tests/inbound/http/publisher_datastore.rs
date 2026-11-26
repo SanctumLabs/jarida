@@ -1227,15 +1227,16 @@ async fn the_review_queue_puts_re_review_first_oldest_first_and_leaves_out_remov
 }
 
 #[tokio::test]
-async fn a_former_publisher_reinvited_as_an_admin_is_no_longer_reviewed() {
+async fn an_account_that_is_no_longer_a_publisher_is_no_longer_reviewed() {
     let db = spawn_db().await;
     let store = store(&db);
     let admin = owner(&store).await;
     let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
     awaiting_review(&store, &mut profile, at(10)).await;
 
-    // An Owner removes the Publisher, then invites the address back: it returns as an Admin and
-    // keeps its old Profile row.
+    // The Account is removed and stored again as an Invited Admin, keeping its old Profile row.
+    // The access service never invites a Publisher (`Account::reinvite` refuses), but an
+    // Account invited back before that rule may hold such a row, and the queue must skip it.
     let mut account = publisher.clone();
     account.remove();
     store
@@ -1249,8 +1250,12 @@ async fn a_former_publisher_reinvited_as_an_admin_is_no_longer_reviewed() {
         )
         .await
         .unwrap();
-    account.reinvite().unwrap();
-    assert_eq!(account.role(), Role::Admin);
+    let account = Account::restore(
+        account.id(),
+        account.email().clone(),
+        Role::Admin,
+        AccountStatus::Invited,
+    );
     store
         .save_invite(
             &account,

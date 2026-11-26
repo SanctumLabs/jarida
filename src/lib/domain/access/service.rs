@@ -3,7 +3,7 @@ Module `service` provides the canonical implementation of the [AuthenticationSer
 [AdminServicePort] ports. All access-domain logic is defined here.
 */
 
-use crate::domain::access::entities::account::Account;
+use crate::domain::access::entities::account::{Account, ReinviteRefused};
 use crate::domain::access::entities::id::SessionId;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
@@ -240,21 +240,20 @@ where
                     Account::invited_admin(email.clone()),
                     AuditAction::AccountInvited,
                 ),
-                Some(account) => match account.status() {
-                    // An Unverified Account is a Publisher that signed up, never an Invite, so
-                    // it is never turned into an Admin here.
-                    AccountStatus::Active | AccountStatus::Unverified => {
-                        return Err(InviteAdminError::AlreadyActive);
-                    }
-                    AccountStatus::Invited => (account, AuditAction::InviteResent),
-                    AccountStatus::Removed => {
-                        let mut account = account;
-                        account.reinvite().map_err(|e| {
-                            anyhow::Error::new(e).context("reinviting a removed account failed")
-                        })?;
-                        (account, AuditAction::AccountInvited)
-                    }
-                },
+                // The Account decides whether it can be invited again: never while Active, and
+                // never when it is a Publisher, whatever its Account Status.
+                Some(mut account) => {
+                    let action = if account.status() == AccountStatus::Invited {
+                        AuditAction::InviteResent
+                    } else {
+                        AuditAction::AccountInvited
+                    };
+                    account.reinvite().map_err(|e| match e {
+                        ReinviteRefused::AlreadyActive => InviteAdminError::AlreadyActive,
+                        ReinviteRefused::Publisher => InviteAdminError::IsPublisher,
+                    })?;
+                    (account, action)
+                }
             };
             match self
                 .issue_invite(caller, &account, read_status, action)
@@ -2202,6 +2201,41 @@ mod tests {
         assert_matches!(result, Err(InviteAdminError::AlreadyActive));
         assert!(f.sender.sent().is_empty());
         assert_eq!(f.datastore.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn inviting_a_publisher_is_refused_and_changes_nothing() {
+        // An Invite must never turn a Publisher into an Admin, whatever their Account Status.
+        for status in [
+            AccountStatus::Removed,
+            AccountStatus::Unverified,
+            AccountStatus::Active,
+        ] {
+            let f = fixture();
+            let owner = owner_caller(&f);
+            let publisher = Account::restore(AccountId::new(), invitee(), Role::Publisher, status);
+            f.datastore.with_account(&publisher, None);
+            let audit = f.datastore.audit().len();
+
+            let result = f.service.invite_admin(&owner, &invitee()).await;
+
+            assert_matches!(result, Err(InviteAdminError::IsPublisher), "{status:?}");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "this address belongs to a publisher account and cannot be invited as an admin"
+            );
+            let stored = f
+                .datastore
+                .find_account(&publisher.id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.role(), Role::Publisher, "{status:?}");
+            assert_eq!(stored.status(), status, "{status:?}");
+            assert!(f.datastore.invites_of(&publisher.id()).is_empty());
+            assert!(f.sender.sent().is_empty());
+            assert_eq!(f.datastore.audit().len(), audit, "{status:?}");
+        }
     }
 
     #[tokio::test]

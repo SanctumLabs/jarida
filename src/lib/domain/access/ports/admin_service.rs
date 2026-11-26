@@ -39,12 +39,14 @@ pub trait AdminServicePort: Send + Sync + Clone + 'static {
 
     /// Invite an Admin by Email Address and send them the Invite. An Invited Account is sent a
     /// fresh Invite (the old one stops working); a Removed Account is invited again under the
-    /// same [AccountId].
+    /// same [AccountId], unless it is a Publisher.
     ///
     /// # Errors
     ///
     /// - [InviteAdminError::Forbidden] unless the caller may manage admins.
     /// - [InviteAdminError::AlreadyActive] if the Account is Active.
+    /// - [InviteAdminError::IsPublisher] if the Account is a Publisher, in any Account Status;
+    ///   nothing changes.
     /// - [InviteAdminError::Unknown] if the email could not be sent; the Invite is kept and
     ///   [Self::resend_invite] can try again.
     fn invite_admin(
