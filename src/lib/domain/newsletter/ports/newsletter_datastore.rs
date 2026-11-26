@@ -48,6 +48,11 @@ pub enum StartImageUploadStoreError {
     #[error("the newsletter is deleted")]
     Deleted,
 
+    /// The Owner's Publisher standing is no longer the one the caller acted on, as for
+    /// [UpdateNewsletterStoreError::StandingChanged].
+    #[error("the publisher's standing changed while the upload was being started")]
+    StandingChanged,
+
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
 }
@@ -61,6 +66,11 @@ pub enum ConfirmImageStoreError {
     /// The Newsletter is Deleted: it was not when the caller read it.
     #[error("the newsletter changed while its image was being changed")]
     StatusChanged,
+
+    /// The Owner's Publisher standing is no longer the one the caller acted on, as for
+    /// [UpdateNewsletterStoreError::StandingChanged].
+    #[error("the publisher's standing changed while the image was being changed")]
+    StandingChanged,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -106,9 +116,10 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// as [Self::insert] does when the name collides.
     ///
     /// A Publisher's Publish, Unpublish, edit, Delete and Restore pass `expected_standing`, the
-    /// standing the Publisher was authenticated with. The datastore then re-checks it against the stored Publisher
-    /// Profile of the Newsletter's Owner, under a lock that a change of that Profile waits for,
-    /// so the write cannot land after a suspension that the caller did not see.
+    /// standing the Publisher was authenticated with. The datastore then re-checks it against the
+    /// stored Publisher Profile of the Newsletter's Owner, under a lock that a change of that
+    /// Profile waits for, so the write cannot land after a suspension that the caller did not see.
+    /// The image writes below re-check it the same way.
     ///
     /// # Errors
     ///
@@ -157,20 +168,26 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         owner: Option<&AccountId>,
     ) -> impl Future<Output = Result<Vec<Newsletter>, anyhow::Error>> + Send;
 
-    /// Asynchronously record that an upload of `kind` for the Newsletter was issued under `key`:
-    /// it is `pending` until `expires_at`.
+    /// Asynchronously record that an upload of `kind` for the Newsletter, which the caller read,
+    /// was issued under `key`: it is `pending` until `expires_at`.
+    ///
+    /// A Publisher passes `expected_standing`, re-checked as in [Self::update], before the
+    /// Newsletter's row is locked.
     ///
     /// # Errors
     ///
+    /// - MUST return [StartImageUploadStoreError::StandingChanged] when `expected_standing` is
+    ///   given and does not match, as in [Self::update]. Nothing is persisted then.
     /// - MUST return [StartImageUploadStoreError::Deleted] unless the Newsletter is Draft,
-    ///   Published or Unpublished, judged under a lock that waits for an uncommitted Delete. Nothing is persisted
-    ///   then.
+    ///   Published or Unpublished, judged under a lock that waits for an uncommitted Delete.
+    ///   Nothing is persisted then.
     fn start_image_upload(
         &self,
-        id: &NewsletterId,
+        newsletter: &Newsletter,
         kind: ImageKind,
         key: &ObjectKey,
         expires_at: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), StartImageUploadStoreError>> + Send;
 
@@ -178,7 +195,13 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// Newsletter, which the caller read and gave that image. The previous `current` image
     /// becomes `replaced`, and its key is returned.
     ///
+    /// A Publisher passes `expected_standing`, re-checked as in [Self::update], before the
+    /// Newsletter's row is locked.
+    ///
     /// # Errors
+    ///
+    /// - MUST return [ConfirmImageStoreError::StandingChanged] when `expected_standing` is given
+    ///   and does not match, as in [Self::update].
     ///
     /// Under the Newsletter's row lock, atomically with writing:
     ///
@@ -187,6 +210,7 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// - MUST return [ConfirmImageStoreError::StatusChanged] if the Newsletter is Deleted.
     ///
     /// Nothing is persisted then.
+    #[allow(clippy::too_many_arguments)]
     fn confirm_image(
         &self,
         newsletter: &Newsletter,
@@ -194,20 +218,27 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         key: &ObjectKey,
         size_bytes: u64,
         content_type: ImageContentType,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<Option<ObjectKey>, ConfirmImageStoreError>> + Send;
 
     /// Asynchronously clear the image of `kind` of the Newsletter, which the caller read and
     /// cleared. The `current` image becomes `replaced`, and its key is returned.
     ///
+    /// A Publisher passes `expected_standing`, re-checked as in [Self::update], before the
+    /// Newsletter's row is locked.
+    ///
     /// # Errors
     ///
+    /// - MUST return [ConfirmImageStoreError::StandingChanged] when `expected_standing` is given
+    ///   and does not match, as in [Self::update]. Nothing is persisted then.
     /// - MUST return [ConfirmImageStoreError::StatusChanged] if the Newsletter is Deleted, under
     ///   its row lock.
     fn remove_image(
         &self,
         newsletter: &Newsletter,
         kind: ImageKind,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<Option<ObjectKey>, ConfirmImageStoreError>> + Send;
 }

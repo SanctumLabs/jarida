@@ -195,10 +195,11 @@ async fn start_upload(
 ) {
     store
         .start_image_upload(
-            newsletter.id(),
+            newsletter,
             kind,
             object_key,
             Utc::now() + ttl,
+            None,
             &event(by, AuditAction::NewsletterImageUploadStarted, newsletter),
         )
         .await
@@ -228,6 +229,7 @@ async fn confirm(
             object_key,
             2_048,
             ImageContentType::Png,
+            None,
             &event(by, AuditAction::NewsletterImageChanged, newsletter),
         )
         .await
@@ -753,6 +755,7 @@ async fn confirming_an_image_replaces_the_current_one() {
         .remove_image(
             &newsletter,
             ImageKind::Icon,
+            None,
             &event(by, AuditAction::NewsletterImageRemoved, &newsletter),
         )
         .await
@@ -884,6 +887,7 @@ async fn images_of_a_deleted_newsletter_cannot_change() {
             .remove_image(
                 &read,
                 ImageKind::Icon,
+                None,
                 &event(by, AuditAction::NewsletterImageRemoved, &read)
             )
             .await,
@@ -1230,10 +1234,11 @@ async fn an_upload_start_waits_for_an_in_flight_delete_and_is_then_refused() {
         async move {
             store
                 .start_image_upload(
-                    newsletter.id(),
+                    &newsletter,
                     ImageKind::Icon,
                     &object_key,
                     Utc::now() + TimeDelta::minutes(15),
+                    None,
                     &event(by, AuditAction::NewsletterImageUploadStarted, &newsletter),
                 )
                 .await

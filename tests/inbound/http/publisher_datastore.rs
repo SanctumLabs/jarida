@@ -23,11 +23,15 @@ use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::ports::dto::newsletter::Page;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::{
-    NewsletterDatastorePort, UpdateNewsletterStoreError,
+    ConfirmImageStoreError, NewsletterDatastorePort, StartImageUploadStoreError,
+    UpdateNewsletterStoreError,
 };
 use jarida_lib::domain::newsletter::values::description::Description;
+use jarida_lib::domain::newsletter::values::image_content_type::ImageContentType;
+use jarida_lib::domain::newsletter::values::image_kind::ImageKind;
 use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use jarida_lib::domain::newsletter::values::object_key::ObjectKey;
 use jarida_lib::domain::newsletter::values::slug::Slug;
 use jarida_lib::domain::shared::ids::{AccountId, NewsletterId};
 use jarida_lib::domain::shared::values::email::EmailAddress;
@@ -1013,6 +1017,169 @@ async fn a_publish_racing_a_suspension_leaves_it_unpublished() {
     assert_eq!(
         newsletter_status(&db.pool(), read.id()).await,
         "unpublished"
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+fn image_event(by: AccountId, action: AuditAction, newsletter: &Newsletter) -> AuditEvent {
+    AuditEvent::now(
+        Actor::Account(by),
+        action,
+        Resource::newsletter(newsletter.id()),
+    )
+    .with_detail("kind", "icon")
+}
+
+/// An image write takes the Profile `FOR SHARE` before the Newsletter row, so one that waits on
+/// a suspension sees it once it commits and is refused; later ones are refused outright.
+#[tokio::test]
+async fn image_writes_racing_a_suspension_are_refused() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+    verified(&store, &mut profile, &admin).await;
+    let draft = insert_newsletter(&db, publisher.id(), "Ada One", NewsletterStatus::Draft).await;
+    let newsletters = newsletters(&db);
+    let as_verified = PublisherStanding {
+        review_status: ReviewStatus::Verified,
+    };
+    // A current Icon and a pending upload, stored while they were still Verified.
+    let current = ObjectKey::upload(draft.id(), ImageKind::Icon, Uuid::new_v4());
+    let pending = ObjectKey::upload(draft.id(), ImageKind::Icon, Uuid::new_v4());
+    for key in [&current, &pending] {
+        newsletters
+            .start_image_upload(
+                &draft,
+                ImageKind::Icon,
+                key,
+                Utc::now() + TimeDelta::minutes(15),
+                Some(&as_verified),
+                &image_event(
+                    publisher.id(),
+                    AuditAction::NewsletterImageUploadStarted,
+                    &draft,
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let mut with_icon = draft.clone();
+    with_icon
+        .set_image(ImageKind::Icon, Some(current.clone()))
+        .unwrap();
+    newsletters
+        .confirm_image(
+            &with_icon,
+            ImageKind::Icon,
+            &current,
+            12,
+            ImageContentType::Png,
+            Some(&as_verified),
+            &image_event(publisher.id(), AuditAction::NewsletterImageChanged, &draft),
+        )
+        .await
+        .unwrap();
+    let images = count(&db.pool(), "SELECT count(*) FROM newsletter_images").await;
+
+    // A suspension holds the Profile.
+    let mut hold = begin_audited(&db, admin.id(), "publisher.suspended").await;
+    sqlx::query("SELECT 1 FROM publisher_profiles WHERE account_id = $1 FOR UPDATE")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE publisher_profiles SET review_status = 'suspended', \
+         status_before_suspend = 'verified', version = version + 1 WHERE account_id = $1",
+    )
+    .bind(publisher.id().as_uuid())
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+
+    // The Publisher starts another upload, having read their standing as Verified.
+    let starting = {
+        let newsletters = newsletters.clone();
+        let draft = draft.clone();
+        let by = publisher.id();
+        tokio::spawn(async move {
+            newsletters
+                .start_image_upload(
+                    &draft,
+                    ImageKind::Icon,
+                    &ObjectKey::upload(draft.id(), ImageKind::Icon, Uuid::new_v4()),
+                    Utc::now() + TimeDelta::minutes(15),
+                    Some(&PublisherStanding {
+                        review_status: ReviewStatus::Verified,
+                    }),
+                    &image_event(by, AuditAction::NewsletterImageUploadStarted, &draft),
+                )
+                .await
+        })
+    };
+    wait_until_blocked(&db, "publisher_profiles", &starting).await;
+    hold.commit().await.unwrap();
+
+    assert_matches!(
+        starting.await.unwrap(),
+        Err(StartImageUploadStoreError::StandingChanged)
+    );
+    let mut confirmed = with_icon.clone();
+    confirmed
+        .set_image(ImageKind::Icon, Some(pending.clone()))
+        .unwrap();
+    assert_matches!(
+        newsletters
+            .confirm_image(
+                &confirmed,
+                ImageKind::Icon,
+                &pending,
+                12,
+                ImageContentType::Png,
+                Some(&as_verified),
+                &image_event(publisher.id(), AuditAction::NewsletterImageChanged, &draft),
+            )
+            .await,
+        Err(ConfirmImageStoreError::StandingChanged)
+    );
+    let mut removed = with_icon.clone();
+    removed.set_image(ImageKind::Icon, None).unwrap();
+    assert_matches!(
+        newsletters
+            .remove_image(
+                &removed,
+                ImageKind::Icon,
+                Some(&as_verified),
+                &image_event(publisher.id(), AuditAction::NewsletterImageRemoved, &draft),
+            )
+            .await,
+        Err(ConfirmImageStoreError::StandingChanged)
+    );
+
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM newsletter_images").await,
+        images
+    );
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM newsletter_images WHERE object_key = ANY($1) ORDER BY status",
+    )
+    .bind(vec![
+        current.as_ref().to_string(),
+        pending.as_ref().to_string(),
+    ])
+    .fetch_all(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(statuses, ["current", "pending"]);
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM audit_events WHERE action IN \
+             ('newsletter.image_changed', 'newsletter.image_removed')"
+        )
+        .await,
+        1
     );
     assert_no_unmatched_changes(&db.pool()).await;
 }

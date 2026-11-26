@@ -312,6 +312,21 @@ impl NewsletterDatastore {
             })
     }
 
+    /// Whether the Owner of `newsletter` still has `expected_standing`, read through
+    /// [`Self::publisher_standing_for_update`], whose lock lasts until `tx` ends. `true` when no
+    /// standing is expected. The caller takes it before any Newsletter row.
+    async fn standing_holds(
+        tx: &mut Transaction<'_, Postgres>,
+        newsletter: &Newsletter,
+        expected_standing: Option<&PublisherStanding>,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(expected) = expected_standing else {
+            return Ok(true);
+        };
+        let stored = Self::publisher_standing_for_update(tx, newsletter.owner_id()).await?;
+        Ok(stored == Some(expected.review_status))
+    }
+
     /// One attempt to store `newsletter` under the first free Slug.
     async fn try_insert(
         &self,
@@ -463,12 +478,8 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         let name_key = newsletter.name().key();
 
         // The Owner's Profile is locked before any Newsletter row.
-        if let Some(expected) = expected_standing {
-            let stored =
-                Self::publisher_standing_for_update(&mut tx, newsletter.owner_id()).await?;
-            if stored != Some(expected.review_status) {
-                return Err(UpdateNewsletterStoreError::StandingChanged);
-            }
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(UpdateNewsletterStoreError::StandingChanged);
         }
 
         // The Newsletter and every other one that holds the name, locked in one statement in id
@@ -642,17 +653,23 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     #[tracing::instrument(
         name = "Start an image upload in the database",
         skip_all,
-        fields(newsletter_id = %id.as_uuid(), kind = kind.as_str())
+        fields(newsletter_id = %newsletter.id().as_uuid(), kind = kind.as_str())
     )]
     async fn start_image_upload(
         &self,
-        id: &NewsletterId,
+        newsletter: &Newsletter,
         kind: ImageKind,
         key: &ObjectKey,
         expires_at: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<(), StartImageUploadStoreError> {
+        let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(StartImageUploadStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
 
         // The foreign key only takes `FOR KEY SHARE`, which a Delete's `FOR NO KEY UPDATE` does
@@ -702,11 +719,16 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         key: &ObjectKey,
         size_bytes: u64,
         content_type: ImageContentType,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let size_bytes = i64::try_from(size_bytes).context("the image size is too large")?;
         let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(ConfirmImageStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
         let status = Self::lock_newsletter(&mut tx, id).await?;
 
@@ -755,10 +777,15 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         kind: ImageKind,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(ConfirmImageStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
         let status = Self::lock_newsletter(&mut tx, id).await?;
         if status.is_none_or(|status| status == NewsletterStatus::Deleted) {

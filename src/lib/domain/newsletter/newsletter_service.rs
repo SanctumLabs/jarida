@@ -98,7 +98,7 @@ where
 }
 
 /// The standing the datastore re-checks under lock when `caller` makes a Newsletter live, takes it
-/// down, edits or deletes it. Staff have none to check.
+/// down, edits, deletes or restores it, or changes its images. Staff have none to check.
 fn expected_standing(caller: &AuthenticatedAccount) -> Option<&PublisherStanding> {
     if caller.account.role().is_staff() {
         None
@@ -583,10 +583,23 @@ where
         // refusal here (the Newsletter was Deleted since it was read) discards the issued URL
         // unseen. Issuing is local signing; the object is not written until the caller PUTs.
         self.datastore
-            .start_image_upload(id, kind, &upload.object_key, upload.expires_at, &audit)
+            .start_image_upload(
+                &newsletter,
+                kind,
+                &upload.object_key,
+                upload.expires_at,
+                expected_standing(caller),
+                &audit,
+            )
             .await
             .map_err(|e| match e {
                 StartImageUploadStoreError::Deleted => ImageUploadError::Deleted,
+                // A suspension the caller did not see. Nothing was stored, and a retry would
+                // find the same stored standing, so the upload is refused at once.
+                StartImageUploadStoreError::StandingChanged => {
+                    tracing::debug!("the publisher's standing changed while starting an upload");
+                    ImageUploadError::Forbidden
+                }
                 StartImageUploadStoreError::Unknown(e) => e.into(),
             })?;
         Ok(upload)
@@ -602,6 +615,8 @@ where
     ) -> Result<Newsletter, ConfirmImageError> {
         // What the uploaded object turned out to be, looked at once however often we retry.
         let mut inspected = None;
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
                 .find_managed(caller, id)
@@ -659,7 +674,15 @@ where
             );
             match self
                 .datastore
-                .confirm_image(&newsletter, kind, &key, size_bytes, content_type, &audit)
+                .confirm_image(
+                    &newsletter,
+                    kind,
+                    &key,
+                    size_bytes,
+                    content_type,
+                    expected_standing(caller),
+                    &audit,
+                )
                 .await
             {
                 Ok(replaced) => {
@@ -672,10 +695,18 @@ where
                     return Err(ConfirmImageError::NotPending);
                 }
                 Err(ConfirmImageStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while confirming; looking again");
+                }
+                Err(ConfirmImageStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while confirming");
                 }
                 Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(ConfirmImageError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -687,6 +718,8 @@ where
         id: &NewsletterId,
         kind: ImageKind,
     ) -> Result<Newsletter, RemoveImageError> {
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
                 .find_managed(caller, id)
@@ -707,7 +740,11 @@ where
                 &newsletter,
                 kind,
             );
-            match self.datastore.remove_image(&newsletter, kind, &audit).await {
+            match self
+                .datastore
+                .remove_image(&newsletter, kind, expected_standing(caller), &audit)
+                .await
+            {
                 Ok(removed) => {
                     if let Some(removed) = removed {
                         self.discard(&removed).await;
@@ -715,13 +752,21 @@ where
                     return Ok(newsletter);
                 }
                 Err(ConfirmImageStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while removing; looking again");
+                }
+                Err(ConfirmImageStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while removing");
                 }
                 Err(ConfirmImageStoreError::NotPending) => {
                     return Err(anyhow::anyhow!("removing an image found a pending upload").into());
                 }
                 Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(RemoveImageError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -926,6 +971,18 @@ mod tests {
             }
         }
 
+        /// Whether the Owner's stored Profile still has the standing the caller acted on, when
+        /// one is expected.
+        fn standing_holds(
+            &self,
+            newsletter: &Newsletter,
+            expected_standing: Option<&PublisherStanding>,
+        ) -> bool {
+            expected_standing.is_none_or(|expected| {
+                self.standings.get(newsletter.owner_id()) == Some(&expected.review_status)
+            })
+        }
+
         fn stored_is_deleted(&self, id: &NewsletterId) -> bool {
             self.live()
                 .find(|n| n.id() == id)
@@ -1070,9 +1127,7 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
             // The Owner's Profile is checked first, as the real datastore locks it first.
-            if let Some(expected) = expected_standing
-                && state.standings.get(newsletter.owner_id()) != Some(&expected.review_status)
-            {
+            if !state.standing_holds(newsletter, expected_standing) {
                 return Err(UpdateNewsletterStoreError::StandingChanged);
             }
             let stored_status = state
@@ -1110,14 +1165,19 @@ mod tests {
 
         async fn start_image_upload(
             &self,
-            id: &NewsletterId,
+            newsletter: &Newsletter,
             kind: ImageKind,
             key: &ObjectKey,
             expires_at: DateTime<Utc>,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<(), StartImageUploadStoreError> {
+            let id = newsletter.id();
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(StartImageUploadStoreError::StandingChanged);
+            }
             if state.stored_is_deleted(id) {
                 return Err(StartImageUploadStoreError::Deleted);
             }
@@ -1138,10 +1198,14 @@ mod tests {
             key: &ObjectKey,
             _size_bytes: u64,
             _content_type: ImageContentType,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(ConfirmImageStoreError::StandingChanged);
+            }
             let pending = state.images.iter().any(|i| {
                 &i.newsletter == newsletter.id()
                     && i.kind == kind
@@ -1163,10 +1227,14 @@ mod tests {
             &self,
             newsletter: &Newsletter,
             kind: ImageKind,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(ConfirmImageStoreError::StandingChanged);
+            }
             if state.stored_is_deleted(newsletter.id()) {
                 return Err(ConfirmImageStoreError::StatusChanged);
             }
@@ -3253,6 +3321,64 @@ mod tests {
                 NewsletterStatus::Deleted
             );
         }
+    }
+
+    #[tokio::test]
+    async fn image_writes_whose_standing_changed_are_forbidden() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        // The Banner is current; an Icon upload is pending.
+        let banner = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        let newsletter = f
+            .service
+            .confirm_image(
+                &verified,
+                newsletter.id(),
+                ImageKind::Banner,
+                banner.clone(),
+            )
+            .await
+            .unwrap();
+        let icon = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        // An Admin suspends them after this request was authenticated as Verified.
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        let started = f
+            .service
+            .start_image_upload(
+                &verified,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                12,
+            )
+            .await;
+        let confirmed = f
+            .service
+            .confirm_image(&verified, newsletter.id(), ImageKind::Icon, icon.clone())
+            .await;
+        let removed = f
+            .service
+            .remove_image(&verified, newsletter.id(), ImageKind::Banner)
+            .await;
+
+        assert_matches!(started, Err(ImageUploadError::Forbidden));
+        assert_matches!(confirmed, Err(ConfirmImageError::Forbidden));
+        assert_matches!(removed, Err(RemoveImageError::Forbidden));
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.datastore.image_statuses(&banner), [ImageStatus::Current]);
+        assert_matches!(
+            f.datastore.image_statuses(&icon).as_slice(),
+            [ImageStatus::Pending { .. }]
+        );
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap().unwrap(),
+            newsletter
+        );
+        assert!(f.images.deleted().is_empty());
     }
 
     #[tokio::test]
