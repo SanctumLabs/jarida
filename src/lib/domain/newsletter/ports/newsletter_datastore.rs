@@ -105,8 +105,8 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// Slug, `created_by` and images, including its `owner_id` and `status_before_delete`. Purges
     /// as [Self::insert] does when the name collides.
     ///
-    /// A Publisher's Publish, Unpublish, edit, Delete, and Restore that goes live pass
-    /// `expected_standing`, the standing the Publisher was authenticated with. The datastore then re-checks it against the stored Publisher
+    /// A Publisher's Publish, Unpublish, edit, Delete and Restore pass `expected_standing`, the
+    /// standing the Publisher was authenticated with. The datastore then re-checks it against the stored Publisher
     /// Profile of the Newsletter's Owner, under a lock that a change of that Profile waits for,
     /// so the write cannot land after a suspension that the caller did not see.
     ///

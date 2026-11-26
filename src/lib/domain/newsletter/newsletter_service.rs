@@ -464,6 +464,8 @@ where
         let staff = caller.account.role().is_staff();
         // Whether the last attempt found the caller's standing changed under lock.
         let mut standing_changed = false;
+        // Whether the last attempt would have made the Newsletter live again.
+        let mut went_live = false;
         for _ in 0..ATTEMPTS {
             let Some(mut newsletter) = self.datastore.find(id).await? else {
                 // Reads hide a purged Newsletter, but it was Permanently Deleted, not never there.
@@ -497,13 +499,16 @@ where
             if goes_live && !may_publish(caller) {
                 return Err(RestoreNewsletterError::NotVerified);
             }
+            went_live = goes_live;
             let audit = event(caller, AuditAction::NewsletterRestored, &newsletter);
             match self
                 .datastore
                 .update(
                     &newsletter,
                     read_status,
-                    expected_standing(caller).filter(|_| goes_live),
+                    // Every Restore is a write, so a suspension the caller did not see refuses
+                    // it, whatever status it restores to.
+                    expected_standing(caller),
                     self.purgeable_before(&now),
                     &audit,
                 )
@@ -528,10 +533,14 @@ where
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
         }
-        // Only a restore that goes live checks the standing, so a change took away the right to
-        // Publish, as for a publish.
+        // A restore that goes live needed the right to Publish, so a change took that away; any
+        // other restore needed only the right to write, so a change took that away.
         if standing_changed {
-            return Err(RestoreNewsletterError::NotVerified);
+            return Err(if went_live {
+                RestoreNewsletterError::NotVerified
+            } else {
+                RestoreNewsletterError::Forbidden
+            });
         }
         Err(changed_concurrently().into())
     }
@@ -3209,6 +3218,41 @@ mod tests {
             f.datastore.find(newsletter.id()).await.unwrap().unwrap(),
             newsletter
         );
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_does_not_go_live_whose_standing_changed_is_forbidden() {
+        for unpublish in [false, true] {
+            let f = fixture();
+            let verified = publisher(&f, ReviewStatus::Verified);
+            let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+            if unpublish {
+                f.service.publish(&verified, newsletter.id()).await.unwrap();
+                f.service
+                    .unpublish(&verified, newsletter.id())
+                    .await
+                    .unwrap();
+            }
+            f.service.delete(&verified, newsletter.id()).await.unwrap();
+            // An Admin suspends them after this request was authenticated as Verified.
+            f.datastore
+                .with_standing(verified.account.id(), ReviewStatus::Suspended);
+            let audit = f.datastore.audit().len();
+
+            let restored = f.service.restore(&verified, newsletter.id()).await;
+
+            assert_matches!(restored, Err(RestoreNewsletterError::Forbidden));
+            assert_eq!(f.datastore.audit().len(), audit);
+            assert_eq!(
+                f.datastore
+                    .find(newsletter.id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                NewsletterStatus::Deleted
+            );
+        }
     }
 
     #[tokio::test]
