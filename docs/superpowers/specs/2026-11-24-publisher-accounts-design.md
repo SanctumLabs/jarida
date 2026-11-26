@@ -103,7 +103,7 @@ The design has failed, even if it technically works, if any of these happen:
 - **Sign-up.** `POST /api/v1/publishers/sign-up` with `{email, display_name}` always answers `202`, whatever happens.
   - **Email not in use:** creates an `Unverified` Publisher Account with no Credential, and an empty Publisher Profile holding the display name, then emails a verification link.
   - **Email used by an `Unverified` Publisher Account:** creates nothing and re-sends a fresh verification link, the same as resend. *My call.*
-  - **Email used by any other Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in or reset your password."
+  - **Email used by any other Account:** creates nothing, and emails that address instead: "someone tried to sign up with your address; if it was you, log in; if you can't, contact the service operator." *User decision:* there is no self-service password reset yet, so the email does not promise one (follow-up issue).
   - Either way, the response does not reveal which case happened.
 - **No password at sign-up.** The password is set at verification, as with accepting an invite. Whoever signs up with someone else's address never holds a password for that Account, so a later verification by the real owner cannot hand an attacker a working login (account pre-hijacking). *User decision.*
 - **Password rules** are the existing ones from project 1.
@@ -191,7 +191,7 @@ Re-review submission sends nothing. *My call.*
 - **Owners and Admins:** publish, unpublish and republish anything.
 - **Verified Publisher:** all three, on their own Newsletters.
 - **`awaiting_re_review` Publisher:** may unpublish, but may not publish or republish. *My call:* "can't publish anything that isn't already live" also covers republishing.
-- **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish (`403`, "your publisher profile must be verified first"). *My call:* a `rejected` Publisher with Newsletters still live may unpublish them, since taking content down is always safe, but can't republish.
+- **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish or republish (`403`, "your publisher profile must be verified first"). *User decision:* any of them with Newsletters still live (for example after a re-review was rejected and resubmitted, or an Admin published one for them) may unpublish them, since taking content down is always safe.
 - **`suspended` Publisher:** read-only. Create, edit, publish, republish, unpublish, delete and restore all answer `403`. They may log in and read.
 - *My call:* Owners and Admins keep full override, including republishing a suspended Publisher's Newsletter. It is deliberate, and audited as the Admin.
 
@@ -207,6 +207,10 @@ Re-review submission sends nothing. *My call.*
 - records the removal's Audit Event first, followed by `newsletter.unpublished` per Newsletter with detail `reason: "owner_removed"`.
 
 Drafts and Unpublished Newsletters stay as they are. Owners and Admins can still manage, delete or restore them. A removed Account can't log in, so its Newsletters can only come back through an Admin.
+
+### Re-inviting a former Publisher
+
+- An Owner's invite to the address of a Removed Publisher Account answers `409` and changes nothing. *User decision:* an invite must never turn a Publisher into an Admin.
 
 ### Unpublish
 
