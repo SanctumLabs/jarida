@@ -95,9 +95,15 @@ publishers:
   # all addresses. Counted in memory, so per server instance.
   sign_up_requests_per_ip: 10
   sign_up_ip_period_minutes: 60
-  # Read the client IP from the right-most hop of Forwarded or X-Forwarded-For instead of the
-  # TCP peer. Only behind a reverse proxy that sets that header.
-  trust_forwarded_for: false
+  # Where the client IP of that limit comes from: none (the TCP peer only), x_forwarded_for or
+  # forwarded. Name only a header your reverse proxies set; any other is the client's own.
+  client_ip_header: none
+  # How many reverse proxies append to that header: the client IP is the entry this many from
+  # the right. At least 1.
+  trusted_proxy_hops: 1
+  # At most this many clients (IPv4 addresses, IPv6 /64s) are tracked; when all their windows
+  # are running, a new client is refused. At least 1.
+  max_sign_up_clients: 100000
   # `verification_url` has no default: the page a verification link opens, with the token
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_PUBLISHERS__VERIFICATION_URL.

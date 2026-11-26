@@ -82,6 +82,7 @@ fn configuration_files(
 mod tests {
     use super::{Settings, configuration_files};
     use crate::app::config::environment::Environment;
+    use crate::app::config::publisher_settings::ClientIpHeader;
     use secrecy::ExposeSecret;
     use std::path::PathBuf;
 
@@ -299,7 +300,9 @@ mod tests {
             assert_eq!(publishers.max_unreviewed_newsletters().unwrap().get(), 3);
             assert_eq!(publishers.sign_up_requests_per_ip, 10);
             assert_eq!(publishers.sign_up_ip_period_minutes, 60);
-            assert!(!publishers.trust_forwarded_for);
+            assert_eq!(publishers.client_ip_header, ClientIpHeader::None);
+            assert_eq!(publishers.trusted_proxy_hops().unwrap().get(), 1);
+            assert_eq!(publishers.max_sign_up_clients().unwrap().get(), 100_000);
             assert!(publishers.verification_expiry().is_ok());
             assert!(publishers.verification_request_limit().is_ok());
         }

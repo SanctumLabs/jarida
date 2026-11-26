@@ -1,4 +1,5 @@
 use crate::app::config::email_settings::EmailProvider;
+use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
 use crate::domain::access::ports::access_datastore::AccessDatastorePort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
@@ -13,7 +14,7 @@ use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
-use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
+use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
@@ -38,6 +39,19 @@ use tracing_actix_web::TracingLogger;
 pub struct Application {
     port: u16,
     server: Server,
+    /// Background work that lives as long as the server; aborted once it is dropped.
+    background: BackgroundTask,
+}
+
+/// A spawned background task that is aborted when this is dropped, so it lives no longer than
+/// whatever holds it.
+#[derive(Debug)]
+struct BackgroundTask(tokio::task::JoinHandle<()>);
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Application {
@@ -59,9 +73,13 @@ impl Application {
         let listener = TcpListener::bind(address)?;
 
         let port = listener.local_addr()?.port();
-        let server = run(listener, &configuration)?;
+        let (server, background) = run(listener, &configuration)?;
 
-        Ok(Self { port, server })
+        Ok(Self {
+            port,
+            server,
+            background,
+        })
     }
 
     /// Returns the port on which the application is running.
@@ -69,7 +87,9 @@ impl Application {
         self.port
     }
 
+    /// Runs the server until it stops. The background work stops with it.
     pub async fn run(self) -> Result<(), std::io::Error> {
+        let _background = self.background;
         self.server.await
     }
 }
@@ -79,15 +99,18 @@ const FORGET_VERIFICATION_REQUESTS_EVERY: Duration = Duration::from_secs(15 * 60
 
 /// Starts the background task that deletes, every [`FORGET_VERIFICATION_REQUESTS_EVERY`] and
 /// once at startup, the verification requests from before the limit's period, so the request
-/// log stays bounded. It runs for the life of the runtime; a failed run is logged and the next
-/// one tries again.
-fn forget_old_verification_requests<D, H, N>(publishers: web::Data<PublisherService<D, H, N>>)
+/// log stays bounded. It runs until the returned [`BackgroundTask`] is dropped, which
+/// [`Application::run`] does when the server stops; a failed run is logged and the next one tries
+/// again.
+fn forget_old_verification_requests<D, H, N>(
+    publishers: web::Data<PublisherService<D, H, N>>,
+) -> BackgroundTask
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
     N: PublisherNotifierPort,
 {
-    tokio::spawn(async move {
+    BackgroundTask(tokio::spawn(async move {
         let mut every = tokio::time::interval(FORGET_VERIFICATION_REQUESTS_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -100,12 +123,8 @@ where
                 Err(e) => tracing::warn!(error = ?e, "could not forget old verification requests"),
             }
         }
-    });
+    }))
 }
-
-/// How many client IPs the per-IP sign-up limit tracks at once. A window is a few dozen bytes, so
-/// this bounds its memory to a few megabytes; past it, new clients are refused until windows end.
-const MAX_SIGN_UP_CLIENTS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(100_000).unwrap();
 
 /// Configures and starts the [`HttpServer`].
 ///
@@ -117,7 +136,10 @@ const MAX_SIGN_UP_CLIENTS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(
 /// * `configuration`: Settings for the database the datastores connect to, the email provider,
 ///   the access service (see [`access_service`]) and the Publisher service (see
 ///   [`publisher_service`]).
-fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::io::Error> {
+fn run(
+    listener: TcpListener,
+    configuration: &Settings,
+) -> Result<(Server, BackgroundTask), std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
@@ -180,18 +202,30 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     ));
 
     // The verification request log only matters over the limit's period; forget the rest.
-    forget_old_verification_requests(publisher_service.clone());
+    // Dropped (and so stopped) with the server, or here if the setup below fails.
+    let background = forget_old_verification_requests(publisher_service.clone());
 
     // One per-IP limit for every worker, shared by sign-up and resend.
     let (sign_up_requests_per_ip, sign_up_ip_period) = configuration
         .publishers
         .sign_up_ip_limit()
         .map_err(std::io::Error::other)?;
+    let publishers = &configuration.publishers;
+    let hops = publishers
+        .trusted_proxy_hops()
+        .map_err(std::io::Error::other)?;
+    let client_ip = match publishers.client_ip_header {
+        ClientIpHeader::None => ClientIpSource::Peer,
+        ClientIpHeader::XForwardedFor => ClientIpSource::XForwardedFor { hops },
+        ClientIpHeader::Forwarded => ClientIpSource::Forwarded { hops },
+    };
     let sign_up_ip_limit = web::Data::new(SignUpIpLimit::new(
         sign_up_requests_per_ip,
         sign_up_ip_period,
-        MAX_SIGN_UP_CLIENTS,
-        configuration.publishers.trust_forwarded_for,
+        publishers
+            .max_sign_up_clients()
+            .map_err(std::io::Error::other)?,
+        client_ip,
     ));
 
     // let openapi = ApiDoc::openapi();
@@ -220,7 +254,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     .listen(listener)?
     .run();
 
-    Ok(server)
+    Ok((server, background))
 }
 
 /// The Newsletter service: Newsletters stored through `postgres`, their images in the bucket
@@ -404,6 +438,24 @@ mod tests {
         change(&mut configuration);
         let postgres = PostgresClient::new(&configuration.database)?;
         newsletter_service(&configuration, postgres).map(|_| ())
+    }
+
+    /// The cleanup task stops with whatever holds it, so it does not outlive the server.
+    #[tokio::test]
+    async fn a_background_task_is_aborted_when_dropped() {
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = super::BackgroundTask(tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        }));
+
+        drop(task);
+
+        // The sender is dropped only once the task is aborted and its future dropped.
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .expect("the background task was not aborted")
+            .unwrap_err();
     }
 
     #[actix_web::test]

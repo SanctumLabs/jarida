@@ -2,14 +2,11 @@ use crate::domain::access::ports::dto::publisher::ResendVerificationError;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::inbound::http::publishers::handlers::dto::message_response_dto::MessageResponseDto;
 use crate::inbound::http::publishers::handlers::resend_verification::resend_verification_request_dto::ResendVerificationRequestDto;
-use crate::inbound::http::publishers::handlers::sign_up::handler::{
-    check_ip_limit, check_your_email, shed,
-};
+use crate::inbound::http::publishers::handlers::sign_up::handler::{check_your_email, shed};
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
-use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
-use actix_web::{HttpRequest, web};
+use actix_web::web;
 use tracing::Instrument;
 
 /// Sends an Unverified Publisher a fresh verification link, and answers `202 Accepted` with the
@@ -25,17 +22,16 @@ use tracing::Instrument;
 /// Each detached resend holds a permit from [`PendingSignUps`], shared with sign-up. When none
 /// is free the resend is dropped, logged without the address, and answered the same `202`.
 ///
-/// Before anything else, the client IP is counted against [`SignUpIpLimit`], shared with
-/// sign-up; over it the answer is `429` with `Retry-After`.
+/// The route is wrapped in [`limit_per_ip`], shared with sign-up, so a client over the per-IP
+/// limit is answered `429` before this runs or its body is read.
+///
+/// [`limit_per_ip`]: crate::inbound::http::publishers::sign_up_ip_limit::limit_per_ip
 #[tracing::instrument(name = "Publisher resend verification request", skip_all)]
 pub async fn resend_verification<P: PublisherServicePort>(
-    http_request: HttpRequest,
     request: web::Json<ResendVerificationRequestDto>,
     publisher_service: web::Data<P>,
     pending_sign_ups: web::Data<PendingSignUps>,
-    ip_limit: web::Data<SignUpIpLimit>,
 ) -> Result<ApiSuccess<MessageResponseDto>, ApiError> {
-    check_ip_limit(&ip_limit, &http_request)?;
     let email = request.try_into_domain()?;
     let Some(permit) = pending_sign_ups.try_start() else {
         shed("resend_verification");
@@ -59,7 +55,7 @@ pub async fn resend_verification<P: PublisherServicePort>(
 #[cfg(test)]
 mod tests {
     use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
-    use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
+    use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
     use crate::inbound::http::test_support::{
         Answer, Outcome, PublisherOutcome, STUB_CAUSE, StubAccessService, StubPublisherService,
         send_publishers, send_publishers_capped, send_publishers_limited,
@@ -195,7 +191,7 @@ mod tests {
             std::num::NonZeroU32::new(1).unwrap(),
             std::time::Duration::from_secs(60),
             std::num::NonZeroUsize::new(16).unwrap(),
-            false,
+            ClientIpSource::Peer,
         ));
         let peer = "192.0.2.1:1000".parse().unwrap();
         let sign_up = TestRequest::post()

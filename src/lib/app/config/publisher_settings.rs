@@ -41,10 +41,30 @@ pub struct PublisherSettings {
     /// The window of the per-IP limit, from 1 to 1440 minutes.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub sign_up_ip_period_minutes: u32,
-    /// Whether the client IP is read from the `Forwarded` or `X-Forwarded-For` header (its
-    /// right-most hop) instead of the TCP peer. Set it only behind a reverse proxy that sets that
-    /// header; otherwise any client could pick its own IP.
-    pub trust_forwarded_for: bool,
+    /// Which header, if any, the client IP of the per-IP limit is read from instead of the TCP
+    /// peer. Name only a header the reverse proxies in front of the server set: any other is the
+    /// client's own.
+    pub client_ip_header: ClientIpHeader,
+    /// How many reverse proxies in front of the server append to `client_ip_header`: the
+    /// client IP is the entry this many from the right. At least 1. Ignored with `none`.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub trusted_proxy_hops: u32,
+    /// How many clients (IPv4 addresses and IPv6 `/64`s) the per-IP limit tracks at once. When
+    /// that many windows are all running, a new client is refused. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub max_sign_up_clients: u32,
+}
+
+/// The header the per-IP limit reads the client IP from.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientIpHeader {
+    /// None: the TCP peer address only.
+    None,
+    /// `X-Forwarded-For`, which most reverse proxies append to.
+    XForwardedFor,
+    /// `Forwarded` (RFC 7239).
+    Forwarded,
 }
 
 impl PublisherSettings {
@@ -116,6 +136,28 @@ impl PublisherSettings {
         Ok((requests, period))
     }
 
+    /// How many trusted proxies append to `client_ip_header`.
+    ///
+    /// # Errors
+    /// Returns an error if `trusted_proxy_hops` is 0.
+    pub fn trusted_proxy_hops(&self) -> anyhow::Result<NonZeroUsize> {
+        usize::try_from(self.trusted_proxy_hops)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| anyhow::anyhow!("publishers.trusted_proxy_hops must be at least 1"))
+    }
+
+    /// How many clients the per-IP limit tracks at once.
+    ///
+    /// # Errors
+    /// Returns an error if `max_sign_up_clients` is 0.
+    pub fn max_sign_up_clients(&self) -> anyhow::Result<NonZeroUsize> {
+        usize::try_from(self.max_sign_up_clients)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| anyhow::anyhow!("publishers.max_sign_up_clients must be at least 1"))
+    }
+
     /// How many sign-ups and resends may run at once.
     ///
     /// # Errors
@@ -142,8 +184,27 @@ mod tests {
             max_unreviewed_newsletters: 3,
             sign_up_requests_per_ip: 10,
             sign_up_ip_period_minutes: 60,
-            trust_forwarded_for: false,
+            client_ip_header: ClientIpHeader::None,
+            trusted_proxy_hops: 1,
+            max_sign_up_clients: 100_000,
         }
+    }
+
+    #[test]
+    fn at_least_one_proxy_hop_and_one_client_are_needed() {
+        let mut settings = settings_with_verification_url("https://example.com/verify-email");
+        assert_eq!(settings.trusted_proxy_hops().unwrap().get(), 1);
+        assert_eq!(settings.max_sign_up_clients().unwrap().get(), 100_000);
+        settings.trusted_proxy_hops = 0;
+        settings.max_sign_up_clients = 0;
+        assert_eq!(
+            settings.trusted_proxy_hops().unwrap_err().to_string(),
+            "publishers.trusted_proxy_hops must be at least 1"
+        );
+        assert_eq!(
+            settings.max_sign_up_clients().unwrap_err().to_string(),
+            "publishers.max_sign_up_clients must be at least 1"
+        );
     }
 
     #[test]

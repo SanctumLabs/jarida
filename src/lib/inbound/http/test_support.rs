@@ -1806,7 +1806,7 @@ pub(crate) fn sign_up_ip_limit() -> actix_web::web::Data<SignUpIpLimit> {
         std::num::NonZeroU32::MAX,
         std::time::Duration::from_secs(60),
         std::num::NonZeroUsize::new(1024).unwrap(),
-        false,
+        crate::inbound::http::publishers::sign_up_ip_limit::ClientIpSource::Peer,
     ))
 }
 
