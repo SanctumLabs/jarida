@@ -164,8 +164,9 @@ These routes take no bearer token.
   - a new address gets an Unverified Publisher Account, a Publisher Profile holding the display
     name, and a verification email;
   - the address of an Unverified Publisher gets a fresh verification email, as with resend;
-  - the address of any other Account gets an email saying someone tried to sign up with it, and
-    nothing is created.
+  - the address of any other Account gets an email saying someone tried to sign up with it,
+    and to log in if it was them or contact the service operator if they can't (there is no
+    self-service password reset), and nothing is created.
 
   A malformed email or display name (1 to 100 characters) is `400`. The `202` is sent before the
   sign-up is carried out, so how long the answer takes tells nothing either; a failure is logged,

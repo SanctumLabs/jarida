@@ -246,8 +246,9 @@ impl PublisherNotifierPort for ResendEmailSender {
     }
 
     async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        let message = "Someone tried to sign up with your address; if it was you, log in or \
-                       reset your password.";
+        // There is no self-service password reset yet, so this does not promise one.
+        let message = "Someone tried to sign up with your address; if it was you, log in; if you \
+                       can't, contact the service operator.";
         self.dispatch(
             "the already-registered email",
             email,
@@ -770,7 +771,15 @@ mod tests {
             let content = body[part].as_str().unwrap();
             assert!(!content.contains("http"), "{body}");
             assert!(!content.contains("token"), "{body}");
-            assert!(content.contains("log in or reset your password"), "{body}");
+            assert!(
+                content.contains(
+                    "Someone tried to sign up with your address; if it was you, log in; if you \
+                     can't, contact the service operator."
+                ),
+                "{body}"
+            );
+            // There is no self-service password reset yet, so the email must not promise one.
+            assert!(!content.to_lowercase().contains("reset"), "{body}");
         }
     }
 
