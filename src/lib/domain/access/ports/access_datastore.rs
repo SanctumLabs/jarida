@@ -78,6 +78,22 @@ pub enum InsertOwnerError {
 }
 
 #[derive(Debug, Error)]
+pub enum TakeOverSignUpError {
+    /// The Account still has a live Verification Token: one neither used nor replaced, that
+    /// expires after `now`. The sign-up is not abandoned.
+    #[error("the publisher sign-up still has a live verification link")]
+    SignUpPending,
+
+    /// The Account is no longer an Unverified Publisher: a concurrent verification or Invite
+    /// changed it first.
+    #[error("the account changed while it was being taken over")]
+    StatusChanged,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
 pub enum SaveInviteError {
     /// Another Account has the Email Address: a concurrent first Invite of it stored its own
     /// Account first.
@@ -229,6 +245,33 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SaveInviteError>> + Send;
+
+    /// Take over the abandoned sign-up of `account`, which the caller read as an Unverified
+    /// Publisher and turned into an Invited Admin, in one transaction: store `account`, delete
+    /// its Publisher Profile, mark its remaining Verification Tokens replaced, store a new Invite
+    /// that expires at `expires_at`, and store `event`.
+    ///
+    /// The Account's row MUST be locked first, as a resend and a verification lock it, so neither
+    /// can commit a live token or an activation between the check and the takeover. An
+    /// Unverified Account can never log in, so it owns no Newsletters; the write MUST refuse
+    /// (with an error) rather than delete a Profile whose Account owns any.
+    ///
+    /// # Errors
+    ///
+    /// - [TakeOverSignUpError::StatusChanged] if the stored Account is no longer an Unverified
+    ///   Publisher. Nothing is stored.
+    /// - [TakeOverSignUpError::SignUpPending] if it has a Verification Token that is neither used
+    ///   nor replaced and expires after `now`. Nothing is stored.
+    #[allow(clippy::too_many_arguments)]
+    fn take_over_abandoned_sign_up(
+        &self,
+        account: &Account,
+        token: &InviteToken,
+        invited_by: &AccountId,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), TakeOverSignUpError>> + Send;
 
     /// Revoke the usable Invites of the Account.
     fn revoke_invites(

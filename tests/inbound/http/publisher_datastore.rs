@@ -12,7 +12,7 @@ use jarida_lib::domain::access::entities::publisher_profile::{
 };
 use jarida_lib::domain::access::ports::access_datastore::{
     AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
-    SaveProfileError,
+    SaveProfileError, TakeOverSignUpError,
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
@@ -632,6 +632,207 @@ async fn a_token_replaced_after_its_lookup_does_not_verify() {
     );
     assert_some!(store.find_verification(&fresh).await.unwrap());
     assert_ok!(try_consume_with(&store, &signed_up.account, &fresh).await);
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// Takes over `signed_up` as an Invited Admin, judging its links live at `now`.
+async fn take_over(
+    store: &AccessDatastore,
+    owner: &Account,
+    signed_up: &SignedUp,
+    now: DateTime<Utc>,
+) -> Result<(), TakeOverSignUpError> {
+    let mut account = signed_up.account.clone();
+    account.take_over_abandoned_sign_up().unwrap();
+    store
+        .take_over_abandoned_sign_up(
+            &account,
+            &InviteToken::generate(),
+            &owner.id(),
+            Utc::now() + TimeDelta::days(7),
+            now,
+            &account_event(
+                Actor::Account(owner.id()),
+                AuditAction::AccountInvited,
+                &account.id(),
+            )
+            .with_detail("took_over", "abandoned_publisher_sign_up"),
+        )
+        .await
+}
+
+async fn role_and_status(pool: &PgPool, id: &AccountId) -> (String, String) {
+    let row = sqlx::query("SELECT role, status FROM accounts WHERE id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (row.get("role"), row.get("status"))
+}
+
+async fn count_for(pool: &PgPool, sql: &str, id: &AccountId) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_invite_takes_over_an_abandoned_sign_up() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.account.id();
+
+    // A day and more later, the only link has expired.
+    assert_ok!(
+        take_over(
+            &store,
+            &admin,
+            &signed_up,
+            Utc::now() + TimeDelta::hours(25)
+        )
+        .await
+    );
+
+    let pool = db.pool();
+    assert_eq!(
+        role_and_status(&pool, &id).await,
+        ("admin".to_string(), "invited".to_string())
+    );
+    assert_none!(store.find_publisher_profile(&id).await.unwrap());
+    assert_eq!(
+        count_for(
+            &pool,
+            "SELECT count(*) FROM publisher_profiles WHERE account_id = $1",
+            &id
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count_for(
+            &pool,
+            "SELECT count(*) FROM verification_tokens \
+             WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL",
+            &id
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count_for(
+            &pool,
+            "SELECT count(*) FROM invites WHERE account_id = $1 AND revoked_at IS NULL",
+            &id
+        )
+        .await,
+        1
+    );
+    assert_none!(store.find_verification(&signed_up.token).await.unwrap());
+    assert_eq!(
+        events_with(&pool, "account.invited").await,
+        [(
+            "account.invited".to_string(),
+            id.as_uuid().to_string(),
+            None
+        )]
+    );
+    assert_no_unmatched_changes(&pool).await;
+}
+
+#[tokio::test]
+async fn an_invite_does_not_take_over_a_sign_up_whose_link_is_live() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.account.id();
+
+    assert_matches!(
+        take_over(&store, &admin, &signed_up, Utc::now()).await,
+        Err(TakeOverSignUpError::SignUpPending)
+    );
+
+    let pool = db.pool();
+    assert_eq!(
+        role_and_status(&pool, &id).await,
+        ("publisher".to_string(), "unverified".to_string())
+    );
+    assert_some!(store.find_publisher_profile(&id).await.unwrap());
+    assert_some!(store.find_verification(&signed_up.token).await.unwrap());
+    assert_eq!(
+        count_for(
+            &pool,
+            "SELECT count(*) FROM invites WHERE account_id = $1",
+            &id
+        )
+        .await,
+        0
+    );
+}
+
+/// A resend holds the Account's row while it stores a fresh link, so a takeover that waits on
+/// it sees that link once it commits and is refused: no live link is left on an Admin Account.
+#[tokio::test]
+async fn a_takeover_waiting_on_a_resend_is_refused() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.account.id();
+
+    let mut resend = begin_audited(&db, id, "publisher.verification_resent").await;
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id.as_uuid())
+        .execute(&mut *resend)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE verification_tokens SET replaced_at = now() \
+         WHERE account_id = $1 AND replaced_at IS NULL",
+    )
+    .bind(id.as_uuid())
+    .execute(&mut *resend)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_tokens (id, token_hash, account_id, expires_at) \
+         VALUES ($1, $2, $3, now() + interval '48 hours')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(sha256(VerificationToken::generate().as_ref()))
+    .bind(id.as_uuid())
+    .execute(&mut *resend)
+    .await
+    .unwrap();
+
+    let takeover = {
+        let store = store.clone();
+        let admin = admin.clone();
+        tokio::spawn(async move {
+            take_over(
+                &store,
+                &admin,
+                &signed_up,
+                Utc::now() + TimeDelta::hours(25),
+            )
+            .await
+        })
+    };
+    wait_until_blocked(&db, "FROM accounts WHERE id", &takeover).await;
+    resend.commit().await.unwrap();
+
+    assert_matches!(
+        takeover.await.unwrap(),
+        Err(TakeOverSignUpError::SignUpPending)
+    );
+    assert_eq!(
+        role_and_status(&db.pool(), &id).await,
+        ("publisher".to_string(), "unverified".to_string())
+    );
     assert_no_unmatched_changes(&db.pool()).await;
 }
 

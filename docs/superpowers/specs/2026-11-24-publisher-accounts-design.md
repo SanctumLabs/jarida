@@ -213,6 +213,11 @@ Drafts and Unpublished Newsletters stay as they are. Owners and Admins can still
 ### Re-inviting a former Publisher
 
 - An Owner's invite to the address of a Removed Publisher Account answers `409` and changes nothing. *User decision:* an invite must never turn a Publisher into an Admin.
+- **Abandoned sign-ups.** *User decision:* an Unverified Publisher Account is *abandoned* when it has no live Verification Token (none unused, unreplaced and unexpired). Otherwise anyone could sign up an address and block Admin onboarding for it for ever.
+  - An Owner's invite of an abandoned sign-up takes the Account over in one transaction, under the Account's row lock (which a resend and a verification also take): the Account becomes an Invited Admin with the same id, its `publisher_profiles` row is deleted (an Unverified Account cannot log in, so it owns no Newsletters; the write refuses one that does), its remaining tokens are marked replaced, the Invite is stored and sent, and the Audit Event is `account.invited` with detail `took_over: abandoned_publisher_sign_up`. `jarida_app` gets `DELETE` on `publisher_profiles` in its own migration.
+  - An invite of an Unverified Publisher whose link is still live answers `409`, "this address has a pending publisher sign-up; try again after its link expires", and changes nothing. A resend that commits first leaves a live link, so the takeover waiting on it is refused: no live link is ever left on an Admin Account.
+  - An invite of an Active or Removed Publisher stays `409 IsPublisher`.
+  - Signing up again with an abandoned address sends a fresh link, as for any Unverified Publisher.
 
 ### Unpublish
 

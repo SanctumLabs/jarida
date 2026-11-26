@@ -350,10 +350,18 @@ An Account looks like this; `role` is `owner`, `admin` or `publisher`, `status` 
 - **Inviting** (`POST /accounts`) creates an Invited Admin and emails them an Invite, which expires
   after 72 hours (`auth.invite_expiry_hours`). Inviting an Invited Account sends a fresh Invite;
   inviting a Removed one invites the same Account again; an Active one gets
-  `409 the account is already active`. The address of a Publisher Account, in any status
-  (Unverified, Active or Removed), gets
-  `409 this address belongs to a publisher account and cannot be invited as an admin`, and
+  `409 the account is already active`. The address of an Active or Removed Publisher Account
+  gets `409 this address belongs to a publisher account and cannot be invited as an admin`, and
   nothing changes: an Invite never turns a Publisher into an Admin.
+- The address of an **Unverified** Publisher (a sign-up never verified) depends on its link.
+  While a verification link is live (neither used, replaced nor expired) it gets
+  `409 this address has a pending publisher sign-up; try again after its link expires`. Once
+  none is, the sign-up is **abandoned**, since no one proved they hold the address, and the
+  Invite takes the Account over in one step: it becomes an Invited Admin (same id), its
+  Publisher Profile is deleted (it never logged in, so it owns no Newsletters), its remaining
+  verification links stop working, and the Invite is sent. The Audit Event is `account.invited`
+  with detail `took_over: abandoned_publisher_sign_up`. Signing up again with an abandoned
+  address sends a fresh link instead, as for any Unverified Publisher.
 - **Resending** (`POST /accounts/{id}/invite`) replaces the usable Invite with a new one, so the
   old link stops working. An Active Account gets `409`.
 - **Revoking** (`DELETE /accounts/{id}/invite`) stops the usable Invite working. The Account stays

@@ -563,7 +563,7 @@ mod tests {
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
         SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-        StoredVerification, UnpublishCause,
+        StoredVerification, TakeOverSignUpError, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -833,6 +833,18 @@ mod tests {
             _hash: &PasswordHash,
             _event: &AuditEvent,
         ) -> Result<(), InsertOwnerError> {
+            unreachable!("not used by publisher sign-up")
+        }
+
+        async fn take_over_abandoned_sign_up(
+            &self,
+            _account: &Account,
+            _token: &InviteToken,
+            _invited_by: &AccountId,
+            _expires_at: DateTime<Utc>,
+            _now: DateTime<Utc>,
+            _event: &AuditEvent,
+        ) -> Result<(), TakeOverSignUpError> {
             unreachable!("not used by publisher sign-up")
         }
 
@@ -1721,6 +1733,23 @@ mod tests {
             f.service.verify_email(&first, &chosen()).await,
             Err(VerifyEmailError::UnknownToken)
         );
+    }
+
+    /// An abandoned sign-up (its link expired) blocks nothing: signing up again sends a fresh
+    /// link that verifies.
+    #[tokio::test]
+    async fn sign_up_with_an_abandoned_address_sends_a_fresh_link_that_works() {
+        let f = signed_up().await;
+        let first = f.notifier.last_token();
+        f.datastore.expire_tokens();
+
+        assert_ok!(f.service.sign_up(&sign_up_request()).await);
+
+        assert_eq!(f.datastore.accounts().len(), 1);
+        let fresh = f.notifier.last_token();
+        assert_ne!(fresh, first);
+        assert_ok!(f.service.verify_email(&fresh, &chosen()).await);
+        assert_eq!(f.datastore.accounts()[0].status(), AccountStatus::Active);
     }
 
     #[tokio::test]

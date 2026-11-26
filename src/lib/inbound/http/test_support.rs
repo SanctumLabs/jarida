@@ -955,6 +955,8 @@ pub(crate) enum Outcome {
     LastOwner,
     /// `invite_admin`: the address belongs to a Publisher Account.
     IsPublisher,
+    /// `invite_admin`: the address has an Unverified sign-up whose link is still live.
+    SignUpPending,
 }
 
 /// Both access ports for the admin handler tests.
@@ -1059,6 +1061,7 @@ impl AdminServicePort for StubAccessService {
             Outcome::NotFound => Err(InviteAdminError::NotFound),
             Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
             Outcome::IsPublisher => Err(InviteAdminError::IsPublisher),
+            Outcome::SignUpPending => Err(InviteAdminError::SignUpPending),
             Outcome::LastOwner => {
                 Err(anyhow::anyhow!("unexpected outcome for invite_admin").into())
             }
@@ -1076,7 +1079,7 @@ impl AdminServicePort for StubAccessService {
             Outcome::Forbidden => Err(InviteAdminError::Forbidden),
             Outcome::NotFound => Err(InviteAdminError::NotFound),
             Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
-            Outcome::LastOwner | Outcome::IsPublisher => {
+            Outcome::LastOwner | Outcome::IsPublisher | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for resend_invite").into())
             }
         }
@@ -1092,7 +1095,10 @@ impl AdminServicePort for StubAccessService {
             Outcome::Succeeds => Ok(()),
             Outcome::Forbidden => Err(RevokeInviteError::Forbidden),
             Outcome::NotFound => Err(RevokeInviteError::NotFound),
-            Outcome::AlreadyActive | Outcome::LastOwner | Outcome::IsPublisher => {
+            Outcome::AlreadyActive
+            | Outcome::LastOwner
+            | Outcome::IsPublisher
+            | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for revoke_invite").into())
             }
         }
@@ -1109,7 +1115,7 @@ impl AdminServicePort for StubAccessService {
             Outcome::Forbidden => Err(RemoveAccountError::Forbidden),
             Outcome::NotFound => Err(RemoveAccountError::NotFound),
             Outcome::LastOwner => Err(RemoveAccountError::LastOwner),
-            Outcome::AlreadyActive | Outcome::IsPublisher => {
+            Outcome::AlreadyActive | Outcome::IsPublisher | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for remove_account").into())
             }
         }

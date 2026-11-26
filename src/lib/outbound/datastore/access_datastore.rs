@@ -4,7 +4,8 @@ use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
     InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome, SaveInviteError,
-    SaveProfileError, StartSessionError, StoredRefreshToken, StoredVerification, UnpublishCause,
+    SaveProfileError, StartSessionError, StoredRefreshToken, StoredVerification,
+    TakeOverSignUpError, UnpublishCause,
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
@@ -756,6 +757,113 @@ impl AccessDatastorePort for AccessDatastore {
         })?;
 
         tx.commit().await.context("failed to commit the invite")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Take over an abandoned publisher sign-up in the database",
+        skip_all,
+        fields(account_id = %account.id().as_uuid())
+    )]
+    async fn take_over_abandoned_sign_up(
+        &self,
+        account: &Account,
+        token: &InviteToken,
+        invited_by: &AccountId,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> Result<(), TakeOverSignUpError> {
+        let id = account.id();
+        let mut tx = self.begin().await?;
+
+        // A resend and a verification lock the Account's row too, so neither can commit a live
+        // token or an activation between these checks and the takeover.
+        let stored = sqlx::query!(
+            r#"SELECT role, status FROM accounts WHERE id = $1 FOR NO KEY UPDATE"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock account {}", id.as_uuid()))?;
+        if !stored.is_some_and(|row| row.role == "publisher" && row.status == "unverified") {
+            tracing::debug!("the account is no longer an unverified publisher");
+            return Err(TakeOverSignUpError::StatusChanged);
+        }
+
+        let live = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                SELECT 1 FROM verification_tokens
+                WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL
+                  AND expires_at > $2
+            ) AS "live!""#,
+            id.as_uuid(),
+            now,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look up the live verification tokens")?;
+        if live {
+            tracing::debug!("the sign-up still has a live verification link");
+            return Err(TakeOverSignUpError::SignUpPending);
+        }
+
+        // An Unverified Account never logged in, so it cannot own a Newsletter; never delete
+        // the Profile of one that somehow does.
+        let owns = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM newsletters WHERE owner_id = $1) AS "owns!""#,
+            id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look up the newsletters of the account")?;
+        if owns {
+            return Err(anyhow!(
+                "unverified account {} owns newsletters; not taking it over",
+                id.as_uuid()
+            )
+            .into());
+        }
+
+        audit::record(&mut tx, event).await?;
+        sqlx::query!(
+            r#"UPDATE verification_tokens SET replaced_at = now()
+            WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL"#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to replace the verification tokens of account {}",
+                id.as_uuid()
+            )
+        })?;
+        sqlx::query!(
+            r#"DELETE FROM publisher_profiles WHERE account_id = $1"#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to delete the profile of account {}", id.as_uuid()))?;
+        Self::save_account(&mut tx, account)
+            .await
+            .with_context(|| format!("failed to save account {}", id.as_uuid()))?;
+        Self::revoke_usable_invites(&mut tx, &id).await?;
+        sqlx::query!(
+            r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)
+            VALUES ($1, $2, $3, $4, $5)"#,
+            InviteId::new().as_uuid(),
+            id.as_uuid(),
+            tokens::digest(token.as_ref()),
+            invited_by.as_uuid(),
+            expires_at,
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to store an invite of account {}", id.as_uuid()))?;
+
+        tx.commit().await.context("failed to commit the takeover")?;
         Ok(())
     }
 

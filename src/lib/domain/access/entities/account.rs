@@ -120,6 +120,19 @@ impl Account {
         Ok(())
     }
 
+    /// Turn an abandoned Publisher sign-up into an Invited Admin: an Invite may take over an
+    /// Unverified Publisher Account once none of its verification links is live, since no one
+    /// ever proved they hold the address. Whether a link is live is judged by the datastore,
+    /// atomically with the takeover. Any other Account is refused as [Self::reinvite] refuses it.
+    pub fn take_over_abandoned_sign_up(&mut self) -> Result<(), ReinviteRefused> {
+        if self.role != Role::Publisher || self.status != AccountStatus::Unverified {
+            return self.reinvite();
+        }
+        self.status = AccountStatus::Invited;
+        self.role = Role::Admin;
+        Ok(())
+    }
+
     pub fn remove(&mut self) {
         self.status = AccountStatus::Removed;
     }
@@ -138,6 +151,26 @@ mod tests {
 
     fn invited() -> Account {
         Account::invited_admin(email())
+    }
+
+    #[test]
+    fn an_abandoned_sign_up_is_taken_over_as_an_invited_admin() {
+        let mut account = Account::unverified_publisher(email());
+        account.take_over_abandoned_sign_up().unwrap();
+        assert_eq!(account.role(), Role::Admin);
+        assert_eq!(account.status(), AccountStatus::Invited);
+    }
+
+    #[test]
+    fn only_an_unverified_publisher_is_taken_over() {
+        for status in [AccountStatus::Active, AccountStatus::Removed] {
+            let mut account = Account::restore(AccountId::new(), email(), Role::Publisher, status);
+            assert_eq!(
+                account.take_over_abandoned_sign_up(),
+                Err(ReinviteRefused::Publisher)
+            );
+            assert_eq!(account.role(), Role::Publisher);
+        }
     }
 
     #[test]
