@@ -3,6 +3,7 @@ use super::validation::validate_token_url;
 use crate::domain::access::values::{VerificationExpiry, VerificationRequestLimit};
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
+use std::num::NonZeroUsize;
 
 /// Rules for Publisher sign-up and email verification.
 #[derive(Debug, Deserialize, Clone)]
@@ -22,6 +23,11 @@ pub struct PublisherSettings {
     /// The rolling period of the verification request limit.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub verification_request_period_minutes: u32,
+    /// How many sign-ups and resends may run at once. Both answer `202` before their work is
+    /// done; one that arrives while this many are still running does no work and answers the
+    /// same `202`. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub max_pending_sign_ups: u32,
 }
 
 impl PublisherSettings {
@@ -63,6 +69,17 @@ impl PublisherSettings {
             )
         })
     }
+
+    /// How many sign-ups and resends may run at once.
+    ///
+    /// # Errors
+    /// Returns an error if `max_pending_sign_ups` is 0.
+    pub fn max_pending_sign_ups(&self) -> anyhow::Result<NonZeroUsize> {
+        usize::try_from(self.max_pending_sign_ups)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| anyhow::anyhow!("publishers.max_pending_sign_ups must be at least 1"))
+    }
 }
 
 #[cfg(test)]
@@ -75,7 +92,26 @@ mod tests {
             verification_expiry_hours: 24,
             verification_requests_per_period: 3,
             verification_request_period_minutes: 60,
+            max_pending_sign_ups: 32,
         }
+    }
+
+    #[test]
+    fn at_least_one_sign_up_or_resend_may_be_pending() {
+        let mut settings = settings_with_verification_url("https://example.com/verify-email");
+        for capacity in [1, 32] {
+            settings.max_pending_sign_ups = capacity;
+            assert_eq!(
+                settings.max_pending_sign_ups().unwrap().get(),
+                capacity as usize
+            );
+        }
+        settings.max_pending_sign_ups = 0;
+        let err = settings.max_pending_sign_ups().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "publishers.max_pending_sign_ups must be at least 1"
+        );
     }
 
     #[test]

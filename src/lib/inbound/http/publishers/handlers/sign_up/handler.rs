@@ -4,6 +4,7 @@ use crate::inbound::http::publishers::handlers::dto::message_response_dto::Messa
 use crate::inbound::http::publishers::handlers::sign_up::sign_up_request_dto::{
     ParseSignUpHttpRequestError, SignUpRequestDto,
 };
+use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -31,14 +32,23 @@ impl From<ParseSignUpHttpRequestError> for ApiError {
 /// so a response that waited would take longer or shorter by case and tell a caller who times it
 /// whether the address has an Account. A failure therefore never reaches the caller: it is
 /// logged, without the address. The domain has no runtime to spawn on, so this lives here.
+///
+/// Each detached sign-up holds a permit from [`PendingSignUps`], shared with resend. When none
+/// is free the sign-up is dropped, logged without the address, and answered the same `202`.
 #[tracing::instrument(name = "Publisher sign-up request", skip_all)]
 pub async fn sign_up<P: PublisherServicePort>(
     request: web::Json<SignUpRequestDto>,
     publisher_service: web::Data<P>,
+    pending_sign_ups: web::Data<PendingSignUps>,
 ) -> Result<ApiSuccess<MessageResponseDto>, ApiError> {
     let sign_up = request.try_into_domain()?;
+    let Some(permit) = pending_sign_ups.try_start() else {
+        shed("sign_up");
+        return Ok(check_your_email());
+    };
     actix_web::rt::spawn(
         async move {
+            let _permit = permit;
             if let Err(SignUpError::Unknown(e)) = publisher_service.sign_up(&sign_up).await {
                 tracing::error!(error = ?e, "a publisher sign-up failed");
             }
@@ -46,17 +56,34 @@ pub async fn sign_up<P: PublisherServicePort>(
         .instrument(tracing::Span::current()),
     );
 
-    Ok(ApiSuccess::new(
+    Ok(check_your_email())
+}
+
+/// The `202` sign-up and resend answer with, whatever happened.
+pub(crate) fn check_your_email() -> ApiSuccess<MessageResponseDto> {
+    ApiSuccess::new(
         StatusCode::ACCEPTED,
         MessageResponseDto::new(CHECK_YOUR_EMAIL),
-    ))
+    )
+}
+
+/// Logs a sign-up or resend dropped because [`PendingSignUps`] had no permit free, without the
+/// address. `monotonic_counter.*` follows the tracing-opentelemetry naming, so the count can
+/// become a metric.
+pub(crate) fn shed(operation: &'static str) {
+    tracing::warn!(
+        monotonic_counter.publisher_verification_requests_shed = 1_u64,
+        operation,
+        "too many sign-ups and resends are pending, so this one was dropped"
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
     use crate::inbound::http::test_support::{
         Answer, PublisherOutcome, STUB_CAUSE, StubAccessService, StubPublisherService,
-        send_publishers,
+        send_publishers, send_publishers_capped,
     };
     use actix_web::http::header::DATE;
     use actix_web::test::TestRequest;
@@ -170,6 +197,72 @@ mod tests {
         assert!(!failed.body.to_string().contains(STUB_CAUSE));
         failing.finished(1).await;
         succeeding.finished(1).await;
+    }
+
+    fn one_pending() -> PendingSignUps {
+        PendingSignUps::new(std::num::NonZeroUsize::new(1).unwrap())
+    }
+
+    #[actix_web::test]
+    async fn at_capacity_a_sign_up_answers_the_same_202_and_does_no_work() {
+        // The gated stub holds the only permit until the test opens the gate.
+        let (service, gate) = StubPublisherService::gated(PublisherOutcome::Succeeds);
+        let pending = one_pending();
+
+        let held = send_publishers_capped(
+            &service,
+            &pending,
+            sign_up(r#"{"email": "first@example.com", "display_name": "Ada"}"#),
+        )
+        .await;
+        let shed = send_publishers_capped(
+            &service,
+            &pending,
+            sign_up(r#"{"email": "second@example.com", "display_name": "Ada"}"#),
+        )
+        .await;
+
+        assert_eq!(shed.status, 202);
+        assert_eq!(shed.status, held.status);
+        assert_eq!(headers(&shed), headers(&held));
+        assert_eq!(shed.body, held.body);
+        gate.add_permits(1);
+        service.finished(1).await;
+        pending.wait_until_idle().await;
+        assert_eq!(service.calls(), ["sign_up first@example.com Ada"]);
+    }
+
+    #[actix_web::test]
+    async fn once_a_permit_is_released_sign_ups_run_again() {
+        let (service, gate) = StubPublisherService::gated(PublisherOutcome::Succeeds);
+        let pending = one_pending();
+        send_publishers_capped(
+            &service,
+            &pending,
+            sign_up(r#"{"email": "first@example.com", "display_name": "Ada"}"#),
+        )
+        .await;
+        gate.add_permits(1);
+        service.finished(1).await;
+        pending.wait_until_idle().await;
+
+        let answer = send_publishers_capped(
+            &service,
+            &pending,
+            sign_up(r#"{"email": "second@example.com", "display_name": "Ada"}"#),
+        )
+        .await;
+
+        assert_eq!(answer.status, 202);
+        gate.add_permits(1);
+        service.finished(1).await;
+        assert_eq!(
+            service.calls(),
+            [
+                "sign_up first@example.com Ada",
+                "sign_up second@example.com Ada"
+            ]
+        );
     }
 
     #[actix_web::test]

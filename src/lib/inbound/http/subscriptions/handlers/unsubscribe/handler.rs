@@ -102,6 +102,7 @@ mod tests {
             web::Data::new(UnusedAccessService),
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
+            crate::inbound::http::test_support::pending_sign_ups(),
         )))
         .await;
         let response = test::call_service(&app, request.to_request()).await;

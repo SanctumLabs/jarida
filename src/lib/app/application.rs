@@ -9,6 +9,7 @@ use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationR
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
+use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
@@ -133,6 +134,13 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client).map_err(std::io::Error::other)?,
     );
+    // One cap for every worker, shared by sign-up and resend.
+    let pending_sign_ups = web::Data::new(PendingSignUps::new(
+        configuration
+            .publishers
+            .max_pending_sign_ups()
+            .map_err(std::io::Error::other)?,
+    ));
 
     // let openapi = ApiDoc::openapi();
 
@@ -149,6 +157,7 @@ fn run(listener: TcpListener, configuration: &Settings) -> Result<Server, std::i
                 access_service.clone(),
                 newsletter_service.clone(),
                 publisher_service.clone(),
+                pending_sign_ups.clone(),
             ))
             .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")

@@ -82,6 +82,10 @@ publishers:
   # period of this length.
   verification_requests_per_period: 3
   verification_request_period_minutes: 60
+  # At most this many sign-ups and resends run at once. Each answers 202 before its work is
+  # done; one that arrives while this many are running does no work and answers the same 202.
+  # At least 1.
+  max_pending_sign_ups: 32
   # `verification_url` has no default: the page a verification link opens, with the token
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_PUBLISHERS__VERIFICATION_URL.

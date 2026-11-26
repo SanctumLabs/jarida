@@ -187,6 +187,10 @@ These routes take no bearer token.
   minutes (`publishers.verification_requests_per_period`,
   `publishers.verification_request_period_minutes`). A request over the limit still answers
   `202`, but sends nothing. A brand-new address still gets its Account; it can resend later.
+- At most `publishers.max_pending_sign_ups` (32) sign-ups and resends are carried out at once,
+  across all addresses. One that arrives while that many are still running is dropped: it
+  answers the same `202`, does nothing (no Account, no email) and is logged as a warning without
+  the address. The caller can try again later.
 
 ### The Publisher API
 
@@ -547,6 +551,7 @@ The Publisher settings are:
 | `publishers.verification_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page a verification link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 | `publishers.verification_requests_per_period` | `3` | Verification requests (sign-ups and resends) allowed per address in a period. |
 | `publishers.verification_request_period_minutes` | `60` | The length of that rolling period. |
+| `publishers.max_pending_sign_ups` | `32` | Sign-ups and resends carried out at once, across all addresses; at least 1. One that arrives while this many are running answers the same `202` and does nothing. |
 
 `local.yaml` and `docker.yaml` set `verification_url` to a development address. Production sets
 it, and startup fails if it is missing or is not `https`:

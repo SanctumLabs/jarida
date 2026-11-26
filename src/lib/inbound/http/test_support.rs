@@ -38,6 +38,7 @@ use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
+use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 
 /// Implements [`AdminServicePort`] for `$service`, every method `unimplemented!()`, for tests of
 /// handlers that never call it.
@@ -365,6 +366,7 @@ pub(crate) async fn send_admin_subscriptions(
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1131,6 +1133,7 @@ pub(crate) async fn send(
         web::Data::new(service.clone()),
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1154,6 +1157,7 @@ pub(crate) async fn send_newsletters(
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1193,6 +1197,7 @@ pub(crate) async fn get_public(
         web::Data::new(UnusedAccessService),
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
     )))
     .await;
     let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
@@ -1767,12 +1772,47 @@ pub(crate) struct Answer {
     pub body: serde_json::Value,
 }
 
+/// The cap on detached sign-ups and resends for tests that never reach it: the base.yaml
+/// default.
+pub(crate) fn pending_sign_ups() -> actix_web::web::Data<PendingSignUps> {
+    actix_web::web::Data::new(PendingSignUps::new(
+        std::num::NonZeroUsize::new(32).unwrap(),
+    ))
+}
+
 /// Sends `request` to `/api/v1` backed by these services.
 pub(crate) async fn send_to<S, A, N, P>(
     subscriptions: S,
     access: A,
     newsletters: N,
     publishers: P,
+    request: actix_web::test::TestRequest,
+) -> Answer
+where
+    S: SubscriptionServicePort,
+    A: AuthenticationServicePort + AdminServicePort,
+    N: NewsletterServicePort,
+    P: crate::domain::access::ports::publisher_service::PublisherServicePort,
+{
+    send_to_capped(
+        subscriptions,
+        access,
+        newsletters,
+        publishers,
+        pending_sign_ups(),
+        request,
+    )
+    .await
+}
+
+/// [`send_to`], with `pending` as the cap on detached sign-ups and resends. Pass clones of one
+/// [`PendingSignUps`] to share its permits across requests.
+pub(crate) async fn send_to_capped<S, A, N, P>(
+    subscriptions: S,
+    access: A,
+    newsletters: N,
+    publishers: P,
+    pending: actix_web::web::Data<PendingSignUps>,
     request: actix_web::test::TestRequest,
 ) -> Answer
 where
@@ -1789,6 +1829,7 @@ where
         web::Data::new(access),
         web::Data::new(newsletters),
         web::Data::new(publishers),
+        pending,
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1814,6 +1855,23 @@ pub(crate) async fn send_publishers(
         access.clone(),
         UnusedNewsletterService,
         publishers.clone(),
+        request,
+    )
+    .await
+}
+
+/// [`send_publishers`], with `pending` as the cap on detached sign-ups and resends.
+pub(crate) async fn send_publishers_capped(
+    publishers: &StubPublisherService,
+    pending: &PendingSignUps,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to_capped(
+        UnusedSubscriptionService,
+        StubAccessService::owner(Outcome::Succeeds),
+        UnusedNewsletterService,
+        publishers.clone(),
+        actix_web::web::Data::new(pending.clone()),
         request,
     )
     .await

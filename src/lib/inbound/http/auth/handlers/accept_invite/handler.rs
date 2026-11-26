@@ -99,6 +99,7 @@ mod tests {
             web::Data::new(StubService),
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
+            crate::inbound::http::test_support::pending_sign_ups(),
         )))
         .await;
         let request = test::TestRequest::post()
