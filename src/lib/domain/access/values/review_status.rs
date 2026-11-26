@@ -41,12 +41,10 @@ impl ReviewStatus {
         matches!(self, ReviewStatus::Verified)
     }
 
-    /// Unpublish a Newsletter.
+    /// Unpublish a Newsletter. Taking content down is always safe, so every Publisher but a
+    /// Suspended one may, whether or not they may Publish.
     pub fn may_unpublish(&self) -> bool {
-        matches!(
-            self,
-            ReviewStatus::Verified | ReviewStatus::AwaitingReReview | ReviewStatus::Rejected
-        )
+        !matches!(self, ReviewStatus::Suspended)
     }
 
     /// Any write at all. A Suspended Publisher is read-only.
@@ -111,8 +109,8 @@ mod tests {
     fn publishing_rights_follow_the_table() {
         // (status, publish, unpublish, write)
         let table = [
-            (NotSubmitted, false, false, true),
-            (AwaitingReview, false, false, true),
+            (NotSubmitted, false, true, true),
+            (AwaitingReview, false, true, true),
             (Verified, true, true, true),
             (Rejected, false, true, true),
             (AwaitingReReview, false, true, true),

@@ -116,14 +116,10 @@ pub enum UnpublishError {
     NotFound,
 
     /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known),
-    /// or whose standing changed while unpublishing.
+    /// or whose standing changed while unpublishing. Any other Publisher may Unpublish their own
+    /// Newsletters, Verified or not.
     #[error("your publisher profile does not allow changes")]
     Forbidden,
-
-    /// The caller is a Publisher who may write but may not Unpublish until Verified
-    /// (not_submitted or awaiting_review; Publishing rights).
-    #[error("your publisher profile must be verified first")]
-    NotVerified,
 
     /// The Newsletter is a Draft or Deleted, so there is nothing to take down.
     #[error("the newsletter is not published")]

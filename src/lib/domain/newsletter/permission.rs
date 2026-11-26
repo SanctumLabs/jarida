@@ -125,17 +125,20 @@ mod tests {
 
     #[test]
     fn a_publishers_rights_follow_their_review_status() {
-        // (status, publish, unpublish, write)
+        // (status, manage their own, publish or republish, unpublish, write). Taking content
+        // down is always safe, so every Publisher but a Suspended one may unpublish.
         let table = [
-            (ReviewStatus::NotSubmitted, false, false, true),
-            (ReviewStatus::AwaitingReview, false, false, true),
-            (ReviewStatus::Verified, true, true, true),
-            (ReviewStatus::Rejected, false, true, true),
-            (ReviewStatus::AwaitingReReview, false, true, true),
-            (ReviewStatus::Suspended, false, false, false),
+            (ReviewStatus::NotSubmitted, true, false, true, true),
+            (ReviewStatus::AwaitingReview, true, false, true, true),
+            (ReviewStatus::Verified, true, true, true, true),
+            (ReviewStatus::Rejected, true, false, true, true),
+            (ReviewStatus::AwaitingReReview, true, false, true, true),
+            (ReviewStatus::Suspended, true, false, false, false),
         ];
-        for (status, publish, unpublish, write) in table {
+        for (status, manage, publish, unpublish, write) in table {
             let publisher = caller(Role::Publisher, AccountStatus::Active, Some(status));
+            let own = owned_by(publisher.account.id());
+            assert_eq!(may_manage(&publisher, &own), manage, "manage {status:?}");
             assert_eq!(may_publish(&publisher), publish, "publish {status:?}");
             assert_eq!(may_unpublish(&publisher), unpublish, "unpublish {status:?}");
             assert_eq!(may_write(&publisher), write, "write {status:?}");

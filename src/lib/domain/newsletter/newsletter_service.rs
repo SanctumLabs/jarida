@@ -352,13 +352,10 @@ where
                 .find_managed(caller, id)
                 .await?
                 .ok_or(UnpublishError::NotFound)?;
-            // A Publisher who may not write at all is told so; one who may write but not take a
-            // Newsletter down (not yet Verified) is told to get Verified.
-            if !may_write(caller) {
-                return Err(UnpublishError::Forbidden);
-            }
+            // Every Publisher but a Suspended one may take their Newsletter down, Verified or
+            // not.
             if !may_unpublish(caller) {
-                return Err(UnpublishError::NotVerified);
+                return Err(UnpublishError::Forbidden);
             }
             let read_status = newsletter.status();
             match newsletter.unpublish().map_err(|refused| match refused {
@@ -2962,14 +2959,13 @@ mod tests {
             assert_eq!(deleted.status(), NewsletterStatus::Deleted);
             assert_eq!(restored.status(), NewsletterStatus::Draft);
 
-            // Nor may they take down one an Admin published for them: they may once Verified.
+            // One an Admin published for them they may take down, since taking content down is
+            // always safe, but not put back up.
             f.service.publish(&f.admin, draft.id()).await.unwrap();
-            let unpublished = f.service.unpublish(&publisher, draft.id()).await;
-            assert_matches!(unpublished, Err(UnpublishError::NotVerified));
-            assert_eq!(
-                unpublished.unwrap_err().to_string(),
-                "your publisher profile must be verified first"
-            );
+            let unpublished = f.service.unpublish(&publisher, draft.id()).await.unwrap();
+            let republished = f.service.publish(&publisher, draft.id()).await;
+            assert_eq!(unpublished.status(), NewsletterStatus::Unpublished);
+            assert_matches!(republished, Err(PublishNewsletterError::Forbidden));
             assert_eq!(
                 f.datastore
                     .find(draft.id())
@@ -2977,7 +2973,11 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .status(),
-                NewsletterStatus::Published
+                NewsletterStatus::Unpublished
+            );
+            assert_eq!(
+                f.datastore.audit().last().unwrap().actor(),
+                &publisher.actor()
             );
         }
     }

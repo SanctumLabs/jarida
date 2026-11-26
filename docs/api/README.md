@@ -241,8 +241,8 @@ The Review Status belongs to the Publisher Profile, apart from the Account Statu
 
 | Status | Meaning | Publish or republish | Unpublish | Other writes |
 |---|---|---|---|---|
-| `not_submitted` | Signed up; never sent for review. | | | ✓ |
-| `awaiting_review` | First review requested. | | | ✓ |
+| `not_submitted` | Signed up; never sent for review. | | ✓ | ✓ |
+| `awaiting_review` | First review requested. | | ✓ | ✓ |
 | `verified` | An Admin approved it. | ✓ | ✓ | ✓ |
 | `rejected` | An Admin rejected it, with a reason. | | ✓ | ✓ |
 | `awaiting_re_review` | Was `verified`, then changed `legal_name` or `organisation`. Live Newsletters stay live. | | ✓ | ✓ |
@@ -250,10 +250,12 @@ The Review Status belongs to the Publisher Profile, apart from the Account Statu
 
 "Other writes" are creating, editing, deleting and restoring Newsletters, and their images.
 Restoring a Newsletter that was Published when it was deleted publishes it again, so it needs the
-right to publish. A Publisher who may write but is refused a publish, an unpublish or a restore
-that would go live gets `403 your publisher profile must be verified first`. A `suspended`
-Publisher gets `403 your publisher profile does not allow changes` on every write, unpublish and
-restore included; a publish answers them as above.
+right to publish. Unpublishing never does: taking content down is always safe, so every Publisher
+but a `suspended` one may unpublish their own live Newsletters (one an Admin published for them,
+say), whether or not they may publish. A Publisher who may write but is refused a publish or a
+restore that would go live gets `403 your publisher profile must be verified first`. A
+`suspended` Publisher gets `403 your publisher profile does not allow changes` on every write,
+unpublish and restore included; a publish answers them as above.
 
 | Transition | From | To | By |
 |---|---|---|---|
@@ -399,7 +401,8 @@ draft, published or unpublished ──delete──▶ deleted ──restore─�
 - Unpublishing an Unpublished Newsletter changes nothing and answers `200`; unpublishing a Draft
   or a Deleted Newsletter answers `409 the newsletter is not published`.
 - A Newsletter becomes Unpublished when its owner or staff unpublish it, when its Publisher is
-  suspended, and when its Publisher's Account is removed.
+  suspended, and when its Publisher's Account is removed. Its owner may unpublish it in any
+  Review Status but `suspended`, and republish it only while `verified`.
 - Audit Events: `newsletter.unpublished` (detail `reason: suspended` or `reason: owner_removed`
   when it was not unpublished directly), and `newsletter.published` with detail
   `republish: "true"` for a republish.

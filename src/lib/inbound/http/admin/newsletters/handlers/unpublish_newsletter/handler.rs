@@ -13,9 +13,7 @@ impl From<UnpublishError> for ApiError {
     fn from(e: UnpublishError) -> Self {
         match e {
             UnpublishError::NotFound => Self::NotFound(e.to_string()),
-            UnpublishError::Forbidden | UnpublishError::NotVerified => {
-                Self::Forbidden(e.to_string())
-            }
+            UnpublishError::Forbidden => Self::Forbidden(e.to_string()),
             UnpublishError::NotPublished => Self::Conflict(e.to_string()),
             UnpublishError::Unknown(cause) => cause.into(),
         }
@@ -108,24 +106,18 @@ mod tests {
 
     #[actix_web::test]
     async fn a_refusal_says_why_with_403() {
-        for (outcome, message) in [
-            (
-                NewsletterOutcome::NotVerified,
-                "your publisher profile must be verified first",
-            ),
-            (
-                NewsletterOutcome::Forbidden,
-                "your publisher profile does not allow changes",
-            ),
-        ] {
-            let service = StubNewsletterService::admin(outcome.clone(), Vec::new());
+        // Only a Publisher who may not write at all (Suspended) is refused: being unverified is
+        // no reason to keep a Newsletter up.
+        let service = StubNewsletterService::admin(NewsletterOutcome::Forbidden, Vec::new());
 
-            let (status, body) =
-                send_newsletters(&service, unpublish(&uuid::Uuid::new_v4().to_string())).await;
+        let (status, body) =
+            send_newsletters(&service, unpublish(&uuid::Uuid::new_v4().to_string())).await;
 
-            assert_eq!(status, 403, "{outcome:?}");
-            assert_eq!(body["data"]["message"], message, "{outcome:?}");
-        }
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile does not allow changes"
+        );
     }
 
     #[actix_web::test]
