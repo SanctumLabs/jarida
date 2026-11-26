@@ -192,6 +192,9 @@ These routes take no bearer token.
   across all addresses. One that arrives while that many are still running is dropped: it
   answers the same `202`, does nothing (no Account, no email) and is logged as a warning without
   the address. The caller can try again later.
+- The email itself is sent after the `202`. At most `email.max_pending_sends` (64) Publisher
+  emails are in delivery at once; one past that is dropped and logged as a warning without the
+  address, and the answer is the same `202` at the same speed.
 
 ### The Publisher API
 
@@ -561,6 +564,7 @@ The Publisher settings are:
 | `publishers.verification_requests_per_period` | `3` | Verification requests (sign-ups and resends) allowed per address in a period. |
 | `publishers.verification_request_period_minutes` | `60` | The length of that rolling period. |
 | `publishers.max_pending_sign_ups` | `32` | Sign-ups and resends carried out at once, across all addresses; at least 1. One that arrives while this many are running answers the same `202` and does nothing. |
+| `email.max_pending_sends` | `64` | Publisher emails (verification, already-registered, review outcome, suspension, reinstatement) in delivery at once with the `resend` provider, retries included; at least 1. They are sent after the request answers, so one made while this many are still in delivery is dropped and logged as a warning without the address, never waited for: the response time stays the same. |
 
 `local.yaml` and `docker.yaml` set `verification_url` to a development address. Production sets
 it, and startup fails if it is missing or is not `https`:

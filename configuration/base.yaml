@@ -61,6 +61,8 @@ cors:
 email:
   provider: log
   sender: "Jarida <newsletter@example.com>"
+  # At most this many Publisher emails in delivery at once; more are dropped and logged.
+  max_pending_sends: 64
 
 subscriptions:
   # How long a Pending Subscription can wait to be Confirmed before it is Expired.

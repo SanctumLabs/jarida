@@ -16,15 +16,23 @@ use crate::outbound::email::{
     confirmation_subject, escape_html, invite_link, verification_link,
 };
 use serde::Serialize;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// An [`EmailSenderPort`] that delivers email through the [Resend](https://resend.com) HTTP API.
 ///
 /// The `HttpClient` knows the Resend base URL and API key, and owns the timeout, retries and
 /// circuit breaker.
+///
+/// Clones share one cap on the Publisher emails in flight (see [`Self::dispatch`]), so build the
+/// sender once and clone it.
 #[derive(Debug, Clone)]
 pub struct ResendEmailSender {
     http_client: HttpClient,
+    /// One permit per detached Publisher email still being delivered, shared by every clone.
+    pending_sends: Arc<Semaphore>,
     /// The `From` of every message.
     sender: String,
     /// Where the application is reachable, used to build the confirmation link.
@@ -46,15 +54,18 @@ struct SendEmailRequest<'a> {
 }
 
 impl ResendEmailSender {
+    /// A sender that delivers at most `max_pending_sends` detached Publisher emails at once.
     pub fn new(
         http_client: HttpClient,
         sender: String,
         app_base_url: String,
         invite_url: String,
         verification_url: String,
+        max_pending_sends: NonZeroUsize,
     ) -> Self {
         Self {
             http_client,
+            pending_sends: Arc::new(Semaphore::new(max_pending_sends.get())),
             sender,
             app_base_url,
             invite_url,
@@ -68,6 +79,10 @@ impl ResendEmailSender {
     ///
     /// A delivery failure cannot reach the caller, so it is logged here (the error chain names the
     /// kind of failure and never the response body or the message).
+    ///
+    /// Each detached send holds a permit from `pending_sends` until its last retry ends, so a slow
+    /// provider cannot pile up sends without bound. When none is free the email is dropped and
+    /// logged without the address: waiting for a permit would show in the response time.
     fn dispatch(
         &self,
         what: &'static str,
@@ -76,9 +91,19 @@ impl ResendEmailSender {
         html: String,
         text: String,
     ) {
+        let Ok(permit) = self.pending_sends.clone().try_acquire_owned() else {
+            tracing::warn!(
+                monotonic_counter.publisher_emails_dropped = 1_u64,
+                email = what,
+                "too many publisher emails are being delivered, so this one was dropped"
+            );
+            return;
+        };
         let sender = self.clone();
         let to = to.clone();
         tokio::spawn(async move {
+            // Released when the send, retries included, has ended.
+            let _permit = permit;
             let body = SendEmailRequest {
                 from: &sender.sender,
                 to: [to.as_ref()],
@@ -333,7 +358,11 @@ mod tests {
     use crate::infra::clients::http::http_client::{HttpClient, HttpClientBuilder};
     use crate::infra::clients::http::retry::RetryPolicy;
     use claims::{assert_err, assert_ok};
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tracing_subscriber::fmt::MakeWriter;
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -342,6 +371,13 @@ mod tests {
     }
 
     fn sender_from(builder: HttpClientBuilder) -> ResendEmailSender {
+        sender_with_capacity(builder, 64)
+    }
+
+    fn sender_with_capacity(
+        builder: HttpClientBuilder,
+        max_pending_sends: usize,
+    ) -> ResendEmailSender {
         let http_client = builder
             .auth(Auth::Bearer("re_test_key".to_string().into()))
             .build()
@@ -352,6 +388,7 @@ mod tests {
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
             "https://publish.example.com/verify".to_string(),
+            NonZeroUsize::new(max_pending_sends).unwrap(),
         )
     }
 
@@ -598,6 +635,7 @@ mod tests {
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
             "https://publish.example.com/verify".to_string(),
+            NonZeroUsize::new(64).unwrap(),
         );
 
         let error = send_error(&sender).await;
@@ -863,5 +901,96 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Waits until no detached send holds a permit, so every send that was started has ended.
+    async fn wait_until_idle(sender: &ResendEmailSender, capacity: u32) {
+        let all = tokio::time::timeout(
+            Duration::from_secs(5),
+            sender.pending_sends.acquire_many(capacity),
+        )
+        .await
+        .expect("the detached sends did not release their permits")
+        .unwrap();
+        drop(all);
+    }
+
+    #[tokio::test]
+    async fn sends_past_the_cap_are_dropped_and_logged_until_a_permit_is_free() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let server = MockServer::start().await;
+        // Slow enough that the first send is still in flight when the second is made.
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "1"}))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let sender = sender_with_capacity(
+            HttpClient::builder(server.uri()).timeout(Duration::from_secs(5)),
+            1,
+        );
+
+        assert_ok!(sender.send_verified(&ada()).await);
+        assert_eq!(sender.pending_sends.available_permits(), 0);
+        // The cap is reached, so this one is dropped, and returns as fast.
+        assert_ok!(sender.send_reinstated(&ada()).await);
+        assert_eq!(sender.pending_sends.available_permits(), 0);
+
+        // Once the first send ends, its permit is free and sends resume.
+        wait_until_idle(&sender, 1).await;
+        assert_ok!(sender.send_verified(&ada()).await);
+        wait_until_idle(&sender, 1).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the dropped send must never reach Resend"
+        );
+        for request in &requests {
+            let body: serde_json::Value = request.body_json().unwrap();
+            assert_eq!(
+                body["subject"], "Your Jarida publisher profile is verified",
+                "{body}"
+            );
+        }
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logged.matches("so this one was dropped").count(),
+            1,
+            "{logged}"
+        );
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("the reinstatement email"), "{logged}");
+        assert!(!logged.contains("ada@"), "{logged}");
     }
 }

@@ -331,6 +331,7 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
                 app_base_url,
                 invite_url,
                 verification_url,
+                settings.max_pending_sends()?,
             )))
         }
     }
