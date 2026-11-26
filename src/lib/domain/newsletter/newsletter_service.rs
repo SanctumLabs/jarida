@@ -36,6 +36,7 @@ use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::newsletter::values::slug::Slug;
 use chrono::{DateTime, Utc};
+use std::num::NonZeroUsize;
 
 /// How many times a change is attempted when a concurrent write changes the Newsletter between
 /// reading it and storing the change.
@@ -52,6 +53,8 @@ where
     datastore: D,
     images: I,
     restore_window: RestoreWindow,
+    /// How many Newsletters an unreviewed Publisher may own.
+    max_unreviewed_newsletters: NonZeroUsize,
 }
 
 impl<D, I> NewsletterService<D, I>
@@ -59,11 +62,19 @@ where
     D: NewsletterDatastorePort,
     I: NewsletterImagesPort,
 {
-    pub fn new(datastore: D, images: I, restore_window: RestoreWindow) -> Self {
+    /// A service whose unreviewed Publishers may own at most `max_unreviewed_newsletters`
+    /// Newsletters that are not Permanently Deleted.
+    pub fn new(
+        datastore: D,
+        images: I,
+        restore_window: RestoreWindow,
+        max_unreviewed_newsletters: NonZeroUsize,
+    ) -> Self {
         Self {
             datastore,
             images,
             restore_window,
+            max_unreviewed_newsletters,
         }
     }
 
@@ -99,8 +110,9 @@ where
     }
 }
 
-/// The standing the datastore re-checks under lock when `caller` makes a Newsletter live, takes it
-/// down, edits, deletes or restores it, or changes its images. Staff have none to check.
+/// The standing the datastore re-checks under lock when `caller` creates a Newsletter, makes one
+/// live, takes it down, edits, deletes or restores it, or changes its images. Staff have none to
+/// check.
 fn expected_standing(caller: &AuthenticatedAccount) -> Option<&PublisherStanding> {
     if caller.account.role().is_staff() {
         None
@@ -170,14 +182,27 @@ where
         let draft = Newsletter::draft(req.name, slug, req.description, caller.account.id());
         let audit = event(caller, AuditAction::NewsletterCreated, &draft);
         let purgeable_before = self.purgeable_before(&Utc::now());
+        // An unreviewed Publisher could otherwise reserve any number of the service-wide names.
+        let standing = expected_standing(caller);
+        let max_owned = standing
+            .filter(|standing| !standing.review_status.is_reviewed())
+            .map(|_| self.max_unreviewed_newsletters);
         // The datastore picks the Slug, suffixing it when the plain one is taken.
         let slug = match self
             .datastore
-            .insert(&draft, purgeable_before, &audit)
+            .insert(&draft, purgeable_before, standing, max_owned, &audit)
             .await
         {
             Ok(slug) => slug,
             Err(SaveNewsletterError::NameTaken) => return Err(CreateNewsletterError::NameTaken),
+            Err(SaveNewsletterError::LimitReached) => {
+                return Err(CreateNewsletterError::LimitReached);
+            }
+            // A suspension the caller did not see. A retry would find the same stored standing.
+            Err(SaveNewsletterError::StandingChanged) => {
+                tracing::debug!("the publisher's standing changed while creating");
+                return Err(CreateNewsletterError::Forbidden);
+            }
             Err(SaveNewsletterError::Unknown(e)) => return Err(e.into()),
         };
         Ok(Newsletter::restore_from_storage(
@@ -868,6 +893,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_matches, assert_none};
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
@@ -1081,9 +1107,26 @@ mod tests {
             &self,
             newsletter: &Newsletter,
             purgeable_before: DateTime<Utc>,
+            expected_standing: Option<&PublisherStanding>,
+            max_owned: Option<NonZeroUsize>,
             event: &AuditEvent,
         ) -> Result<Slug, SaveNewsletterError> {
             let mut state = self.state.lock().unwrap();
+            // The Owner's Profile is checked first, as the real datastore locks it first.
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(SaveNewsletterError::StandingChanged);
+            }
+            if let Some(max) = max_owned.filter(|_| expected_standing.is_some()) {
+                let owned = state
+                    .live()
+                    .filter(|n| {
+                        n.owner_id() == newsletter.owner_id() && !is_purgeable(n, purgeable_before)
+                    })
+                    .count();
+                if owned >= max.get() {
+                    return Err(SaveNewsletterError::LimitReached);
+                }
+            }
             if state.name_taken(newsletter.id(), newsletter.name(), purgeable_before) {
                 return Err(SaveNewsletterError::NameTaken);
             }
@@ -1437,7 +1480,12 @@ mod tests {
             AccountStatus::Active,
         );
         Fixture {
-            service: NewsletterService::new(datastore.clone(), images.clone(), window),
+            service: NewsletterService::new(
+                datastore.clone(),
+                images.clone(),
+                window,
+                NonZeroUsize::new(3).unwrap(),
+            ),
             datastore,
             images,
             admin: AuthenticatedAccount {
@@ -3489,6 +3537,70 @@ mod tests {
                 "{review_status:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreviewed_publisher_creates_at_most_the_cap_of_newsletters() {
+        for review_status in [
+            ReviewStatus::NotSubmitted,
+            ReviewStatus::AwaitingReview,
+            ReviewStatus::Rejected,
+        ] {
+            let f = fixture();
+            let unreviewed = publisher(&f, review_status);
+            let draft = created_as(&f, &unreviewed, "One").await;
+            let gone = created_as(&f, &unreviewed, "Two").await;
+            created_as(&f, &unreviewed, "Three").await;
+            // A Draft and a restorable Deleted Newsletter both count.
+            f.service.delete(&unreviewed, gone.id()).await.unwrap();
+            let audit = f.datastore.audit().len();
+
+            let refused = f.service.create(&unreviewed, create("Four")).await;
+
+            assert_matches!(refused, Err(CreateNewsletterError::LimitReached));
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                "your publisher profile must be reviewed before you can create more newsletters"
+            );
+            assert_eq!(f.datastore.audit().len(), audit, "{review_status:?}");
+            assert_eq!(
+                f.service.list_for_admins(&unreviewed).await.unwrap().len(),
+                3
+            );
+            assert_eq!(draft.owner_id(), &unreviewed.account.id());
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_publishers_and_staff_are_not_capped() {
+        for review_status in [ReviewStatus::Verified, ReviewStatus::AwaitingReReview] {
+            let f = fixture();
+            let reviewed = publisher(&f, review_status);
+            for n in 0..4 {
+                created_as(&f, &reviewed, &format!("Reviewed {n}")).await;
+            }
+            assert_eq!(f.service.list_for_admins(&reviewed).await.unwrap().len(), 4);
+        }
+        let f = fixture();
+        for n in 0..4 {
+            created(&f, &format!("Staff {n}")).await;
+        }
+        assert_eq!(f.service.list_for_admins(&f.admin).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_standing_changed_is_forbidden() {
+        let f = fixture();
+        let unreviewed = publisher(&f, ReviewStatus::NotSubmitted);
+        // An Admin suspends them after this request was authenticated.
+        f.datastore
+            .with_standing(unreviewed.account.id(), ReviewStatus::Suspended);
+
+        assert_matches!(
+            f.service.create(&unreviewed, create("One")).await,
+            Err(CreateNewsletterError::Forbidden)
+        );
+        assert!(f.datastore.audit().is_empty());
     }
 
     #[tokio::test]

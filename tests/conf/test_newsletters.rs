@@ -80,6 +80,8 @@ impl TestNewsletters {
             .insert(
                 &newsletter,
                 Self::purgeable_before(),
+                None,
+                None,
                 &self.event(AuditAction::NewsletterCreated, &newsletter),
             )
             .await

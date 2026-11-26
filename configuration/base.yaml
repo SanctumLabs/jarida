@@ -88,6 +88,9 @@ publishers:
   # done; one that arrives while this many are running does no work and answers the same 202.
   # At least 1.
   max_pending_sign_ups: 32
+  # An unreviewed Publisher (not_submitted, awaiting_review or rejected) may own at most this many
+  # Newsletters that are not Permanently Deleted. At least 1.
+  max_unreviewed_newsletters: 3
   # `verification_url` has no default: the page a verification link opens, with the token
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_PUBLISHERS__VERIFICATION_URL.

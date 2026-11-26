@@ -193,6 +193,7 @@ Re-review submission sends nothing. *My call.*
 - **`awaiting_re_review` Publisher:** may unpublish, but may not publish or republish. *My call:* "can't publish anything that isn't already live" also covers republishing.
 - **`not_submitted`, `awaiting_review` or `rejected` Publisher:** may create, edit, delete and restore their Drafts, but may not publish or republish (`403`, "your publisher profile must be verified first"). *User decision:* any of them with Newsletters still live (for example after a re-review was rejected and resubmitted, or an Admin published one for them) may unpublish them, since taking content down is always safe.
 - **`suspended` Publisher:** read-only. Create, edit, publish, republish, unpublish, delete and restore all answer `403`. They may log in and read.
+- **Newsletter cap for unreviewed Publishers.** *User decision:* names are unique across the service, so an unreviewed Publisher may own at most `publishers.max_unreviewed_newsletters` (default 3, at least 1) Newsletters that are not Permanently Deleted; Drafts, Published, Unpublished and restorable Deleted ones all count. One more create answers `403`, "your publisher profile must be reviewed before you can create more newsletters". Reviewed Publishers, Owners and Admins are not capped. The datastore counts under a `FOR NO KEY UPDATE` lock of the Owner's Profile, taken before any Newsletter row, so concurrent creates cannot pass the cap together; every Publisher create also re-checks the standing under that lock.
 - **Image uploads.** *User decision:* only a **reviewed** Publisher (`verified` or `awaiting_re_review`), and Owners and Admins, may start or confirm an Icon or Banner upload (`may_upload_images`), so the service gives no CDN hosting to someone no Admin has approved. An **unreviewed** Publisher (`not_submitted`, `awaiting_review` or `rejected`) gets `403`, "your publisher profile must be reviewed before you can upload images"; a `suspended` one keeps "does not allow changes". Removing an image needs only the right to write, so anyone may clean up.
 - *My call:* Owners and Admins keep full override, including republishing a suspended Publisher's Newsletter. It is deliberate, and audited as the Admin.
 
@@ -258,6 +259,7 @@ Every new write records an Audit Event first, in the same transaction, with `jar
 - `publishers.verification_expiry_hours`, default 24.
 - `publishers.verification_url`, which is required, has no default, and must be https in production.
 - `publishers.verification_requests_per_period` and `publishers.verification_request_period_minutes`, defaults 3 and 60.
+- `publishers.max_unreviewed_newsletters`, default 3, at least 1. *User decision.*
 
 ### CONTEXT.md
 

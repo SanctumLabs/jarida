@@ -123,7 +123,13 @@ async fn insert(
     newsletter: &Newsletter,
 ) -> Result<Slug, SaveNewsletterError> {
     store
-        .insert(newsletter, purgeable_before(), &created(by, newsletter))
+        .insert(
+            newsletter,
+            purgeable_before(),
+            None,
+            None,
+            &created(by, newsletter),
+        )
         .await
 }
 

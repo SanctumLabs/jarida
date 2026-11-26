@@ -66,6 +66,10 @@ pub enum CreateNewsletterError {
     #[error("your publisher profile does not allow changes")]
     Forbidden,
 
+    /// The caller is an unreviewed Publisher who already owns as many Newsletters as one may.
+    #[error("your publisher profile must be reviewed before you can create more newsletters")]
+    LimitReached,
+
     /// Another Newsletter that is not Permanently Deleted has this Newsletter Name, ignoring
     /// letter case.
     #[error("a newsletter with this name already exists")]

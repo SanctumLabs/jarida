@@ -10,6 +10,7 @@ use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::slug::Slug;
 use crate::domain::shared::ids::AccountId;
 use chrono::{DateTime, Utc};
+use std::num::NonZeroUsize;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -17,6 +18,15 @@ pub enum SaveNewsletterError {
     /// Another Newsletter that is not Permanently Deleted has the Newsletter Name.
     #[error("a newsletter with this name already exists")]
     NameTaken,
+
+    /// The Owner's Publisher standing is no longer the one the caller acted on, as for
+    /// [UpdateNewsletterStoreError::StandingChanged].
+    #[error("the publisher's standing changed while the newsletter was being created")]
+    StandingChanged,
+
+    /// The Owner already owns `max_owned` Newsletters that are not Permanently Deleted.
+    #[error("the owner already owns as many newsletters as they may")]
+    LimitReached,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -99,14 +109,27 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// `event`, before `event` itself. Then it stores the Newsletter under the first free of the
     /// Newsletter's Slug, then that Slug with `-2`, `-3`, and so on.
     ///
+    /// A Publisher's create passes `expected_standing`, re-checked as in [Self::update] before
+    /// any Newsletter row is locked. An unreviewed Publisher's also passes `max_owned`: the
+    /// datastore then counts, under a lock of the Owner's Profile that excludes every other
+    /// create by them, the Newsletters the Owner owns that are not Permanently Deleted (any
+    /// status, Deleted within the Restore Window included), so concurrent creates cannot pass
+    /// the cap together. `max_owned` is ignored without `expected_standing`.
+    ///
     /// # Errors
     ///
+    /// - MUST return [SaveNewsletterError::StandingChanged] when `expected_standing` is given and
+    ///   does not match, as in [Self::update]. Nothing is persisted then.
+    /// - MUST return [SaveNewsletterError::LimitReached] when the Owner already owns `max_owned`
+    ///   such Newsletters. Nothing is persisted then.
     /// - MUST return [SaveNewsletterError::NameTaken] if another Newsletter that is not purged has
     ///   the same name key. Nothing is persisted then.
     fn insert(
         &self,
         newsletter: &Newsletter,
         purgeable_before: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
+        max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<Slug, SaveNewsletterError>> + Send;
 

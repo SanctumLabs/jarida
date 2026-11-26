@@ -296,6 +296,7 @@ mod tests {
             assert_eq!(publishers.verification_requests_per_period, 3);
             assert_eq!(publishers.verification_request_period_minutes, 60);
             assert_eq!(publishers.max_pending_sign_ups, 32);
+            assert_eq!(publishers.max_unreviewed_newsletters().unwrap().get(), 3);
             assert!(publishers.verification_expiry().is_ok());
             assert!(publishers.verification_request_limit().is_ok());
         }

@@ -20,7 +20,9 @@ impl From<ParseCreateNewsletterHttpRequestError> for ApiError {
 impl From<CreateNewsletterError> for ApiError {
     fn from(e: CreateNewsletterError) -> Self {
         match e {
-            CreateNewsletterError::Forbidden => Self::Forbidden(e.to_string()),
+            CreateNewsletterError::Forbidden | CreateNewsletterError::LimitReached => {
+                Self::Forbidden(e.to_string())
+            }
             CreateNewsletterError::NameTaken => Self::Conflict(e.to_string()),
             CreateNewsletterError::Unknown(cause) => cause.into(),
         }
@@ -107,5 +109,18 @@ mod tests {
         let (status, _) = send_newsletters(&service, create(VALID)).await;
 
         assert_eq!(status, 403);
+    }
+
+    #[actix_web::test]
+    async fn an_unreviewed_publisher_at_the_cap_gets_403_saying_why() {
+        let service = StubNewsletterService::admin(NewsletterOutcome::LimitReached, Vec::new());
+
+        let (status, body) = send_newsletters(&service, create(VALID)).await;
+
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile must be reviewed before you can create more newsletters"
+        );
     }
 }

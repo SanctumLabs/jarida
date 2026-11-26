@@ -264,6 +264,12 @@ Icon or Banner upload: an unreviewed Publisher gets
 no images for someone no Admin has approved. Removing an image is one of the other writes, so
 anyone who may write can clean up.
 
+Newsletter Names are unique across the service, so an unreviewed Publisher may own at most
+`publishers.max_unreviewed_newsletters` (3) Newsletters that are not Permanently Deleted
+(Drafts, Published, Unpublished, and Deleted ones still restorable all count). Creating one more
+answers `403 your publisher profile must be reviewed before you can create more newsletters`.
+Reviewed Publishers, Owners and Admins have no cap.
+
 "Other writes" are creating, editing, deleting and restoring Newsletters, and removing their
 images.
 Restoring a Newsletter that was Published when it was deleted publishes it again, so it needs the
@@ -577,6 +583,7 @@ The Publisher settings are:
 | `publishers.verification_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page a verification link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 | `publishers.verification_requests_per_period` | `3` | Verification requests (sign-ups and resends) allowed per address in a period. |
 | `publishers.verification_request_period_minutes` | `60` | The length of that rolling period. |
+| `publishers.max_unreviewed_newsletters` | `3` | Newsletters an unreviewed Publisher may own; at least 1. Every Newsletter they own that is not Permanently Deleted counts: Drafts, Published, Unpublished and Deleted ones still in their Restore Window. |
 | `publishers.max_pending_sign_ups` | `32` | Sign-ups and resends carried out at once, across all addresses; at least 1. One that arrives while this many are running answers the same `202` and does nothing. |
 | `email.max_pending_sends` | `64` | Publisher emails (verification, already-registered, review outcome, suspension, reinstatement) in delivery at once with the `resend` provider, retries included; at least 1. They are sent after the request answers, so one made while this many are still in delivery is dropped and logged as a warning without the address, never waited for: the response time stays the same. |
 

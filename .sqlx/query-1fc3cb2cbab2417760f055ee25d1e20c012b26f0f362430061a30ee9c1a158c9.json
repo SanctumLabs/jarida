@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"owned!\" FROM newsletters\n                    WHERE owner_id = $1 AND status <> 'purged'\n                      AND NOT (status = 'deleted' AND deleted_at < $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owned!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1fc3cb2cbab2417760f055ee25d1e20c012b26f0f362430061a30ee9c1a158c9"
+}

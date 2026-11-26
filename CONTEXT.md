@@ -206,8 +206,12 @@ A Publisher whose Review Status is verified or awaiting_re_review: an Admin has 
 _Avoid_: approved publisher, trusted publisher
 
 **Unreviewed Publisher**:
-A Publisher whose Review Status is not_submitted, awaiting_review or rejected: no Admin has approved them. They may write Drafts but may not upload Newsletter Images. A suspended Publisher is neither Reviewed nor Unreviewed: they may only read.
+A Publisher whose Review Status is not_submitted, awaiting_review or rejected: no Admin has approved them. They may write Drafts but may not upload Newsletter Images, and may own only a few Newsletters (the Unreviewed Newsletter Cap), since Newsletter Names are unique across the service. A suspended Publisher is neither Reviewed nor Unreviewed: they may only read.
 _Avoid_: new publisher, unverified publisher (Unverified is an Account Status)
+
+**Unreviewed Newsletter Cap**:
+How many Newsletters that are not Permanently Deleted an Unreviewed Publisher may own: Drafts, Published, Unpublished, and Deleted ones still within their Restore Window. Creating one more is refused until an Admin reviews them. It is configurable; the default is 3.
+_Avoid_: quota, newsletter limit
 _Avoid_: approval status, verification status (Verification is about the Email Address)
 
 **Re-review**:

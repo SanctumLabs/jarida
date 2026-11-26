@@ -28,6 +28,11 @@ pub struct PublisherSettings {
     /// same `202`. At least 1.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub max_pending_sign_ups: u32,
+    /// How many Newsletters that are not Permanently Deleted an unreviewed Publisher may own.
+    /// Names are unique across the service, so this bounds how many one can reserve before an
+    /// Admin has reviewed them. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub max_unreviewed_newsletters: u32,
 }
 
 impl PublisherSettings {
@@ -70,6 +75,19 @@ impl PublisherSettings {
         })
     }
 
+    /// How many Newsletters an unreviewed Publisher may own.
+    ///
+    /// # Errors
+    /// Returns an error if `max_unreviewed_newsletters` is 0.
+    pub fn max_unreviewed_newsletters(&self) -> anyhow::Result<NonZeroUsize> {
+        usize::try_from(self.max_unreviewed_newsletters)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| {
+                anyhow::anyhow!("publishers.max_unreviewed_newsletters must be at least 1")
+            })
+    }
+
     /// How many sign-ups and resends may run at once.
     ///
     /// # Errors
@@ -93,7 +111,28 @@ mod tests {
             verification_requests_per_period: 3,
             verification_request_period_minutes: 60,
             max_pending_sign_ups: 32,
+            max_unreviewed_newsletters: 3,
         }
+    }
+
+    #[test]
+    fn an_unreviewed_publisher_may_own_at_least_one_newsletter() {
+        let mut settings = settings_with_verification_url("https://example.com/verify-email");
+        for cap in [1, 3] {
+            settings.max_unreviewed_newsletters = cap;
+            assert_eq!(
+                settings.max_unreviewed_newsletters().unwrap().get(),
+                cap as usize
+            );
+        }
+        settings.max_unreviewed_newsletters = 0;
+        assert_eq!(
+            settings
+                .max_unreviewed_newsletters()
+                .unwrap_err()
+                .to_string(),
+            "publishers.max_unreviewed_newsletters must be at least 1"
+        );
     }
 
     #[test]

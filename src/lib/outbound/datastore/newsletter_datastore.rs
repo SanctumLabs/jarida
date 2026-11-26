@@ -21,6 +21,7 @@ use crate::outbound::datastore::audit;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
+use std::num::NonZeroUsize;
 use uuid::Uuid;
 
 /// The unique index on `newsletters.name_key` over Newsletters that are not purged.
@@ -44,8 +45,9 @@ const SLUG_ATTEMPTS: usize = 5;
 /// the change.
 ///
 /// Locks are taken in one order: a Publisher's write first locks their `publisher_profiles` row
-/// `FOR SHARE`, as the access datastore's suspension and removal lock it `FOR UPDATE` before the
-/// Publisher's Newsletters; then `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
+/// `FOR SHARE` (an unreviewed Publisher's create `FOR NO KEY UPDATE`, so their capped creates
+/// count one at a time), as the access datastore's suspension and removal lock it `FOR UPDATE`
+/// before the Publisher's Newsletters; then `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
 /// writer of the row, but not the `FOR KEY SHARE` lock that inserting a row that references it
 /// takes) and all in one statement ordered by id, then `newsletter_images` rows. A claim of a
 /// name or Slug locks every Newsletter that could collide first, so it sees those rows' current
@@ -141,9 +143,23 @@ impl Holder {
     }
 }
 
+/// How a write locks the Owner's Publisher Profile.
+#[derive(Debug, Clone, Copy)]
+enum ProfileLock {
+    /// `FOR SHARE`: waits for a suspension or removal, and lets other writes by the Owner run.
+    Shared,
+    /// `FOR NO KEY UPDATE`: also excludes every other exclusive lock, so capped creates by the
+    /// Owner run one at a time. The foreign keys' `FOR KEY SHARE` is not blocked.
+    Exclusive,
+}
+
 /// Why one attempt to insert a Newsletter did not store it.
 enum InsertFailure {
     NameTaken,
+    /// The Owner's Publisher standing changed.
+    StandingChanged,
+    /// The Owner owns as many Newsletters as they may.
+    LimitReached,
     /// Another insert took the Slug after this one chose it.
     SlugTaken,
     Failed(anyhow::Error),
@@ -276,14 +292,33 @@ impl NewsletterDatastore {
         tx: &mut Transaction<'_, Postgres>,
         owner: &AccountId,
     ) -> Result<Option<ReviewStatus>, anyhow::Error> {
+        Self::publisher_standing_locked(tx, owner, ProfileLock::Shared).await
+    }
+
+    /// [`Self::publisher_standing_for_update`], locking the Profile as `lock` says.
+    async fn publisher_standing_locked(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &AccountId,
+        lock: ProfileLock,
+    ) -> Result<Option<ReviewStatus>, anyhow::Error> {
         let context = || format!("failed to lock the profile of account {}", owner.as_uuid());
-        let status = sqlx::query_scalar!(
-            r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1 FOR SHARE"#,
-            owner.as_uuid(),
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .with_context(context)?;
+        let status = match lock {
+            ProfileLock::Shared => sqlx::query_scalar!(
+                r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1 FOR SHARE"#,
+                owner.as_uuid(),
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .with_context(context)?,
+            ProfileLock::Exclusive => sqlx::query_scalar!(
+                r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1
+                FOR NO KEY UPDATE"#,
+                owner.as_uuid(),
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .with_context(context)?,
+        };
         let Some(status) = status else {
             return Ok(None);
         };
@@ -332,11 +367,45 @@ impl NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         purgeable_before: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
+        max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> Result<Slug, InsertFailure> {
         let mut tx = self.begin().await?;
         let name_key = newsletter.name().key();
         let base = newsletter.slug();
+
+        // The Owner's Profile is locked before any Newsletter row. A capped create locks it so
+        // that it excludes every other capped create by the Owner, so the count below is the
+        // count when this commits.
+        if let Some(expected) = expected_standing {
+            let owner = newsletter.owner_id();
+            let stored = if max_owned.is_some() {
+                Self::publisher_standing_locked(&mut tx, owner, ProfileLock::Exclusive).await?
+            } else {
+                Self::publisher_standing_locked(&mut tx, owner, ProfileLock::Shared).await?
+            };
+            if stored != Some(expected.review_status) {
+                return Err(InsertFailure::StandingChanged);
+            }
+            if let Some(max) = max_owned {
+                let owned = sqlx::query_scalar!(
+                    r#"SELECT count(*) AS "owned!" FROM newsletters
+                    WHERE owner_id = $1 AND status <> 'purged'
+                      AND NOT (status = 'deleted' AND deleted_at < $2)"#,
+                    owner.as_uuid(),
+                    purgeable_before,
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .with_context(|| {
+                    format!("failed to count the newsletters of {}", owner.as_uuid())
+                })?;
+                if usize::try_from(owned).unwrap_or(usize::MAX) >= max.get() {
+                    return Err(InsertFailure::LimitReached);
+                }
+            }
+        }
 
         // Every Newsletter that holds the name or could hold a Slug in the series, locked in one
         // statement in id order.
@@ -439,14 +508,33 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         purgeable_before: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
+        max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> Result<Slug, SaveNewsletterError> {
         for _ in 0..SLUG_ATTEMPTS {
-            match self.try_insert(newsletter, purgeable_before, event).await {
+            match self
+                .try_insert(
+                    newsletter,
+                    purgeable_before,
+                    expected_standing,
+                    max_owned,
+                    event,
+                )
+                .await
+            {
                 Ok(slug) => return Ok(slug),
                 Err(InsertFailure::NameTaken) => {
                     tracing::debug!("a newsletter with the name already exists");
                     return Err(SaveNewsletterError::NameTaken);
+                }
+                Err(InsertFailure::StandingChanged) => {
+                    tracing::debug!("the publisher's standing changed while creating");
+                    return Err(SaveNewsletterError::StandingChanged);
+                }
+                Err(InsertFailure::LimitReached) => {
+                    tracing::debug!("the owner owns as many newsletters as they may");
+                    return Err(SaveNewsletterError::LimitReached);
                 }
                 Err(InsertFailure::SlugTaken) => {
                     tracing::debug!("another newsletter took the slug first, trying again");

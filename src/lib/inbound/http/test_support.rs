@@ -511,6 +511,8 @@ pub(crate) enum NewsletterOutcome {
     NotVerified,
     /// Image uploads: the Publisher may write but must be reviewed first.
     NotReviewed,
+    /// `create`: an unreviewed Publisher already owns as many Newsletters as they may.
+    LimitReached,
     NotFound,
     NameTaken,
     Deleted,
@@ -639,6 +641,7 @@ impl NewsletterServicePort for StubNewsletterService {
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(None)),
             NewsletterOutcome::Forbidden => Err(CreateNewsletterError::Forbidden),
+            NewsletterOutcome::LimitReached => Err(CreateNewsletterError::LimitReached),
             NewsletterOutcome::NameTaken => Err(CreateNewsletterError::NameTaken),
             _ => Err(self.unexpected("create").into()),
         }

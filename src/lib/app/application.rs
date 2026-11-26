@@ -213,6 +213,7 @@ pub fn newsletter_service(
         NewsletterDatastore::new(postgres),
         ObjectStorageNewsletterImages::new(object_storage, cdn_base_url, upload_expiry),
         restore_window,
+        configuration.publishers.max_unreviewed_newsletters()?,
     ))
 }
 

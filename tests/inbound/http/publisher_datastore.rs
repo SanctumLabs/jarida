@@ -23,8 +23,8 @@ use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::ports::dto::newsletter::Page;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::{
-    ConfirmImageStoreError, NewsletterDatastorePort, StartImageUploadStoreError,
-    UpdateNewsletterStoreError,
+    ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
+    StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
 use jarida_lib::domain::newsletter::values::description::Description;
 use jarida_lib::domain::newsletter::values::image_content_type::ImageContentType;
@@ -285,6 +285,8 @@ async fn insert_newsletter(
         .insert(
             &newsletter,
             Utc::now() - TimeDelta::days(30),
+            None,
+            None,
             &AuditEvent::now(
                 Actor::Account(by),
                 AuditAction::NewsletterCreated,
@@ -1236,6 +1238,75 @@ async fn image_writes_racing_a_suspension_are_refused() {
         .await,
         1
     );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// Two creates by an unreviewed Publisher one below the cap both wait on the Profile, then count
+/// one at a time: exactly one is stored.
+#[tokio::test]
+async fn concurrent_creates_at_the_cap_let_exactly_one_through() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let (publisher, _) = active_publisher(&store, "ada@example.com").await;
+    insert_newsletter(&db, publisher.id(), "Ada One", NewsletterStatus::Draft).await;
+    insert_newsletter(&db, publisher.id(), "Ada Two", NewsletterStatus::Draft).await;
+    let max = std::num::NonZeroUsize::new(3).unwrap();
+
+    let mut holder = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM publisher_profiles WHERE account_id = $1 FOR UPDATE")
+        .bind(publisher.id().as_uuid())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let creates: Vec<_> = ["Ada Three", "Ada Four"]
+        .into_iter()
+        .map(|name| {
+            let newsletters = newsletters(&db);
+            let draft = newsletter(publisher.id(), name, NewsletterStatus::Draft);
+            let by = publisher.id();
+            tokio::spawn(async move {
+                newsletters
+                    .insert(
+                        &draft,
+                        Utc::now() - TimeDelta::days(30),
+                        Some(&PublisherStanding {
+                            review_status: ReviewStatus::NotSubmitted,
+                        }),
+                        Some(max),
+                        &AuditEvent::now(
+                            Actor::Account(by),
+                            AuditAction::NewsletterCreated,
+                            Resource::newsletter(draft.id()),
+                        ),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    wait_until_all_blocked(&db, "publisher_profiles", &creates).await;
+    holder.commit().await.unwrap();
+
+    let mut outcomes = Vec::new();
+    for create in creates {
+        outcomes.push(create.await.unwrap());
+    }
+    assert_eq!(
+        outcomes.iter().filter(|o| o.is_ok()).count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| matches!(o, Err(SaveNewsletterError::LimitReached))),
+        "{outcomes:?}"
+    );
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM newsletters WHERE owner_id = $1")
+        .bind(publisher.id().as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .unwrap();
+    assert_eq!(owned, 3);
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
