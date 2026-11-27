@@ -11,6 +11,7 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_violation_of;
 use crate::outbound::datastore::audit;
+use crate::outbound::datastore::models::account_model::AccountRow;
 use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -45,28 +46,6 @@ pub struct AccessDatastore {
     client: PostgresClient,
 }
 
-/// An `accounts` row.
-struct AccountRow {
-    id: Uuid,
-    email: String,
-    role: String,
-    status: String,
-}
-
-impl TryFrom<AccountRow> for Account {
-    type Error = anyhow::Error;
-
-    fn try_from(row: AccountRow) -> Result<Self, Self::Error> {
-        let context = || format!("account {} is stored with invalid data", row.id);
-        Ok(Account::restore(
-            AccountId::from(row.id),
-            EmailAddress::new(&row.email).with_context(context)?,
-            Role::try_from(row.role.as_str()).with_context(context)?,
-            AccountStatus::try_from(row.status.as_str()).with_context(context)?,
-        ))
-    }
-}
-
 impl AccessDatastore {
     /// Creates a new instance of [`AccessDatastore`].
     ///
@@ -74,14 +53,6 @@ impl AccessDatastore {
     /// * `client` - A configured [`PostgresClient`] instance.
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
-    }
-
-    async fn begin(&self) -> Result<Transaction<'static, Postgres>, anyhow::Error> {
-        self.client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")
     }
 
     /// Locks an Account's row until `tx` ends and reads its stored status, if it is stored.
@@ -423,7 +394,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), SaveInviteError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // The caller read the Account before this transaction. If its status changed since (its
         // Invite was accepted, or it was removed), storing it as Invited would undo that.
@@ -478,7 +449,7 @@ impl AccessDatastorePort for AccessDatastore {
         id: &AccountId,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::revoke_usable_invites(&mut tx, id).await?;
         tx.commit()
@@ -533,7 +504,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), AcceptInviteStoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Accounts before invites, as every other write that touches both.
         Self::lock_account(&mut tx, &account.id()).await?;
@@ -585,7 +556,7 @@ impl AccessDatastorePort for AccessDatastore {
         account: &Account,
         event: &AuditEvent,
     ) -> Result<(), RemoveAccountStoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Lock every Active Owner, so concurrent removals count them one at a time.
         let owners = sqlx::query_scalar!(
@@ -626,7 +597,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         // Makes a concurrent login wait, so its Session is either started before this, and
         // revoked below, or refused after it for checking the old password.
         Self::lock_account(&mut tx, id).await?;
@@ -719,7 +690,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), StartSessionError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // A reset or removal that commits while this waits for the locks changes the rows it
         // waited on, and Postgres checks the conditions again against the committed rows.
@@ -794,7 +765,7 @@ impl AccessDatastorePort for AccessDatastore {
         new: &RefreshToken,
         expires_at: DateTime<Utc>,
     ) -> Result<RotateOutcome, anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         let old_hash = digest(old.as_ref());
 
         // Lock the Session first, as revoking it does, so a rotation and a revocation of one
@@ -851,7 +822,7 @@ impl AccessDatastorePort for AccessDatastore {
         id: &SessionId,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         let context = || format!("failed to revoke session {}", id.as_uuid());
         sqlx::query!(
