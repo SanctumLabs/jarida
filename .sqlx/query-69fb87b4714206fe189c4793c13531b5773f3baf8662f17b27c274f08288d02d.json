@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO publisher_profiles\n                (account_id, display_name, legal_name, organisation, website, description,\n                 country, review_status, status_before_suspend, re_review_pending,\n                 review_requested_at, version)\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69fb87b4714206fe189c4793c13531b5773f3baf8662f17b27c274f08288d02d"
+}

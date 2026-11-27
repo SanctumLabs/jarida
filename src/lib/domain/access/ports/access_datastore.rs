@@ -1,8 +1,13 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
-use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken};
-use crate::domain::audit::AuditEvent;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::ports::dto::publisher::PublisherDetail;
+use crate::domain::access::values::{
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
+};
+use crate::domain::audit::{AuditAction, AuditEvent, Resource};
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -26,10 +31,63 @@ pub enum RotateOutcome {
     NotCurrent,
 }
 
+/// A Verification Token as stored, found by the token itself, that is neither used nor replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredVerification {
+    pub account: Account,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Whether a verification request is within the rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// It was recorded, and may be acted on.
+    Allowed,
+    /// The address is over the limit; nothing was recorded.
+    Limited,
+}
+
+#[derive(Debug, Error)]
+pub enum InsertPublisherError {
+    /// Another Account has the Email Address: a concurrent sign-up stored its own Account first.
+    #[error("an account with this email address already exists")]
+    EmailTaken,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum ConsumeVerificationError {
+    /// The Account was no longer Unverified at the time of the write (a concurrent use of its
+    /// token verified it first), or the token was used or replaced after it was looked up.
+    #[error("the verification was already used")]
+    AlreadyUsed,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
 #[derive(Debug, Error)]
 pub enum InsertOwnerError {
     #[error("an account with this email address already exists")]
     EmailTaken,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum TakeOverSignUpError {
+    /// The Account still has a live Verification Token: one neither used nor replaced, that
+    /// expires after `now`. The sign-up is not abandoned.
+    #[error("the publisher sign-up still has a live verification link")]
+    SignUpPending,
+
+    /// The Account is no longer an Unverified Publisher: a concurrent verification or Invite
+    /// changed it first.
+    #[error("the account changed while it was being taken over")]
+    StatusChanged,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -80,6 +138,47 @@ pub enum RemoveAccountStoreError {
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum SaveProfileError {
+    /// The stored Profile is no longer the version the caller read: a concurrent edit or review
+    /// action stored it first. Nothing is stored.
+    #[error("the publisher profile changed while it was being saved")]
+    Changed,
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+/// Why a write unpublished a Publisher's Newsletters along with its own change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpublishCause {
+    /// An Admin suspended the Publisher.
+    Suspended,
+    /// An Owner removed the Publisher's Account.
+    OwnerRemoved,
+}
+
+impl UnpublishCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnpublishCause::Suspended => "suspended",
+            UnpublishCause::OwnerRemoved => "owner_removed",
+        }
+    }
+
+    /// The `newsletter.unpublished` Audit Event for `newsletter`, unpublished by the write that
+    /// `cause` records: the same Actor and time, with detail `reason`.
+    pub fn event(&self, cause: &AuditEvent, newsletter: &NewsletterId) -> AuditEvent {
+        AuditEvent::at(
+            cause.occurred_at(),
+            cause.actor().clone(),
+            AuditAction::NewsletterUnpublished,
+            Resource::newsletter(newsletter),
+        )
+        .with_detail("reason", self.as_str())
+    }
 }
 
 /// `AccessDatastorePort` represents a store of Accounts, their Password Credentials, Invites,
@@ -147,6 +246,33 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SaveInviteError>> + Send;
 
+    /// Take over the abandoned sign-up of `account`, which the caller read as an Unverified
+    /// Publisher and turned into an Invited Admin, in one transaction: store `account`, delete
+    /// its Publisher Profile, mark its remaining Verification Tokens replaced, store a new Invite
+    /// that expires at `expires_at`, and store `event`.
+    ///
+    /// The Account's row MUST be locked first, as a resend and a verification lock it, so neither
+    /// can commit a live token or an activation between the check and the takeover. An
+    /// Unverified Account can never log in, so it owns no Newsletters; the write MUST refuse
+    /// (with an error) rather than delete a Profile whose Account owns any.
+    ///
+    /// # Errors
+    ///
+    /// - [TakeOverSignUpError::StatusChanged] if the stored Account is no longer an Unverified
+    ///   Publisher. Nothing is stored.
+    /// - [TakeOverSignUpError::SignUpPending] if it has a Verification Token that is neither used
+    ///   nor replaced and expires after `now`. Nothing is stored.
+    #[allow(clippy::too_many_arguments)]
+    fn take_over_abandoned_sign_up(
+        &self,
+        account: &Account,
+        token: &InviteToken,
+        invited_by: &AccountId,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), TakeOverSignUpError>> + Send;
+
     /// Revoke the usable Invites of the Account.
     fn revoke_invites(
         &self,
@@ -181,6 +307,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// rows and refuse if no other Active Owner would remain. MUST also lock the Account so that
     /// it excludes a concurrent [Self::start_session]: a Session is either started before the
     /// removal, and revoked by it, or refused after it.
+    ///
+    /// For a Publisher, MUST also, in the same transaction and under the locks
+    /// [Self::suspend_publisher] takes, unpublish every Published Newsletter the Account owns,
+    /// keeping their Subscribers, and store after `event` one
+    /// [UnpublishCause::OwnerRemoved] event per Newsletter ([UnpublishCause::event]).
     ///
     /// # Errors
     ///
@@ -277,4 +408,150 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         &self,
         id: &SessionId,
     ) -> impl Future<Output = Result<Option<Account>, anyhow::Error>> + Send;
+
+    /// Store a new Unverified Publisher: its Account (with no Credential) and Publisher Profile,
+    /// and its first Verification Token, expiring at `expires_at`.
+    ///
+    /// # Errors
+    ///
+    /// - [InsertPublisherError::EmailTaken] if an Account has the Email Address. Nothing is
+    ///   stored.
+    fn insert_publisher(
+        &self,
+        account: &Account,
+        profile: &PublisherProfile,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), InsertPublisherError>> + Send;
+
+    /// The Verification Token that `token` names, and its Account, if the token is neither used
+    /// nor replaced. It may have expired: the caller compares `expires_at` with the time.
+    fn find_verification(
+        &self,
+        token: &VerificationToken,
+    ) -> impl Future<Output = Result<Option<StoredVerification>, anyhow::Error>> + Send;
+
+    /// Store `account` (Active) and its password Credential `hash` (the Account has none yet),
+    /// and mark its Verification Tokens used. MUST do so only if the stored Account is still
+    /// Unverified and `token`, the one the caller found with [Self::find_verification], is still
+    /// neither used nor replaced, both checked under lock atomically with the writes.
+    ///
+    /// The token is re-checked because a resend that commits after the lookup replaces it: the
+    /// newest link is then the only one that verifies, as the Publisher was told by the resend.
+    ///
+    /// # Errors
+    ///
+    /// - [ConsumeVerificationError::AlreadyUsed] if the Account is no longer Unverified, or
+    ///   `token` was used or replaced since the lookup. Nothing is stored then.
+    fn consume_verification(
+        &self,
+        token: &VerificationToken,
+        account: &Account,
+        hash: &PasswordHash,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), ConsumeVerificationError>> + Send;
+
+    /// Record a verification request, a sign-up or a resend, for the Email Address (matched
+    /// regardless of letter case, as in [Self::find_account_by_email]) at `now`, if the address
+    /// made fewer than `max` recorded requests since `period_start`; otherwise record nothing.
+    /// "Since" includes `period_start` itself, as in [Self::find_login_failures]: a request at
+    /// exactly `period_start` counts, and only those strictly before it are outside the period.
+    ///
+    /// Every request counts, whatever the state of the address's Account, or whether it has
+    /// one. MUST be atomic: counting and recording happen in one step, serialised per address,
+    /// so concurrent requests cannot burst past `max`. Requests before `period_start` may be
+    /// forgotten. This is a rate-limit log, not an audit trail: it gets no [AuditEvent].
+    fn record_verification_request(
+        &self,
+        email: &EmailAddress,
+        now: DateTime<Utc>,
+        period_start: DateTime<Utc>,
+        max: usize,
+    ) -> impl Future<Output = Result<RequestOutcome, anyhow::Error>> + Send;
+
+    /// Delete every recorded verification request from strictly before `before`, and say how
+    /// many were deleted. Requests that old no longer count towards any limit, and keeping them
+    /// would let the log grow without bound.
+    fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> impl Future<Output = Result<u64, anyhow::Error>> + Send;
+
+    /// Replace the Unverified Account's usable Verification Tokens with `token`, expiring at
+    /// `expires_at`, and store `event`, in one transaction. MUST do nothing, and store no event,
+    /// if the Account is no longer Unverified.
+    fn replace_verification_token(
+        &self,
+        id: &AccountId,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+
+    /// The Publisher Profile of the Account, if it has one.
+    fn find_publisher_profile(
+        &self,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<Option<PublisherProfile>, anyhow::Error>> + Send;
+
+    /// The Publisher, as an Admin sees them, if the Account has a Publisher Profile, is still a
+    /// Publisher (an Account invited back as an Admin keeps its old Profile) and is not Removed.
+    /// Lists every Newsletter it owns, whatever the status.
+    fn find_publisher_detail(
+        &self,
+        id: &AccountId,
+    ) -> impl Future<Output = Result<Option<PublisherDetail>, anyhow::Error>> + Send;
+
+    /// The `page` of Profiles awaiting re-review, then those awaiting review, each by
+    /// `review_requested_at`, oldest first. With a `status`, the `page` of Profiles in that
+    /// Review Status instead, by `review_requested_at` (oldest first, never requested last) and
+    /// then Account Id. Profiles of Removed Accounts, and of Accounts that are no longer
+    /// Publishers, are left out.
+    fn list_review_queue(
+        &self,
+        status: Option<ReviewStatus>,
+        page: Page,
+    ) -> impl Future<Output = Result<Vec<PublisherProfile>, anyhow::Error>> + Send;
+
+    /// Store `profile`, including its `version`, and `event`.
+    ///
+    /// `expected_version` is the version the caller read before changing the Profile, and
+    /// `profile.version` is one more ([PublisherProfile::next_version]). The whole Profile is
+    /// guarded, not only its Review Status: MUST lock the row and check, atomically with
+    /// writing, that its stored version is still `expected_version` (for example a `version`
+    /// column read under `FOR UPDATE`, then set to `profile.version`), so no write made from an
+    /// out-of-date Profile is stored, whichever fields it or the concurrent write changed.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored, the
+    ///   event included.
+    fn save_profile(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<(), SaveProfileError>> + Send;
+
+    /// Store the Suspended `profile` and `event`, and unpublish every Published Newsletter the
+    /// Publisher owns, keeping their Subscribers, in one transaction. Stores after `event` one
+    /// [UnpublishCause::Suspended] event per Newsletter ([UnpublishCause::event]). Returns the
+    /// Newsletters it unpublished.
+    ///
+    /// MUST lock the Profile's row, then the Publisher's Newsletters, so a publish that
+    /// re-checks the Review Status under the Profile's lock either finishes first, and its
+    /// Newsletter is unpublished here, or sees the suspension. Guards `expected_version` under
+    /// that lock as [Self::save_profile] does.
+    ///
+    /// # Errors
+    ///
+    /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored or
+    ///   unpublished.
+    fn suspend_publisher(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<Vec<NewsletterId>, SaveProfileError>> + Send;
 }

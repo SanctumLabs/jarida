@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE publisher_profiles SET\n                display_name = $2, legal_name = $3, organisation = $4, website = $5,\n                description = $6, country = $7, review_status = $8, status_before_suspend = $9,\n                re_review_pending = $10, review_requested_at = $11, version = $12,\n                updated_at = now()\n            WHERE account_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f009fe274e625626687a73254a0ea2443c7034bff21aef7885baea587a3d088"
+}

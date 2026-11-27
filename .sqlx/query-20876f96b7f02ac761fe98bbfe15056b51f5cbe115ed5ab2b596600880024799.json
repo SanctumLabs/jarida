@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE accounts SET email = $2, role = $3, status = $4, updated_at = now()\n            WHERE id = $1 AND status = 'unverified'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "20876f96b7f02ac761fe98bbfe15056b51f5cbe115ed5ab2b596600880024799"
+}

@@ -1,9 +1,7 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::RestoreNewsletterError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -14,7 +12,9 @@ use chrono::Utc;
 impl From<RestoreNewsletterError> for ApiError {
     fn from(e: RestoreNewsletterError) -> Self {
         match e {
-            RestoreNewsletterError::Forbidden => Self::Forbidden(e.to_string()),
+            RestoreNewsletterError::Forbidden | RestoreNewsletterError::NotVerified => {
+                Self::Forbidden(e.to_string())
+            }
             RestoreNewsletterError::NotFound => Self::NotFound(e.to_string()),
             RestoreNewsletterError::NotDeleted => Self::Conflict(e.to_string()),
             RestoreNewsletterError::PermanentlyDeleted => Self::Gone(e.to_string()),
@@ -25,13 +25,11 @@ impl From<RestoreNewsletterError> for ApiError {
 
 /// Restores a Deleted Newsletter within its Restore Window.
 #[tracing::instrument(name = "Restore newsletter request", skip_all)]
-pub async fn restore_newsletter<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn restore_newsletter<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     id: web::Path<String>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let id = newsletter_id(&id)?;
     let newsletter = newsletter_service.restore(&caller, &id).await?;
 
@@ -108,12 +106,24 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn a_caller_who_may_not_manage_newsletters_gets_403() {
-        let service = StubNewsletterService::admin(NewsletterOutcome::Forbidden, Vec::new());
+    async fn a_refusal_says_why_with_403() {
+        for (outcome, message) in [
+            (
+                NewsletterOutcome::NotVerified,
+                "your publisher profile must be verified first",
+            ),
+            (
+                NewsletterOutcome::Forbidden,
+                "your publisher profile does not allow changes",
+            ),
+        ] {
+            let service = StubNewsletterService::admin(outcome.clone(), Vec::new());
 
-        let (status, _) =
-            send_newsletters(&service, restore(&uuid::Uuid::new_v4().to_string())).await;
+            let (status, body) =
+                send_newsletters(&service, restore(&uuid::Uuid::new_v4().to_string())).await;
 
-        assert_eq!(status, 403);
+            assert_eq!(status, 403, "{outcome:?}");
+            assert_eq!(body["data"]["message"], message, "{outcome:?}");
+        }
     }
 }

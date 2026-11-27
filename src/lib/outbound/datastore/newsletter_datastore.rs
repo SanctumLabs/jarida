@@ -1,3 +1,5 @@
+use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
+use crate::domain::access::values::ReviewStatus;
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
@@ -19,6 +21,7 @@ use crate::outbound::datastore::audit;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
+use std::num::NonZeroUsize;
 use uuid::Uuid;
 
 /// The unique index on `newsletters.name_key` over Newsletters that are not purged.
@@ -41,7 +44,10 @@ const SLUG_ATTEMPTS: usize = 5;
 /// which also tags the transaction with the Actor for the Change Record triggers), then makes
 /// the change.
 ///
-/// Locks are taken in one order: `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
+/// Locks are taken in one order: a Publisher's write first locks their `publisher_profiles` row
+/// `FOR SHARE` (an unreviewed Publisher's create `FOR NO KEY UPDATE`, so their capped creates
+/// count one at a time), as the access datastore's suspension and removal lock it `FOR UPDATE`
+/// before the Publisher's Newsletters; then `newsletters` rows, `FOR NO KEY UPDATE` (it excludes every other
 /// writer of the row, but not the `FOR KEY SHARE` lock that inserting a row that references it
 /// takes) and all in one statement ordered by id, then `newsletter_images` rows. A claim of a
 /// name or Slug locks every Newsletter that could collide first, so it sees those rows' current
@@ -59,7 +65,9 @@ struct NewsletterRow {
     slug: String,
     description: String,
     created_by: Uuid,
+    owner_id: Uuid,
     status: String,
+    status_before_delete: Option<String>,
     published_at: Option<DateTime<Utc>>,
     published_by: Option<Uuid>,
     deleted_at: Option<DateTime<Utc>>,
@@ -73,14 +81,24 @@ impl TryFrom<NewsletterRow> for Newsletter {
 
     fn try_from(row: NewsletterRow) -> Result<Self, Self::Error> {
         let context = || format!("newsletter {} is stored with invalid data", row.id);
+        let status = NewsletterStatus::try_from(row.status.as_str()).with_context(context)?;
+        let published = stamp(row.published_at, row.published_by).with_context(context)?;
+        let status_before_delete = row
+            .status_before_delete
+            .as_deref()
+            .map(NewsletterStatus::try_from)
+            .transpose()
+            .with_context(context)?;
         Ok(Newsletter::restore_from_storage(
             NewsletterId::from(row.id),
             NewsletterName::new(&row.name).with_context(context)?,
             Slug::new(&row.slug).with_context(context)?,
             Description::new(&row.description).with_context(context)?,
             AccountId::from(row.created_by),
-            NewsletterStatus::try_from(row.status.as_str()).with_context(context)?,
-            stamp(row.published_at, row.published_by).with_context(context)?,
+            AccountId::from(row.owner_id),
+            status,
+            status_before_delete,
+            published,
             stamp(row.deleted_at, row.deleted_by).with_context(context)?,
             row.icon
                 .map(ObjectKey::new)
@@ -125,9 +143,23 @@ impl Holder {
     }
 }
 
+/// How a write locks the Owner's Publisher Profile.
+#[derive(Debug, Clone, Copy)]
+enum ProfileLock {
+    /// `FOR SHARE`: waits for a suspension or removal, and lets other writes by the Owner run.
+    Shared,
+    /// `FOR NO KEY UPDATE`: also excludes every other exclusive lock, so capped creates by the
+    /// Owner run one at a time. The foreign keys' `FOR KEY SHARE` is not blocked.
+    Exclusive,
+}
+
 /// Why one attempt to insert a Newsletter did not store it.
 enum InsertFailure {
     NameTaken,
+    /// The Owner's Publisher standing changed.
+    StandingChanged,
+    /// The Owner owns as many Newsletters as they may.
+    LimitReached,
     /// Another insert took the Slug after this one chose it.
     SlugTaken,
     Failed(anyhow::Error),
@@ -247,16 +279,133 @@ impl NewsletterDatastore {
         Ok(())
     }
 
+    /// Locks the Publisher Profile of `owner` `FOR SHARE`, so that a suspension or a removal of
+    /// the owner (which lock it `FOR UPDATE` before the owner's Newsletters) waits for this
+    /// transaction, and reads its Review Status. `None` if the owner has no Profile, or their
+    /// Account is no longer Active. The caller takes it before any Newsletter row.
+    #[tracing::instrument(
+        name = "Lock the publisher profile of a newsletter owner in the database",
+        skip_all,
+        fields(account_id = %owner.as_uuid())
+    )]
+    async fn publisher_standing_for_update(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &AccountId,
+    ) -> Result<Option<ReviewStatus>, anyhow::Error> {
+        Self::publisher_standing_locked(tx, owner, ProfileLock::Shared).await
+    }
+
+    /// [`Self::publisher_standing_for_update`], locking the Profile as `lock` says.
+    async fn publisher_standing_locked(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &AccountId,
+        lock: ProfileLock,
+    ) -> Result<Option<ReviewStatus>, anyhow::Error> {
+        let context = || format!("failed to lock the profile of account {}", owner.as_uuid());
+        let status = match lock {
+            ProfileLock::Shared => sqlx::query_scalar!(
+                r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1 FOR SHARE"#,
+                owner.as_uuid(),
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .with_context(context)?,
+            ProfileLock::Exclusive => sqlx::query_scalar!(
+                r#"SELECT review_status FROM publisher_profiles WHERE account_id = $1
+                FOR NO KEY UPDATE"#,
+                owner.as_uuid(),
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .with_context(context)?,
+        };
+        let Some(status) = status else {
+            return Ok(None);
+        };
+
+        // A removal does not change the Profile, only locks it, so the lock above returns the
+        // row as it was. Its own statement, run after the lock is held, sees a removal that
+        // committed while this waited.
+        let active = sqlx::query_scalar!(
+            r#"SELECT status = 'active' AS "active!" FROM accounts WHERE id = $1"#,
+            owner.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(context)?;
+        if active != Some(true) {
+            return Ok(None);
+        }
+
+        ReviewStatus::try_from(status.as_str())
+            .map(Some)
+            .with_context(|| {
+                format!(
+                    "the profile of account {} is stored with invalid data",
+                    owner.as_uuid()
+                )
+            })
+    }
+
+    /// Whether the Owner of `newsletter` still has `expected_standing`, read through
+    /// [`Self::publisher_standing_for_update`], whose lock lasts until `tx` ends. `true` when no
+    /// standing is expected. The caller takes it before any Newsletter row.
+    async fn standing_holds(
+        tx: &mut Transaction<'_, Postgres>,
+        newsletter: &Newsletter,
+        expected_standing: Option<&PublisherStanding>,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(expected) = expected_standing else {
+            return Ok(true);
+        };
+        let stored = Self::publisher_standing_for_update(tx, newsletter.owner_id()).await?;
+        Ok(stored == Some(expected.review_status))
+    }
+
     /// One attempt to store `newsletter` under the first free Slug.
     async fn try_insert(
         &self,
         newsletter: &Newsletter,
         purgeable_before: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
+        max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> Result<Slug, InsertFailure> {
         let mut tx = self.begin().await?;
         let name_key = newsletter.name().key();
         let base = newsletter.slug();
+
+        // The Owner's Profile is locked before any Newsletter row. A capped create locks it so
+        // that it excludes every other capped create by the Owner, so the count below is the
+        // count when this commits.
+        if let Some(expected) = expected_standing {
+            let owner = newsletter.owner_id();
+            let stored = if max_owned.is_some() {
+                Self::publisher_standing_locked(&mut tx, owner, ProfileLock::Exclusive).await?
+            } else {
+                Self::publisher_standing_locked(&mut tx, owner, ProfileLock::Shared).await?
+            };
+            if stored != Some(expected.review_status) {
+                return Err(InsertFailure::StandingChanged);
+            }
+            if let Some(max) = max_owned {
+                let owned = sqlx::query_scalar!(
+                    r#"SELECT count(*) AS "owned!" FROM newsletters
+                    WHERE owner_id = $1 AND status <> 'purged'
+                      AND NOT (status = 'deleted' AND deleted_at < $2)"#,
+                    owner.as_uuid(),
+                    purgeable_before,
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .with_context(|| {
+                    format!("failed to count the newsletters of {}", owner.as_uuid())
+                })?;
+                if usize::try_from(owned).unwrap_or(usize::MAX) >= max.get() {
+                    return Err(InsertFailure::LimitReached);
+                }
+            }
+        }
 
         // Every Newsletter that holds the name or could hold a Slug in the series, locked in one
         // statement in id order.
@@ -305,16 +454,18 @@ impl NewsletterDatastore {
         audit::record(&mut tx, event).await?;
         sqlx::query!(
             r#"INSERT INTO newsletters
-                (id, name, name_key, slug, description, created_by, status,
-                 published_at, published_by, deleted_at, deleted_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                (id, name, name_key, slug, description, created_by, owner_id, status,
+                 status_before_delete, published_at, published_by, deleted_at, deleted_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"#,
             newsletter.id().as_uuid(),
             newsletter.name().as_ref(),
             name_key,
             slug.as_ref(),
             newsletter.description().as_ref(),
             newsletter.created_by().as_uuid(),
+            newsletter.owner_id().as_uuid(),
             newsletter.status().as_str(),
+            newsletter.status_before_delete().map(|s| s.as_str()),
             newsletter.published().map(|s| s.at),
             newsletter.published().map(|s| s.by.as_uuid()),
             newsletter.deleted().map(|s| s.at),
@@ -357,14 +508,33 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         purgeable_before: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
+        max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> Result<Slug, SaveNewsletterError> {
         for _ in 0..SLUG_ATTEMPTS {
-            match self.try_insert(newsletter, purgeable_before, event).await {
+            match self
+                .try_insert(
+                    newsletter,
+                    purgeable_before,
+                    expected_standing,
+                    max_owned,
+                    event,
+                )
+                .await
+            {
                 Ok(slug) => return Ok(slug),
                 Err(InsertFailure::NameTaken) => {
                     tracing::debug!("a newsletter with the name already exists");
                     return Err(SaveNewsletterError::NameTaken);
+                }
+                Err(InsertFailure::StandingChanged) => {
+                    tracing::debug!("the publisher's standing changed while creating");
+                    return Err(SaveNewsletterError::StandingChanged);
+                }
+                Err(InsertFailure::LimitReached) => {
+                    tracing::debug!("the owner owns as many newsletters as they may");
+                    return Err(SaveNewsletterError::LimitReached);
                 }
                 Err(InsertFailure::SlugTaken) => {
                     tracing::debug!("another newsletter took the slug first, trying again");
@@ -388,11 +558,17 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         read_status: NewsletterStatus,
+        expected_standing: Option<&PublisherStanding>,
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), UpdateNewsletterStoreError> {
         let mut tx = self.begin().await?;
         let name_key = newsletter.name().key();
+
+        // The Owner's Profile is locked before any Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(UpdateNewsletterStoreError::StandingChanged);
+        }
 
         // The Newsletter and every other one that holds the name, locked in one statement in id
         // order.
@@ -431,15 +607,17 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         audit::record(&mut tx, event).await?;
         sqlx::query!(
             r#"UPDATE newsletters SET
-                name = $2, name_key = $3, description = $4, status = $5,
-                published_at = $6, published_by = $7, deleted_at = $8, deleted_by = $9,
-                updated_at = now()
+                name = $2, name_key = $3, description = $4, owner_id = $5, status = $6,
+                status_before_delete = $7, published_at = $8, published_by = $9,
+                deleted_at = $10, deleted_by = $11, updated_at = now()
             WHERE id = $1"#,
             newsletter.id().as_uuid(),
             newsletter.name().as_ref(),
             name_key,
             newsletter.description().as_ref(),
+            newsletter.owner_id().as_uuid(),
             newsletter.status().as_str(),
+            newsletter.status_before_delete().map(|s| s.as_str()),
             newsletter.published().map(|s| s.at),
             newsletter.published().map(|s| s.by.as_uuid()),
             newsletter.deleted().map(|s| s.at),
@@ -474,8 +652,8 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     async fn find(&self, id: &NewsletterId) -> Result<Option<Newsletter>, anyhow::Error> {
         sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -513,8 +691,8 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     async fn list_published(&self, page: Page) -> Result<Vec<Newsletter>, anyhow::Error> {
         let rows = sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -535,11 +713,14 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     }
 
     #[tracing::instrument(name = "List newsletters for admins in the database", skip_all)]
-    async fn list_for_admins(&self) -> Result<Vec<Newsletter>, anyhow::Error> {
+    async fn list_for_admins(
+        &self,
+        owner: Option<&AccountId>,
+    ) -> Result<Vec<Newsletter>, anyhow::Error> {
         let rows = sqlx::query_as!(
             NewsletterRow,
-            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.status,
-                n.published_at, n.published_by, n.deleted_at, n.deleted_by,
+            r#"SELECT n.id, n.name, n.slug, n.description, n.created_by, n.owner_id, n.status,
+                n.status_before_delete, n.published_at, n.published_by, n.deleted_at, n.deleted_by,
                 icon.object_key AS "icon?", banner.object_key AS "banner?"
             FROM newsletters n
             LEFT JOIN newsletter_images icon
@@ -547,8 +728,9 @@ impl NewsletterDatastorePort for NewsletterDatastore {
             LEFT JOIN newsletter_images banner
                 ON banner.newsletter_id = n.id AND banner.kind = 'banner'
                AND banner.status = 'current'
-            WHERE n.status <> 'purged'
+            WHERE n.status <> 'purged' AND ($1::uuid IS NULL OR n.owner_id = $1)
             ORDER BY n.created_at DESC, n.id DESC"#,
+            owner.map(AccountId::as_uuid),
         )
         .fetch_all(self.client.pool())
         .await
@@ -559,17 +741,23 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     #[tracing::instrument(
         name = "Start an image upload in the database",
         skip_all,
-        fields(newsletter_id = %id.as_uuid(), kind = kind.as_str())
+        fields(newsletter_id = %newsletter.id().as_uuid(), kind = kind.as_str())
     )]
     async fn start_image_upload(
         &self,
-        id: &NewsletterId,
+        newsletter: &Newsletter,
         kind: ImageKind,
         key: &ObjectKey,
         expires_at: DateTime<Utc>,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<(), StartImageUploadStoreError> {
+        let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(StartImageUploadStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
 
         // The foreign key only takes `FOR KEY SHARE`, which a Delete's `FOR NO KEY UPDATE` does
@@ -582,7 +770,10 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         .fetch_optional(&mut *tx)
         .await
         .with_context(|| format!("failed to lock newsletter {}", id.as_uuid()))?;
-        if !matches!(status.as_deref(), Some("draft" | "published")) {
+        if !matches!(
+            status.as_deref(),
+            Some("draft" | "published" | "unpublished")
+        ) {
             return Err(StartImageUploadStoreError::Deleted);
         }
 
@@ -616,11 +807,16 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         key: &ObjectKey,
         size_bytes: u64,
         content_type: ImageContentType,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let size_bytes = i64::try_from(size_bytes).context("the image size is too large")?;
         let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(ConfirmImageStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
         let status = Self::lock_newsletter(&mut tx, id).await?;
 
@@ -669,10 +865,15 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         &self,
         newsletter: &Newsletter,
         kind: ImageKind,
+        expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let id = newsletter.id();
         let mut tx = self.begin().await?;
+        // The Owner's Profile is locked before the Newsletter row.
+        if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
+            return Err(ConfirmImageStoreError::StandingChanged);
+        }
         audit::record(&mut tx, event).await?;
         let status = Self::lock_newsletter(&mut tx, id).await?;
         if status.is_none_or(|status| status == NewsletterStatus::Deleted) {

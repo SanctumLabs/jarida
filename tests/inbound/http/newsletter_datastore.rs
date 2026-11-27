@@ -27,6 +27,7 @@ use jarida_lib::domain::newsletter::values::image_kind::ImageKind;
 use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::object_key::ObjectKey;
+use jarida_lib::domain::newsletter::values::restore_window::RestoreWindow;
 use jarida_lib::domain::newsletter::values::slug::Slug;
 use jarida_lib::domain::newsletter::values::subscriber_name::SubscriberName;
 use jarida_lib::domain::newsletter::values::subscription_status::SubscriptionStatus;
@@ -122,7 +123,13 @@ async fn insert(
     newsletter: &Newsletter,
 ) -> Result<Slug, SaveNewsletterError> {
     store
-        .insert(newsletter, purgeable_before(), &created(by, newsletter))
+        .insert(
+            newsletter,
+            purgeable_before(),
+            None,
+            None,
+            &created(by, newsletter),
+        )
         .await
 }
 
@@ -194,10 +201,11 @@ async fn start_upload(
 ) {
     store
         .start_image_upload(
-            newsletter.id(),
+            newsletter,
             kind,
             object_key,
             Utc::now() + ttl,
+            None,
             &event(by, AuditAction::NewsletterImageUploadStarted, newsletter),
         )
         .await
@@ -227,6 +235,7 @@ async fn confirm(
             object_key,
             2_048,
             ImageContentType::Png,
+            None,
             &event(by, AuditAction::NewsletterImageChanged, newsletter),
         )
         .await
@@ -327,6 +336,7 @@ async fn names_collide_ignoring_case_and_space() {
             .update(
                 &renamed,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &renamed)
             )
@@ -340,6 +350,7 @@ async fn names_collide_ignoring_case_and_space() {
             .update(
                 &recased,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &recased)
             )
@@ -551,6 +562,7 @@ async fn renaming_to_the_name_of_an_expired_deleted_newsletter_purges_it() {
             .update(
                 &renamed,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &renamed)
             )
@@ -580,6 +592,7 @@ async fn update_stores_the_new_state() {
             .update(
                 &newsletter,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterPublished, &newsletter)
             )
@@ -596,6 +609,7 @@ async fn update_stores_the_new_state() {
             .update(
                 &newsletter,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, &newsletter)
             )
@@ -624,6 +638,7 @@ async fn update_refuses_a_stale_status() {
             .update(
                 &stale,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &stale)
             )
@@ -645,6 +660,7 @@ async fn update_refuses_a_stale_status() {
             .update(
                 &unknown,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterUpdated, &unknown)
             )
@@ -745,6 +761,7 @@ async fn confirming_an_image_replaces_the_current_one() {
         .remove_image(
             &newsletter,
             ImageKind::Icon,
+            None,
             &event(by, AuditAction::NewsletterImageRemoved, &newsletter),
         )
         .await
@@ -860,6 +877,7 @@ async fn images_of_a_deleted_newsletter_cannot_change() {
             .update(
                 &newsletter,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, &newsletter)
             )
@@ -875,6 +893,7 @@ async fn images_of_a_deleted_newsletter_cannot_change() {
             .remove_image(
                 &read,
                 ImageKind::Icon,
+                None,
                 &event(by, AuditAction::NewsletterImageRemoved, &read)
             )
             .await,
@@ -938,7 +957,7 @@ async fn published_newsletters_list_newest_first_and_paginate() {
     assert!(third.is_empty());
 
     // Admins see every Newsletter that is not purged, newest first.
-    let admins = store.list_for_admins().await.unwrap();
+    let admins = store.list_for_admins(None).await.unwrap();
     assert_eq!(admins.len(), 5);
     assert_eq!(admins[0].name().as_ref(), "Hidden deleted");
     assert_eq!(admins[4].name().as_ref(), "B oldest");
@@ -991,7 +1010,7 @@ async fn purged_newsletters_are_never_found() {
 
     assert_eq!(status_of(&db.pool(), &expired).await, "purged");
     assert_none!(store.find(expired.id()).await.unwrap());
-    let admins = store.list_for_admins().await.unwrap();
+    let admins = store.list_for_admins(None).await.unwrap();
     assert!(admins.iter().all(|n| n.id() != expired.id()));
     assert_eq!(admins.len(), 1);
     let public = store
@@ -1005,6 +1024,7 @@ async fn purged_newsletters_are_never_found() {
             .update(
                 &expired,
                 NewsletterStatus::Deleted,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterRestored, &expired)
             )
@@ -1025,7 +1045,9 @@ async fn the_database_rejects_a_deleted_newsletter_without_deleted_at() {
         Slug::new("weekly-rust").unwrap(),
         Description::new("About it").unwrap(),
         by,
+        by,
         NewsletterStatus::Deleted,
+        Some(NewsletterStatus::Draft),
         None,
         None,
         None,
@@ -1056,9 +1078,10 @@ async fn the_database_rejects_a_deleted_newsletter_without_deleted_at() {
     ] {
         let err = sqlx::query(
             "INSERT INTO newsletters \
-             (id, name, name_key, slug, description, created_by, status, \
-              published_at, published_by, deleted_at, deleted_by) \
-             VALUES ($1, 'n', 'n', 's', 'd', $2, $3, \
+             (id, name, name_key, slug, description, created_by, owner_id, status, \
+              status_before_delete, published_at, published_by, deleted_at, deleted_by) \
+             VALUES ($1, 'n', 'n', 's', 'd', $2, $2, $3, \
+                     CASE WHEN $3 IN ('deleted', 'purged') THEN 'draft' END, \
                      CASE WHEN $4 THEN now() END, CASE WHEN $4 THEN $2 END, \
                      CASE WHEN $5 THEN now() END, CASE WHEN $5 THEN $2 END)",
         )
@@ -1079,8 +1102,8 @@ async fn the_database_rejects_a_deleted_newsletter_without_deleted_at() {
 
     // A stamp is a time and an Account, or neither.
     let err = sqlx::query(
-        "INSERT INTO newsletters (id, name, name_key, slug, description, created_by, status, \
-         published_at) VALUES ($1, 'n', 'n', 's', 'd', $2, 'published', now())",
+        "INSERT INTO newsletters (id, name, name_key, slug, description, created_by, owner_id, \
+         status, published_at) VALUES ($1, 'n', 'n', 's', 'd', $2, $2, 'published', now())",
     )
     .bind(id)
     .bind(by.as_uuid())
@@ -1185,7 +1208,8 @@ async fn begin_delete(
         .expect("Failed to lock the newsletter.");
     sqlx::query(
         "UPDATE newsletters \
-         SET status = 'deleted', deleted_at = now(), deleted_by = $2, updated_at = now() \
+         SET status = 'deleted', status_before_delete = status, deleted_at = now(), \
+         deleted_by = $2, updated_at = now() \
          WHERE id = $1",
     )
     .bind(id)
@@ -1216,10 +1240,11 @@ async fn an_upload_start_waits_for_an_in_flight_delete_and_is_then_refused() {
         async move {
             store
                 .start_image_upload(
-                    newsletter.id(),
+                    &newsletter,
                     ImageKind::Icon,
                     &object_key,
                     Utc::now() + TimeDelta::minutes(15),
+                    None,
                     &event(by, AuditAction::NewsletterImageUploadStarted, &newsletter),
                 )
                 .await
@@ -1362,6 +1387,7 @@ async fn delete_long_ago(store: &NewsletterDatastore, by: AccountId, newsletter:
             .update(
                 newsletter,
                 NewsletterStatus::Published,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterDeleted, newsletter)
             )
@@ -1457,6 +1483,7 @@ async fn a_purged_newsletters_subscriber_can_subscribe_to_a_new_newsletter_with_
             .update(
                 &new,
                 NewsletterStatus::Draft,
+                None,
                 purgeable_before(),
                 &event(by, AuditAction::NewsletterPublished, &new)
             )
@@ -1555,5 +1582,517 @@ async fn an_unsubscribe_racing_a_purge_ends_once() {
     .unwrap();
     let details: serde_json::Value = serde_json::from_str(&details).unwrap();
     assert_eq!(details["closed_subscriptions"], "1");
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+// Owners, Unpublished and the migration that adds them.
+
+/// The migration under test, read from the file so the test runs what operators run.
+const OWNERS_MIGRATION: &str =
+    include_str!("../../../migrations/20261125100000_newsletter_owners_and_unpublish.sql");
+
+/// Puts `newsletters` back in the shape it had before [OWNERS_MIGRATION], on the owner pool, so a
+/// test can store rows of that shape and then migrate them.
+async fn revert_owners_migration(pool: &PgPool) {
+    for sql in [
+        "ALTER TABLE newsletters DROP COLUMN owner_id",
+        "ALTER TABLE newsletters DROP COLUMN status_before_delete",
+        "ALTER TABLE newsletters DROP CONSTRAINT IF EXISTS newsletters_unpublished_status_check",
+        "ALTER TABLE newsletters DROP CONSTRAINT newsletters_status_check",
+        "ALTER TABLE newsletters ADD CONSTRAINT newsletters_status_check \
+         CHECK (status IN ('draft', 'published', 'deleted', 'purged'))",
+    ] {
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("Failed to revert the migration at `{sql}`: {e}"));
+    }
+}
+
+/// Stores a Newsletter in the old shape (no owner, no restore target), as a migration would find
+/// it: `published` and `deleted` say which stamps it has.
+async fn insert_old_newsletter(
+    pool: &PgPool,
+    by: AccountId,
+    raw_name: &str,
+    status: &str,
+    published: bool,
+    deleted: bool,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('jarida.actor', 'migration:test-old-shape', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO newsletters \
+         (id, name, name_key, slug, description, created_by, status, \
+          published_at, published_by, deleted_at, deleted_by) \
+         VALUES ($1, $2, $2, lower(replace($2, ' ', '-')), 'd', $3, $4, \
+                 CASE WHEN $5 THEN now() END, CASE WHEN $5 THEN $3 END, \
+                 CASE WHEN $6 THEN now() END, CASE WHEN $6 THEN $3 END)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(raw_name)
+    .bind(by.as_uuid())
+    .bind(status)
+    .bind(published)
+    .bind(deleted)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn run_owners_migration(pool: &PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(OWNERS_MIGRATION)
+        .execute(&mut *tx)
+        .await
+        .expect("Failed to run the migration");
+    tx.commit().await.unwrap();
+}
+
+/// (owner_id, created_by, status_before_delete) of the stored Newsletter called `raw_name`.
+async fn owner_row(pool: &PgPool, raw_name: &str) -> (Uuid, Uuid, Option<String>) {
+    let row = sqlx::query(
+        "SELECT owner_id, created_by, status_before_delete FROM newsletters WHERE name = $1",
+    )
+    .bind(raw_name)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (
+        row.get("owner_id"),
+        row.get("created_by"),
+        row.get("status_before_delete"),
+    )
+}
+
+#[tokio::test]
+async fn owners_are_backfilled_from_created_by() {
+    let db = spawn_db().await;
+    let pool = db.pool();
+    let ursula = admin(&db, "ursula@example.com").await;
+    let octavia = admin(&db, "octavia@example.com").await;
+    revert_owners_migration(&pool).await;
+    insert_old_newsletter(&pool, ursula, "Ursulas", "draft", false, false).await;
+    insert_old_newsletter(&pool, octavia, "Octavias", "published", true, false).await;
+
+    run_owners_migration(&pool).await;
+
+    for (raw_name, creator) in [("Ursulas", ursula), ("Octavias", octavia)] {
+        let (owner, created_by, before_delete) = owner_row(&pool, raw_name).await;
+        assert_eq!(owner, creator.as_uuid(), "{raw_name}");
+        assert_eq!(created_by, creator.as_uuid(), "{raw_name}");
+        assert_none!(before_delete);
+    }
+    // The column is NOT NULL and indexed, and the stored Newsletters load through the adapter.
+    let err = sqlx::query("UPDATE newsletters SET owner_id = NULL")
+        .execute(&pool)
+        .await;
+    assert!(
+        assert_err!(err)
+            .as_database_error()
+            .is_some_and(|e| e.code().as_deref() == Some("23502"))
+    );
+    let found = store(&db)
+        .list_for_admins(Some(&octavia))
+        .await
+        .expect("Failed to list");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].owner_id(), &octavia);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM pg_indexes \
+             WHERE tablename = 'newsletters' AND indexname = 'newsletters_owner_id_idx'"
+        )
+        .await,
+        1
+    );
+    assert_no_unmatched_changes(&pool).await;
+}
+
+#[tokio::test]
+async fn existing_deleted_rows_keep_their_restore_target() {
+    let db = spawn_db().await;
+    let pool = db.pool();
+    let by = admin(&db, "ursula@example.com").await;
+    revert_owners_migration(&pool).await;
+    insert_old_newsletter(&pool, by, "Was Published", "deleted", true, true).await;
+    insert_old_newsletter(&pool, by, "Was Draft", "deleted", false, true).await;
+    insert_old_newsletter(&pool, by, "Gone Published", "purged", true, true).await;
+    insert_old_newsletter(&pool, by, "Gone Draft", "purged", false, true).await;
+    insert_old_newsletter(&pool, by, "Live", "published", true, false).await;
+
+    run_owners_migration(&pool).await;
+
+    for (raw_name, expected) in [
+        ("Was Published", Some("published")),
+        ("Was Draft", Some("draft")),
+        ("Gone Published", Some("published")),
+        ("Gone Draft", Some("draft")),
+        ("Live", None),
+    ] {
+        let (_, _, before_delete) = owner_row(&pool, raw_name).await;
+        assert_eq!(before_delete.as_deref(), expected, "{raw_name}");
+    }
+    // The adapter restores a migrated Deleted Newsletter to what it was.
+    let id = id_of_name(&pool, "Was Published").await;
+    let found = assert_some!(
+        store(&db)
+            .find(&jarida_lib::domain::shared::ids::NewsletterId::from(id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(found.restores_to(), NewsletterStatus::Published);
+    assert_no_unmatched_changes(&pool).await;
+}
+
+async fn id_of_name(pool: &PgPool, raw_name: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM newsletters WHERE name = $1")
+        .bind(raw_name)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_database_refuses_status_before_delete_on_a_live_row() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    assert_ok!(insert(&store, by, &draft(by, "Weekly Rust")).await);
+    let pool = db.pool();
+
+    // (status, published, deleted, status_before_delete, constraint)
+    for (status, published, deleted, before_delete, constraint) in [
+        (
+            "draft",
+            false,
+            false,
+            Some("draft"),
+            "newsletters_status_before_delete_check",
+        ),
+        (
+            "published",
+            true,
+            false,
+            Some("published"),
+            "newsletters_status_before_delete_check",
+        ),
+        (
+            "unpublished",
+            true,
+            false,
+            Some("published"),
+            "newsletters_status_before_delete_check",
+        ),
+        (
+            "deleted",
+            true,
+            true,
+            None,
+            "newsletters_status_before_delete_check",
+        ),
+        (
+            "purged",
+            true,
+            true,
+            None,
+            "newsletters_status_before_delete_check",
+        ),
+        // A Newsletter is never deleted from Deleted.
+        (
+            "deleted",
+            true,
+            true,
+            Some("deleted"),
+            "newsletters_status_before_delete_check",
+        ),
+        // An Unpublished Newsletter has been Published.
+        (
+            "unpublished",
+            false,
+            false,
+            None,
+            "newsletters_unpublished_status_check",
+        ),
+    ] {
+        let err = sqlx::query(
+            "INSERT INTO newsletters \
+             (id, name, name_key, slug, description, created_by, owner_id, status, \
+              status_before_delete, published_at, published_by, deleted_at, deleted_by) \
+             VALUES ($1, 'n', 'n', 's', 'd', $2, $2, $3, $4, \
+                     CASE WHEN $5 THEN now() END, CASE WHEN $5 THEN $2 END, \
+                     CASE WHEN $6 THEN now() END, CASE WHEN $6 THEN $2 END)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(by.as_uuid())
+        .bind(status)
+        .bind(before_delete)
+        .bind(published)
+        .bind(deleted)
+        .execute(&pool)
+        .await;
+        let err = assert_err!(err, "{status} {before_delete:?}");
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.constraint()),
+            Some(constraint),
+            "{status} {before_delete:?}"
+        );
+    }
+
+    // An unknown status is still refused, and an owner must be an Account.
+    let err = sqlx::query(
+        "INSERT INTO newsletters (id, name, name_key, slug, description, created_by, owner_id, \
+         status) VALUES ($1, 'n', 'n', 's', 'd', $2, $3, 'draft')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(by.as_uuid())
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await;
+    assert!(
+        assert_err!(err)
+            .as_database_error()
+            .is_some_and(|e| e.is_foreign_key_violation())
+    );
+    assert_no_unmatched_changes(&pool).await;
+}
+
+#[tokio::test]
+async fn owner_and_unpublished_state_round_trip_through_the_adapter() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let creator = admin(&db, "ursula@example.com").await;
+    let owner = admin(&db, "octavia@example.com").await;
+    let mut newsletter = Newsletter::restore_from_storage(
+        jarida_lib::domain::shared::ids::NewsletterId::new(),
+        name("Weekly Rust"),
+        Slug::new("weekly-rust").unwrap(),
+        Description::new("About it").unwrap(),
+        creator,
+        owner,
+        NewsletterStatus::Draft,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_ok!(insert(&store, creator, &newsletter).await);
+    let found = assert_some!(store.find(newsletter.id()).await.unwrap());
+    assert_eq!(found, newsletter);
+    assert_eq!(found.owner_id(), &owner);
+    assert_eq!(found.created_by(), &creator);
+
+    let update = |newsletter: &Newsletter, read: NewsletterStatus, action: AuditAction| {
+        let store = store.clone();
+        let newsletter = newsletter.clone();
+        async move {
+            store
+                .update(
+                    &newsletter,
+                    read,
+                    None,
+                    purgeable_before(),
+                    &event(creator, action, &newsletter),
+                )
+                .await
+        }
+    };
+    let now = || Utc::now().trunc_subsecs(6);
+
+    newsletter.publish(creator, now()).unwrap();
+    assert_ok!(
+        update(
+            &newsletter,
+            NewsletterStatus::Draft,
+            AuditAction::NewsletterPublished
+        )
+        .await
+    );
+    newsletter.unpublish().unwrap();
+    assert_ok!(
+        update(
+            &newsletter,
+            NewsletterStatus::Published,
+            AuditAction::NewsletterUnpublished
+        )
+        .await
+    );
+    let found = assert_some!(store.find(newsletter.id()).await.unwrap());
+    assert_eq!(found, newsletter);
+    assert_eq!(found.status(), NewsletterStatus::Unpublished);
+    assert_eq!(status_of(&db.pool(), &newsletter).await, "unpublished");
+
+    // Deleted from Unpublished, it returns to Unpublished.
+    newsletter.delete(creator, now()).unwrap();
+    assert_ok!(
+        update(
+            &newsletter,
+            NewsletterStatus::Unpublished,
+            AuditAction::NewsletterDeleted
+        )
+        .await
+    );
+    let found = assert_some!(store.find(newsletter.id()).await.unwrap());
+    assert_eq!(found, newsletter);
+    assert_eq!(
+        found.status_before_delete(),
+        Some(NewsletterStatus::Unpublished)
+    );
+    newsletter
+        .restore(now(), &RestoreWindow::from_days(30).unwrap())
+        .unwrap();
+    assert_ok!(
+        update(
+            &newsletter,
+            NewsletterStatus::Deleted,
+            AuditAction::NewsletterRestored
+        )
+        .await
+    );
+    let found = assert_some!(store.find(newsletter.id()).await.unwrap());
+    assert_eq!(found, newsletter);
+    assert_eq!(found.status(), NewsletterStatus::Unpublished);
+    assert_none!(found.status_before_delete());
+
+    // The owner never changes on its own.
+    assert_eq!(found.owner_id(), &owner);
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn an_unpublished_newsletter_is_hidden_from_public_reads() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let kept = published(by, "Kept", Utc::now() - TimeDelta::hours(2));
+    let mut hidden = published(by, "Hidden", Utc::now() - TimeDelta::hours(1));
+    for newsletter in [&kept, &hidden] {
+        assert_ok!(insert(&store, by, newsletter).await);
+    }
+
+    hidden.unpublish().unwrap();
+    assert_ok!(
+        store
+            .update(
+                &hidden,
+                NewsletterStatus::Published,
+                None,
+                purgeable_before(),
+                &event(by, AuditAction::NewsletterUnpublished, &hidden)
+            )
+            .await
+    );
+
+    let listed = store
+        .list_published(Page::new(1, 10).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id(), kept.id());
+    // The adapter still finds it for its owner and for staff, as Unpublished.
+    let found = assert_some!(store.find(hidden.id()).await.unwrap());
+    assert_eq!(found.status(), NewsletterStatus::Unpublished);
+    assert_eq!(
+        store.list_for_admins(None).await.unwrap().len(),
+        2,
+        "staff list every live Newsletter"
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn a_publisher_lists_only_their_own() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let ursula = admin(&db, "ursula@example.com").await;
+    let octavia = admin(&db, "octavia@example.com").await;
+    let mine = draft(ursula, "Mine");
+    let also_mine = published(ursula, "Also Mine", Utc::now());
+    let theirs = draft(octavia, "Theirs");
+    // Created by one Account, owned by another: listed for the owner only.
+    let handed_over = Newsletter::restore_from_storage(
+        jarida_lib::domain::shared::ids::NewsletterId::new(),
+        name("Handed Over"),
+        Slug::new("handed-over").unwrap(),
+        Description::new("About it").unwrap(),
+        octavia,
+        ursula,
+        NewsletterStatus::Draft,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    for (by, newsletter) in [
+        (ursula, &mine),
+        (ursula, &also_mine),
+        (octavia, &theirs),
+        (octavia, &handed_over),
+    ] {
+        assert_ok!(insert(&store, by, newsletter).await);
+    }
+
+    let names = |newsletters: Vec<Newsletter>| {
+        let mut names: Vec<String> = newsletters
+            .iter()
+            .map(|n| n.name().as_ref().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names(store.list_for_admins(Some(&ursula)).await.unwrap()),
+        ["Also Mine", "Handed Over", "Mine"]
+    );
+    assert_eq!(
+        names(store.list_for_admins(Some(&octavia)).await.unwrap()),
+        ["Theirs"]
+    );
+    assert_eq!(store.list_for_admins(None).await.unwrap().len(), 4);
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// Until the Publisher Profile exists (Task 6) there is no standing to confirm, so a write that
+/// expects one is refused and changes nothing.
+#[tokio::test]
+async fn a_write_that_expects_a_standing_the_database_cannot_confirm_is_refused() {
+    use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
+    use jarida_lib::domain::access::values::ReviewStatus;
+
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let mut newsletter = draft(by, "Weekly Rust");
+    assert_ok!(insert(&store, by, &newsletter).await);
+    newsletter.publish(by, Utc::now().trunc_subsecs(6)).unwrap();
+    let events_before = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
+
+    assert_matches!(
+        store
+            .update(
+                &newsletter,
+                NewsletterStatus::Draft,
+                Some(&PublisherStanding {
+                    review_status: ReviewStatus::Verified
+                }),
+                purgeable_before(),
+                &event(by, AuditAction::NewsletterPublished, &newsletter)
+            )
+            .await,
+        Err(UpdateNewsletterStoreError::StandingChanged)
+    );
+
+    assert_eq!(status_of(&db.pool(), &newsletter).await, "draft");
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM audit_events").await,
+        events_before
+    );
     assert_no_unmatched_changes(&db.pool()).await;
 }

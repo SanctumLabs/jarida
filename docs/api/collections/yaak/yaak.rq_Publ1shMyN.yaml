@@ -1,0 +1,40 @@
+type: http_request
+model: http_request
+id: rq_Publ1shMyN
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body: {}
+bodyType: null
+description: 'Publish a Draft, or republish an Unpublished Newsletter. 200; 403 "your publisher profile must be verified first" unless verified; 404 if not theirs; 409 if Deleted.'
+headers:
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: POST
+name: 'Publish Newsletter'
+sortPriority: -1792394466690.0
+url: ${[ BASE_URL ]}/api/v1/publisher/newsletters/${[ NEWSLETTER_ID ]}/publish
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

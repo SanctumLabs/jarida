@@ -81,7 +81,9 @@ impl SubscriptionDatastore {
     }
 
     /// Locks the Subscription's Newsletter (see [`SubscriptionDatastore::lock_newsletter`]) and
-    /// refuses unless it is Published.
+    /// refuses unless it is Published: a Draft, Unpublished or Deleted Newsletter takes no new
+    /// Subscription. Confirm, Unsubscribe and Removal do not use this, so they stay allowed while
+    /// it is Unpublished.
     async fn lock_published_newsletter(
         tx: &mut Transaction<'_, Postgres>,
         subscription: &Subscription,

@@ -5,3 +5,5 @@ pub mod authentication_service;
 pub mod dto;
 pub mod invite_sender;
 pub mod password_hasher;
+pub mod publisher_notifier;
+pub mod publisher_service;

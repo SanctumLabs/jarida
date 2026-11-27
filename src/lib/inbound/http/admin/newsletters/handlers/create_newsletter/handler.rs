@@ -1,12 +1,10 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::CreateNewsletterError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::newsletters::handlers::create_newsletter::create_newsletter_request_dto::{
     CreateNewsletterRequestDto, ParseCreateNewsletterHttpRequestError,
 };
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -22,7 +20,9 @@ impl From<ParseCreateNewsletterHttpRequestError> for ApiError {
 impl From<CreateNewsletterError> for ApiError {
     fn from(e: CreateNewsletterError) -> Self {
         match e {
-            CreateNewsletterError::Forbidden => Self::Forbidden(e.to_string()),
+            CreateNewsletterError::Forbidden | CreateNewsletterError::LimitReached => {
+                Self::Forbidden(e.to_string())
+            }
             CreateNewsletterError::NameTaken => Self::Conflict(e.to_string()),
             CreateNewsletterError::Unknown(cause) => cause.into(),
         }
@@ -31,13 +31,11 @@ impl From<CreateNewsletterError> for ApiError {
 
 /// Creates a Draft Newsletter.
 #[tracing::instrument(name = "Create newsletter request", skip_all)]
-pub async fn create_newsletter<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn create_newsletter<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     request: web::Json<CreateNewsletterRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let request = request.try_into_domain()?;
     let newsletter = newsletter_service.create(&caller, request).await?;
 
@@ -111,5 +109,18 @@ mod tests {
         let (status, _) = send_newsletters(&service, create(VALID)).await;
 
         assert_eq!(status, 403);
+    }
+
+    #[actix_web::test]
+    async fn an_unreviewed_publisher_at_the_cap_gets_403_saying_why() {
+        let service = StubNewsletterService::admin(NewsletterOutcome::LimitReached, Vec::new());
+
+        let (status, body) = send_newsletters(&service, create(VALID)).await;
+
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile must be reviewed before you can create more newsletters"
+        );
     }
 }

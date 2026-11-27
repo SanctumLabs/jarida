@@ -22,6 +22,10 @@ auth:
 # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL, which is required, to the page the link opens (an absolute
 # https URL with no fragment). Startup fails when it is missing or is not https.
 
+# Set APP_PUBLISHERS__VERIFICATION_URL, which is required, to the page a Publisher's verification
+# link opens (an absolute https URL with no fragment). Startup fails when it is missing or is not
+# https.
+
 redis:
   url: "redis://:your-strong-password@127.0.0.1:6379"
   pool_size: 20

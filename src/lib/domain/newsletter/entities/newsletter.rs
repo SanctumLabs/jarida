@@ -25,9 +25,14 @@ pub struct Newsletter {
     slug: Slug,
     description: Description,
     created_by: AccountId,
+    /// The Account that owns the Newsletter and may manage it. It starts as `created_by` and
+    /// never changes.
+    owner_id: AccountId,
     status: NewsletterStatus,
-    /// Set when Published and kept after that, including while Deleted, so that Restore can tell
-    /// a deleted Draft from a deleted Published Newsletter.
+    /// The status it had when it was Deleted, which Restore returns it to. Set exactly while
+    /// Deleted.
+    status_before_delete: Option<NewsletterStatus>,
+    /// When it was last Published, and by whom. Kept after that, while Unpublished or Deleted.
     published: Option<Stamp>,
     /// Set while Deleted, cleared on Restore.
     deleted: Option<Stamp>,
@@ -38,8 +43,28 @@ pub struct Newsletter {
 /// What [`Newsletter::publish`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Publication {
-    Published,
+    /// It became Published: from Draft, or, when `republish`, from Unpublished.
+    Published {
+        republish: bool,
+    },
     AlreadyPublished,
+}
+
+/// What [`Newsletter::unpublish`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpublish {
+    Done,
+    AlreadyUnpublished,
+}
+
+/// Why [`Newsletter::unpublish`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum UnpublishRefused {
+    #[error("the newsletter is a draft, so it is not published")]
+    NotPublished,
+
+    #[error("the newsletter is deleted")]
+    Deleted,
 }
 
 /// The Newsletter is Deleted, so it cannot be changed.
@@ -65,7 +90,7 @@ pub enum RestoreRefused {
 }
 
 impl Newsletter {
-    /// What creating a Newsletter produces: a Draft with a new identity.
+    /// What creating a Newsletter produces: a Draft with a new identity, owned by its creator.
     pub fn draft(
         name: NewsletterName,
         slug: Slug,
@@ -78,7 +103,9 @@ impl Newsletter {
             slug,
             description,
             created_by,
+            created_by,
             NewsletterStatus::Draft,
+            None,
             None,
             None,
             None,
@@ -94,7 +121,9 @@ impl Newsletter {
         slug: Slug,
         description: Description,
         created_by: AccountId,
+        owner_id: AccountId,
         status: NewsletterStatus,
+        status_before_delete: Option<NewsletterStatus>,
         published: Option<Stamp>,
         deleted: Option<Stamp>,
         icon: Option<ObjectKey>,
@@ -106,7 +135,9 @@ impl Newsletter {
             slug,
             description,
             created_by,
+            owner_id,
             status,
+            status_before_delete,
             published,
             deleted,
             icon,
@@ -114,7 +145,8 @@ impl Newsletter {
         }
     }
 
-    /// Make a Draft Published. It happens once: publishing a Published Newsletter changes nothing.
+    /// Make a Draft or Unpublished Newsletter Published, stamping who did it and when.
+    /// Publishing a Published Newsletter changes nothing.
     ///
     /// # Errors
     ///
@@ -124,13 +156,32 @@ impl Newsletter {
         by: AccountId,
         now: DateTime<Utc>,
     ) -> Result<Publication, NewsletterDeleted> {
+        let republish = match self.status {
+            NewsletterStatus::Deleted => return Err(NewsletterDeleted),
+            NewsletterStatus::Published => return Ok(Publication::AlreadyPublished),
+            NewsletterStatus::Draft => false,
+            NewsletterStatus::Unpublished => true,
+        };
+        self.status = NewsletterStatus::Published;
+        self.published = Some(Stamp { at: now, by });
+        Ok(Publication::Published { republish })
+    }
+
+    /// Take a Published Newsletter down. Its last publication stays recorded. Unpublishing an
+    /// Unpublished Newsletter changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [UnpublishRefused::NotPublished] if it is a Draft.
+    /// - [UnpublishRefused::Deleted] if it is Deleted.
+    pub fn unpublish(&mut self) -> Result<Unpublish, UnpublishRefused> {
         match self.status {
-            NewsletterStatus::Deleted => Err(NewsletterDeleted),
-            NewsletterStatus::Published => Ok(Publication::AlreadyPublished),
-            NewsletterStatus::Draft => {
-                self.status = NewsletterStatus::Published;
-                self.published = Some(Stamp { at: now, by });
-                Ok(Publication::Published)
+            NewsletterStatus::Draft => Err(UnpublishRefused::NotPublished),
+            NewsletterStatus::Deleted => Err(UnpublishRefused::Deleted),
+            NewsletterStatus::Unpublished => Ok(Unpublish::AlreadyUnpublished),
+            NewsletterStatus::Published => {
+                self.status = NewsletterStatus::Unpublished;
+                Ok(Unpublish::Done)
             }
         }
     }
@@ -155,6 +206,8 @@ impl Newsletter {
         Ok(())
     }
 
+    /// Delete the Newsletter, from any other status, remembering that status for Restore.
+    ///
     /// # Errors
     ///
     /// - [AlreadyDeleted] if the Newsletter is already Deleted. Its Restore Window is not
@@ -163,12 +216,13 @@ impl Newsletter {
         if self.status == NewsletterStatus::Deleted {
             return Err(AlreadyDeleted);
         }
+        self.status_before_delete = Some(self.status);
         self.status = NewsletterStatus::Deleted;
         self.deleted = Some(Stamp { at: now, by });
         Ok(())
     }
 
-    /// Bring a Deleted Newsletter back, Published if it ever was and a Draft if not.
+    /// Bring a Deleted Newsletter back to the status it had when it was Deleted.
     ///
     /// # Errors
     ///
@@ -185,13 +239,22 @@ impl Newsletter {
         if self.is_permanently_deleted(now, window) {
             return Err(RestoreRefused::PermanentlyDeleted);
         }
-        self.status = if self.published.is_some() {
-            NewsletterStatus::Published
-        } else {
-            NewsletterStatus::Draft
-        };
+        self.status = self.restores_to();
+        self.status_before_delete = None;
         self.deleted = None;
         Ok(())
+    }
+
+    /// The status [Self::restore] returns a Deleted Newsletter to. `status_before_delete` is
+    /// always set while Deleted; should it be missing, the Newsletter goes back to Published if it
+    /// was ever Published and to Draft if not, as before the status was recorded.
+    pub fn restores_to(&self) -> NewsletterStatus {
+        self.status_before_delete
+            .unwrap_or(if self.published.is_some() {
+                NewsletterStatus::Published
+            } else {
+                NewsletterStatus::Draft
+            })
     }
 
     /// Whether this is a Deleted Newsletter whose Restore Window, counted from its deletion, has
@@ -254,8 +317,16 @@ impl Newsletter {
         &self.created_by
     }
 
+    pub fn owner_id(&self) -> &AccountId {
+        &self.owner_id
+    }
+
     pub fn status(&self) -> NewsletterStatus {
         self.status
+    }
+
+    pub fn status_before_delete(&self) -> Option<NewsletterStatus> {
+        self.status_before_delete
     }
 
     pub fn published(&self) -> Option<&Stamp> {
@@ -277,7 +348,10 @@ impl Newsletter {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlreadyDeleted, Newsletter, NewsletterDeleted, Publication, RestoreRefused};
+    use super::{
+        AlreadyDeleted, Newsletter, NewsletterDeleted, Publication, RestoreRefused, Unpublish,
+        UnpublishRefused,
+    };
     use crate::domain::newsletter::values::description::Description;
     use crate::domain::newsletter::values::image_kind::ImageKind;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
@@ -327,6 +401,8 @@ mod tests {
         assert_eq!(newsletter.name(), &name);
         assert_eq!(newsletter.slug().as_ref(), "weekly-rust");
         assert_eq!(newsletter.created_by(), &creator);
+        assert_eq!(newsletter.owner_id(), &creator);
+        assert_eq!(newsletter.status_before_delete(), None);
         assert_eq!(newsletter.published(), None);
         assert_eq!(newsletter.deleted(), None);
         assert_eq!(newsletter.icon(), None);
@@ -339,7 +415,10 @@ mod tests {
         let admin = AccountId::new();
         let now = Utc::now();
 
-        assert_ok_eq!(newsletter.publish(admin, now), Publication::Published);
+        assert_ok_eq!(
+            newsletter.publish(admin, now),
+            Publication::Published { republish: false }
+        );
 
         assert_eq!(newsletter.status(), NewsletterStatus::Published);
         let stamp = newsletter.published().unwrap();
@@ -503,5 +582,104 @@ mod tests {
 
         assert_eq!(newsletter.icon(), None);
         assert_eq!(newsletter.banner(), Some(&key("c")));
+    }
+
+    fn published() -> Newsletter {
+        let mut newsletter = draft();
+        assert_ok!(newsletter.publish(AccountId::new(), Utc::now()));
+        newsletter
+    }
+
+    #[test]
+    fn unpublishing_a_published_newsletter_keeps_its_publication() {
+        let mut newsletter = published();
+        let stamp = *newsletter.published().unwrap();
+
+        assert_ok_eq!(newsletter.unpublish(), Unpublish::Done);
+
+        assert_eq!(newsletter.status(), NewsletterStatus::Unpublished);
+        assert_eq!(newsletter.published(), Some(&stamp));
+    }
+
+    #[test]
+    fn unpublishing_twice_is_already_unpublished() {
+        let mut newsletter = published();
+        assert_ok!(newsletter.unpublish());
+        let unpublished = newsletter.clone();
+
+        assert_ok_eq!(newsletter.unpublish(), Unpublish::AlreadyUnpublished);
+
+        assert_eq!(newsletter, unpublished);
+    }
+
+    #[test]
+    fn unpublishing_a_draft_or_a_deleted_newsletter_is_refused() {
+        let mut newsletter = draft();
+        assert_err_eq!(newsletter.unpublish(), UnpublishRefused::NotPublished);
+        assert_eq!(newsletter.status(), NewsletterStatus::Draft);
+
+        let mut deleted = published();
+        assert_ok!(deleted.delete(AccountId::new(), Utc::now()));
+        assert_err_eq!(deleted.unpublish(), UnpublishRefused::Deleted);
+        assert_eq!(deleted.status(), NewsletterStatus::Deleted);
+    }
+
+    #[test]
+    fn republishing_reports_republish_and_restamps() {
+        let mut newsletter = published();
+        assert_ok!(newsletter.unpublish());
+        let admin = AccountId::new();
+        let later = Utc::now() + TimeDelta::hours(1);
+
+        assert_ok_eq!(
+            newsletter.publish(admin, later),
+            Publication::Published { republish: true }
+        );
+
+        assert_eq!(newsletter.status(), NewsletterStatus::Published);
+        let stamp = newsletter.published().unwrap();
+        assert_eq!((stamp.at, stamp.by), (later, admin));
+    }
+
+    #[test]
+    fn deleting_records_the_status_it_had() {
+        for (mut newsletter, before) in [
+            (draft(), NewsletterStatus::Draft),
+            (published(), NewsletterStatus::Published),
+            (
+                {
+                    let mut n = published();
+                    assert_ok!(n.unpublish());
+                    n
+                },
+                NewsletterStatus::Unpublished,
+            ),
+        ] {
+            assert_ok!(newsletter.delete(AccountId::new(), Utc::now()));
+            assert_eq!(newsletter.status_before_delete(), Some(before));
+        }
+    }
+
+    #[test]
+    fn restoring_an_unpublished_newsletter_returns_it_unpublished() {
+        let mut newsletter = published();
+        assert_ok!(newsletter.unpublish());
+        let now = Utc::now();
+        assert_ok!(newsletter.delete(AccountId::new(), now));
+
+        assert_ok!(newsletter.restore(now + TimeDelta::days(1), &window()));
+
+        assert_eq!(newsletter.status(), NewsletterStatus::Unpublished);
+        assert_eq!(newsletter.status_before_delete(), None);
+        assert_eq!(newsletter.deleted(), None);
+    }
+
+    #[test]
+    fn an_unpublished_newsletter_can_be_edited_and_given_images() {
+        let mut newsletter = published();
+        assert_ok!(newsletter.unpublish());
+
+        assert_ok!(newsletter.rename(name("Quiet Rust")));
+        assert_ok_eq!(newsletter.set_image(ImageKind::Icon, Some(key("a"))), None);
     }
 }

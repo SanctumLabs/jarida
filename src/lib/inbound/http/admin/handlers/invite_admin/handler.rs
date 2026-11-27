@@ -1,11 +1,9 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::admin::InviteAdminError;
 use crate::domain::shared::values::email::EmailAddressError;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::handlers::dto::account_response_dto::AccountResponseDto;
 use crate::inbound::http::admin::handlers::invite_admin::invite_admin_request_dto::InviteAdminRequestDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -15,7 +13,9 @@ impl From<InviteAdminError> for ApiError {
     fn from(e: InviteAdminError) -> Self {
         match e {
             InviteAdminError::Forbidden => Self::Forbidden(e.to_string()),
-            InviteAdminError::AlreadyActive => Self::Conflict(e.to_string()),
+            InviteAdminError::AlreadyActive
+            | InviteAdminError::IsPublisher
+            | InviteAdminError::SignUpPending => Self::Conflict(e.to_string()),
             InviteAdminError::NotFound => Self::NotFound(e.to_string()),
             InviteAdminError::Unknown(cause) => cause.into(),
         }
@@ -29,12 +29,11 @@ impl From<EmailAddressError> for ApiError {
 }
 
 /// Invites an Email Address to be an Admin, for an Owner.
-pub async fn invite_admin<A: AuthenticationServicePort + AdminServicePort>(
-    token: BearerToken,
+pub async fn invite_admin<A: AdminServicePort>(
+    Caller(caller): Caller,
     request: web::Json<InviteAdminRequestDto>,
     access_service: web::Data<A>,
 ) -> Result<ApiSuccess<AccountResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let email = request.try_into_domain()?;
     let account = access_service.invite_admin(&caller, &email).await?;
 
@@ -78,6 +77,32 @@ mod tests {
         let (status, _) = send(&service, post_invite(r#"{"email":"new@example.com"}"#)).await;
 
         assert_eq!(status, 409);
+    }
+
+    #[actix_web::test]
+    async fn inviting_a_publishers_email_is_409_with_why() {
+        let service = StubAccessService::owner(Outcome::IsPublisher);
+
+        let (status, body) = send(&service, post_invite(r#"{"email":"ada@example.com"}"#)).await;
+
+        assert_eq!(status, 409);
+        assert_eq!(
+            body["data"]["message"],
+            "this address belongs to a publisher account and cannot be invited as an admin"
+        );
+    }
+
+    #[actix_web::test]
+    async fn inviting_an_address_with_a_live_sign_up_link_is_409_with_why() {
+        let service = StubAccessService::owner(Outcome::SignUpPending);
+
+        let (status, body) = send(&service, post_invite(r#"{"email":"ada@example.com"}"#)).await;
+
+        assert_eq!(status, 409);
+        assert_eq!(
+            body["data"]["message"],
+            "this address has a pending publisher sign-up; try again after its link expires"
+        );
     }
 
     #[actix_web::test]

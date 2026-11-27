@@ -1,0 +1,34 @@
+type: folder
+model: folder
+id: fl_AdmPubl1sh
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: null
+authentication: {}
+authenticationType: null
+description: 'Owners and Admins review Publishers, and unpublish any Newsletter. A Publisher token gets 403. See docs/api/README.md, Reviewing Publishers.'
+headers: []
+name: Admin Publishers
+sortPriority: -1792394455230.0
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto
+settingRequestMessageSize:
+  enabled: false
+  value: 67108864

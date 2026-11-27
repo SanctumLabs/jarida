@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT used_at IS NULL AND replaced_at IS NULL AS \"usable!\"\n            FROM verification_tokens\n            WHERE token_hash = $1 AND account_id = $2\n            FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "usable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "242fbdecf895a61fd0d2994f5625ecc1f7bdf31edb454b5a40e8106834d150c3"
+}

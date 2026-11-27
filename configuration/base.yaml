@@ -61,6 +61,8 @@ cors:
 email:
   provider: log
   sender: "Jarida <newsletter@example.com>"
+  # At most this many Publisher emails in delivery at once; more are dropped and logged.
+  max_pending_sends: 64
 
 subscriptions:
   # How long a Pending Subscription can wait to be Confirmed before it is Expired.
@@ -74,6 +76,37 @@ subscriptions:
   # `unsubscribe_url` has no default either: the page an unsubscribe link opens, with the token
   # appended. local.yaml and docker.yaml carry the development address, and production sets
   # APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL.
+
+publishers:
+  # How long a Verification Token can wait to be used.
+  verification_expiry_hours: 24
+  # At most this many verification requests (sign-ups and resends) per address in any rolling
+  # period of this length.
+  verification_requests_per_period: 3
+  verification_request_period_minutes: 60
+  # At most this many sign-ups and resends run at once. Each answers 202 before its work is
+  # done; one that arrives while this many are running does no work and answers the same 202.
+  # At least 1.
+  max_pending_sign_ups: 32
+  # An unreviewed Publisher (not_submitted, awaiting_review or rejected) may own at most this many
+  # Newsletters that are not Permanently Deleted. At least 1.
+  max_unreviewed_newsletters: 3
+  # At most this many sign-ups and resends per client IP in any window of this length, across
+  # all addresses. Counted in memory, so per server instance.
+  sign_up_requests_per_ip: 10
+  sign_up_ip_period_minutes: 60
+  # Where the client IP of that limit comes from: none (the TCP peer only), x_forwarded_for or
+  # forwarded. Name only a header your reverse proxies set; any other is the client's own.
+  client_ip_header: none
+  # How many reverse proxies append to that header: the client IP is the entry this many from
+  # the right. At least 1.
+  trusted_proxy_hops: 1
+  # At most this many clients (IPv4 addresses, IPv6 /64s) are tracked; when all their windows
+  # are running, a new client is refused. At least 1.
+  max_sign_up_clients: 100000
+  # `verification_url` has no default: the page a verification link opens, with the token
+  # appended. local.yaml and docker.yaml carry the development address, and production sets
+  # APP_PUBLISHERS__VERIFICATION_URL.
 
 newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.

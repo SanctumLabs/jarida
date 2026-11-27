@@ -1,8 +1,7 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::admin::RemoveAccountError;
-use crate::inbound::http::admin::handlers::caller::{account_id, authenticate};
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::admin::handlers::caller::account_id;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use actix_web::{HttpResponse, web};
 
@@ -18,12 +17,11 @@ impl From<RemoveAccountError> for ApiError {
 }
 
 /// Removes an Account, for an Owner.
-pub async fn remove_account<A: AuthenticationServicePort + AdminServicePort>(
-    token: BearerToken,
+pub async fn remove_account<A: AdminServicePort>(
+    Caller(caller): Caller,
     id: web::Path<String>,
     access_service: web::Data<A>,
 ) -> Result<HttpResponse, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let id = account_id(&id)?;
     access_service.remove_account(&caller, &id).await?;
 

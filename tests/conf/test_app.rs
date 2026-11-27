@@ -8,14 +8,20 @@ use jarida_lib::domain::newsletter::ports::unsubscribe_tokens::UnsubscribeTokens
 use jarida_lib::infra::telemetry::logging::{get_logger_subscriber, init_logger_subscriber};
 use jarida_lib::outbound::tokens::hmac_unsubscribe_tokens::HmacUnsubscribeTokens;
 use once_cell::sync::Lazy;
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The subject of every Invite email the application sends.
 const INVITE_SUBJECT: &str = "You have been invited to administer Jarida";
-/// An Invite Token is 64 lowercase hex characters.
-const INVITE_TOKEN_LEN: usize = 64;
+/// The subject of every verification email the application sends a Publisher.
+const VERIFICATION_SUBJECT: &str = "Verify your email address for Jarida";
+/// Invite and Verification Tokens are 64 lowercase hex characters.
+const TOKEN_LEN: usize = 64;
+/// How long a test waits for an email the application hands to a detached task.
+const EMAIL_WAIT: Duration = Duration::from_secs(10);
 
 /// Initialises the `tracing` stack once for the whole test binary. Logs go to stdout when
 /// `TEST_LOG` is set to anything but `false` or `0` (`make test.integration` sets it to `true`),
@@ -129,6 +135,61 @@ impl TestApp {
             .to_string()
     }
 
+    /// The text bodies of the emails with subject `subject` sent to `email` so far, oldest first.
+    pub async fn emails(&self, email: &str, subject: &str) -> Vec<String> {
+        let requests = self
+            .email_server
+            .received_requests()
+            .await
+            .expect("Request recording is disabled on the email server.");
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/emails")
+            .filter_map(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("The email body is not JSON.");
+                if body["subject"] != subject || !body["to"].to_string().contains(email) {
+                    return None;
+                }
+                Some(
+                    body["text"]
+                        .as_str()
+                        .expect("The email has no text body.")
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Waits until at least `count` emails with subject `subject` have been sent to `email`, and
+    /// returns their text bodies, oldest first. Publisher emails are handed to a detached task
+    /// and may land after the response, so a test polls for them. Fails after [EMAIL_WAIT].
+    pub async fn wait_for_emails(&self, email: &str, subject: &str, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + EMAIL_WAIT;
+        loop {
+            let emails = self.emails(email, subject).await;
+            if emails.len() >= count {
+                return emails;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {} of {count} emails \"{subject}\" reached {email} within {EMAIL_WAIT:?}",
+                emails.len()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The Verification Token in the `count`th verification email sent to `email`, waiting for it
+    /// to arrive. Verification Tokens are stored only as digests, so the emails are the one place
+    /// a test can read them.
+    pub async fn verification_token(&self, email: &str, count: usize) -> String {
+        let emails = self
+            .wait_for_emails(email, VERIFICATION_SUBJECT, count)
+            .await;
+        token_in(&emails[count - 1])
+    }
+
     /// The Invite Tokens in the Invite emails sent so far, oldest first. Invite Tokens are stored
     /// only as digests, so the emails are the one place a test can read them.
     pub async fn invite_tokens(&self) -> Vec<String> {
@@ -147,26 +208,21 @@ impl TestApp {
                     return None;
                 }
                 let text = body["text"].as_str().expect("The email has no text body.");
-                Some(invite_token_in(text))
+                Some(token_in(text))
             })
             .collect()
     }
 }
 
-/// The token in the `token=<64 hex>` query parameter of the invite link in `text`.
-fn invite_token_in(text: &str) -> String {
-    let (_, after) = text
-        .split_once("token=")
-        .expect("The invite email has no token.");
+/// The token in the `token=<64 hex>` query parameter of the invite or verification link in
+/// `text`.
+fn token_in(text: &str) -> String {
+    let (_, after) = text.split_once("token=").expect("The email has no token.");
     let token: String = after
         .chars()
         .take_while(|c| c.is_ascii_hexdigit())
         .collect();
-    assert_eq!(
-        token.len(),
-        INVITE_TOKEN_LEN,
-        "unexpected invite token: {token}"
-    );
+    assert_eq!(token.len(), TOKEN_LEN, "unexpected token: {token}");
     token
 }
 

@@ -1,0 +1,106 @@
+use crate::domain::access::ports::publisher_service::PublisherServicePort;
+use crate::inbound::http::admin::handlers::caller::account_id;
+use crate::inbound::http::admin::publishers::handlers::dto::publisher_response_dto::PublisherResponseDto;
+use crate::inbound::http::auth::guard::Caller;
+use crate::inbound::http::responses::api_error::ApiError;
+use crate::inbound::http::responses::api_success::ApiSuccess;
+use actix_web::http::StatusCode;
+use actix_web::web;
+
+/// Lifts a suspension.
+#[tracing::instrument(name = "Reinstate publisher request", skip_all)]
+pub async fn reinstate<P: PublisherServicePort>(
+    Caller(caller): Caller,
+    id: web::Path<String>,
+    publisher_service: web::Data<P>,
+) -> Result<ApiSuccess<PublisherResponseDto>, ApiError> {
+    let id = account_id(&id)?;
+    let profile = publisher_service.reinstate(&caller, &id).await?;
+
+    Ok(ApiSuccess::new(
+        StatusCode::OK,
+        PublisherResponseDto::from(&profile),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::access::values::ReviewStatus;
+    use crate::inbound::http::test_support::{
+        Answer, Outcome, PublisherOutcome, STUB_CAUSE, StubAccessService, StubPublisherService,
+        send_publishers, signed_in,
+    };
+    use actix_web::test::TestRequest;
+
+    async fn send(service: &StubPublisherService, id: &str, body: Option<&str>) -> Answer {
+        send_publishers(
+            service,
+            &StubAccessService::owner(Outcome::Succeeds),
+            signed_in(
+                TestRequest::post().uri(&format!("/api/v1/admin/publishers/{id}/reinstate")),
+                body,
+            ),
+        )
+        .await
+    }
+
+    #[actix_web::test]
+    async fn reinstate_returns_the_profile_reinstated() {
+        let service = StubPublisherService::new(PublisherOutcome::Succeeds);
+        let id = uuid::Uuid::new_v4();
+
+        let answer = send(&service, &id.to_string(), None).await;
+
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(
+            answer.body["data"]["review_status"],
+            ReviewStatus::Verified.as_str()
+        );
+        assert_eq!(
+            answer.body["data"]["id"],
+            service.profile.account_id.as_uuid().to_string()
+        );
+        assert!(answer.body["data"].get("legal_name").is_none());
+        assert_eq!(service.calls(), [format!("reinstate {id}")]);
+    }
+
+    #[actix_web::test]
+    async fn actions_from_the_wrong_status_are_409() {
+        let service = StubPublisherService::new(PublisherOutcome::WrongStatus);
+
+        let answer = send(&service, &uuid::Uuid::new_v4().to_string(), None).await;
+
+        assert_eq!(answer.status, 409, "{}", answer.body);
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_publisher_or_a_malformed_id_is_404() {
+        let service = StubPublisherService::new(PublisherOutcome::NotFound);
+
+        let unknown = send(&service, &uuid::Uuid::new_v4().to_string(), None).await;
+        let malformed = send(&service, "not-a-uuid", None).await;
+
+        assert_eq!(unknown.status, 404);
+        assert_eq!(malformed.status, 404);
+        assert_eq!(service.calls().len(), 1, "{:?}", service.calls());
+    }
+
+    #[actix_web::test]
+    async fn a_caller_the_service_refuses_is_403() {
+        let service = StubPublisherService::new(PublisherOutcome::Forbidden);
+
+        let answer = send(&service, &uuid::Uuid::new_v4().to_string(), None).await;
+
+        assert_eq!(answer.status, 403);
+    }
+
+    #[actix_web::test]
+    async fn an_unknown_failure_is_500_without_its_cause() {
+        let service = StubPublisherService::new(PublisherOutcome::Fails);
+
+        let answer = send(&service, &uuid::Uuid::new_v4().to_string(), None).await;
+
+        assert_eq!(answer.status, 500);
+        assert!(!answer.body.to_string().contains(STUB_CAUSE));
+    }
+}

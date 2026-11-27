@@ -8,6 +8,7 @@ pub mod publish_newsletter;
 pub mod remove_image;
 pub mod restore_newsletter;
 pub mod start_image_upload;
+pub mod unpublish_newsletter;
 pub mod update_newsletter;
 
 use crate::domain::newsletter::values::image_kind::ImageKind;

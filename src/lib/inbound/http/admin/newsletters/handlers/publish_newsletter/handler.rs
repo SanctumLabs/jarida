@@ -1,9 +1,7 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::PublishNewsletterError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -24,13 +22,11 @@ impl From<PublishNewsletterError> for ApiError {
 
 /// Makes a Draft Newsletter Published.
 #[tracing::instrument(name = "Publish newsletter request", skip_all)]
-pub async fn publish_newsletter<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn publish_newsletter<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     id: web::Path<String>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let id = newsletter_id(&id)?;
     let newsletter = newsletter_service.publish(&caller, &id).await?;
 

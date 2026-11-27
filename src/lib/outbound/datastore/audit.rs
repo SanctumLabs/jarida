@@ -1,4 +1,4 @@
-use crate::domain::audit::AuditEvent;
+use crate::domain::audit::{Actor, AuditEvent};
 use anyhow::Context;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -20,14 +20,7 @@ pub(crate) async fn record(
     event: &AuditEvent,
 ) -> anyhow::Result<()> {
     let actor = event.actor();
-
-    sqlx::query_scalar!(
-        r#"SELECT set_config('jarida.actor', $1, true)"#,
-        actor.as_setting(),
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .context("failed to tag the transaction with its actor")?;
+    tag(tx, actor).await?;
 
     let details =
         serde_json::to_string(event.details()).context("failed to encode audit event details")?;
@@ -52,5 +45,20 @@ pub(crate) async fn record(
     .await
     .with_context(|| format!("failed to store audit event {}", event.action().as_str()))?;
 
+    Ok(())
+}
+
+/// Tags `tx` with `actor` (`jarida.actor`, for the rest of the transaction), so the Change
+/// Records of its writes name the Actor. [record] does this itself; call it on its own only for
+/// writes that must come before their event, such as storing the Account that is the event's
+/// Actor.
+pub(crate) async fn tag(tx: &mut Transaction<'_, Postgres>, actor: &Actor) -> anyhow::Result<()> {
+    sqlx::query_scalar!(
+        r#"SELECT set_config('jarida.actor', $1, true)"#,
+        actor.as_setting(),
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .context("failed to tag the transaction with its actor")?;
     Ok(())
 }

@@ -3,11 +3,11 @@ Module `service` provides the canonical implementation of the [AuthenticationSer
 [AdminServicePort] ports. All access-domain logic is defined here.
 */
 
-use crate::domain::access::entities::account::Account;
+use crate::domain::access::entities::account::{Account, ReinviteRefused};
 use crate::domain::access::entities::id::SessionId;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, SaveInviteError, StartSessionError,
+    RotateOutcome, SaveInviteError, StartSessionError, TakeOverSignUpError,
 };
 use crate::domain::access::ports::access_tokens::AccessTokensPort;
 use crate::domain::access::ports::admin_service::AdminServicePort;
@@ -19,7 +19,9 @@ use crate::domain::access::ports::dto::admin::{
     CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
     ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
-use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+use crate::domain::access::ports::dto::authenticated_account::{
+    AuthenticatedAccount, PublisherStanding,
+};
 use crate::domain::access::ports::dto::login_request::{
     AuthenticateError, IssuedTokens, LoginError, LoginRequest, LogoutError, RefreshError,
 };
@@ -27,7 +29,7 @@ use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::values::{
     AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, PasswordHash, RefreshToken,
-    RefreshTokenLifetime,
+    RefreshTokenLifetime, Role,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::shared::ids::AccountId;
@@ -169,6 +171,34 @@ where
             .await?;
         Ok(self.invites.send_invite(account.email(), &token).await?)
     }
+
+    /// Takes over the abandoned sign-up that `account` was, now an Invited Admin, and sends its
+    /// Invite. The datastore judges, under the Account's lock, that no verification link is live.
+    async fn take_over_sign_up(
+        &self,
+        caller: &AuthenticatedAccount,
+        account: &Account,
+    ) -> Result<(), TakeOverSignUpError> {
+        let now = Utc::now();
+        let token = InviteToken::generate();
+        let event = AuditEvent::now(
+            caller.actor(),
+            AuditAction::AccountInvited,
+            Resource::account(&account.id()),
+        )
+        .with_detail("took_over", "abandoned_publisher_sign_up");
+        self.datastore
+            .take_over_abandoned_sign_up(
+                account,
+                &token,
+                &caller.account.id(),
+                self.invite_expiry.expires_at(&now),
+                now,
+                &event,
+            )
+            .await?;
+        Ok(self.invites.send_invite(account.email(), &token).await?)
+    }
 }
 
 impl<D, H, T, I> AdminServicePort for AccessService<D, H, T, I>
@@ -238,17 +268,41 @@ where
                     Account::invited_admin(email.clone()),
                     AuditAction::AccountInvited,
                 ),
-                Some(account) => match account.status() {
-                    AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
-                    AccountStatus::Invited => (account, AuditAction::InviteResent),
-                    AccountStatus::Removed => {
-                        let mut account = account;
-                        account.reinvite().map_err(|e| {
-                            anyhow::Error::new(e).context("reinviting a removed account failed")
-                        })?;
-                        (account, AuditAction::AccountInvited)
+                // An Unverified Publisher's sign-up, if abandoned, is taken over: no one proved
+                // they hold the address, so it must not block an Admin's Invite for ever.
+                Some(mut account)
+                    if account.role() == Role::Publisher
+                        && account.status() == AccountStatus::Unverified =>
+                {
+                    account
+                        .take_over_abandoned_sign_up()
+                        .map_err(|_| InviteAdminError::IsPublisher)?;
+                    match self.take_over_sign_up(caller, &account).await {
+                        Ok(()) => return Ok(account),
+                        Err(TakeOverSignUpError::SignUpPending) => {
+                            return Err(InviteAdminError::SignUpPending);
+                        }
+                        Err(TakeOverSignUpError::StatusChanged) => {
+                            tracing::debug!("the sign-up changed while taking it over");
+                            continue;
+                        }
+                        Err(TakeOverSignUpError::Unknown(e)) => return Err(e.into()),
                     }
-                },
+                }
+                // The Account decides whether it can be invited again: never while Active, and
+                // never when it is a verified or Removed Publisher.
+                Some(mut account) => {
+                    let action = if account.status() == AccountStatus::Invited {
+                        AuditAction::InviteResent
+                    } else {
+                        AuditAction::AccountInvited
+                    };
+                    account.reinvite().map_err(|e| match e {
+                        ReinviteRefused::AlreadyActive => InviteAdminError::AlreadyActive,
+                        ReinviteRefused::Publisher => InviteAdminError::IsPublisher,
+                    })?;
+                    (account, action)
+                }
             };
             match self
                 .issue_invite(caller, &account, read_status, action)
@@ -283,7 +337,10 @@ where
                 .ok_or(InviteAdminError::NotFound)?;
             match account.status() {
                 AccountStatus::Active => return Err(InviteAdminError::AlreadyActive),
-                AccountStatus::Removed => return Err(InviteAdminError::NotFound),
+                // An Unverified Account has no Invite to resend.
+                AccountStatus::Removed | AccountStatus::Unverified => {
+                    return Err(InviteAdminError::NotFound);
+                }
                 AccountStatus::Invited => {}
             }
             match self
@@ -506,9 +563,21 @@ where
             .await?
             .filter(|account| account.id() == claims.account_id && account.is_active())
             .ok_or(AuthenticateError::Unauthenticated)?;
+        // Read on every request, so a suspension applies to Access Tokens already issued.
+        let publisher = if account.role() == Role::Publisher {
+            self.datastore
+                .find_publisher_profile(&account.id())
+                .await?
+                .map(|profile| PublisherStanding {
+                    review_status: profile.review_status,
+                })
+        } else {
+            None
+        };
         Ok(AuthenticatedAccount {
             account,
             session_id: claims.session_id,
+            publisher,
         })
     }
 
@@ -545,9 +614,12 @@ mod tests {
     use super::AccessService;
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
+    use crate::domain::access::entities::publisher_profile::PublisherProfile;
     use crate::domain::access::ports::access_datastore::{
-        AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-        RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
+        AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
+        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
+        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        StoredVerification, TakeOverSignUpError, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -561,21 +633,27 @@ mod tests {
         CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError,
         RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
     };
-    use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+    use crate::domain::access::ports::dto::authenticated_account::{
+        AuthenticatedAccount, PublisherStanding,
+    };
     use crate::domain::access::ports::dto::login_request::{
         AuthenticateError, LoginError, LoginRequest, RefreshError,
     };
+    use crate::domain::access::ports::dto::publisher::PublisherDetail;
     use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::values::{
-        AccessToken, AccountStatus, InviteExpiry, InviteToken, IssuedAccessToken, LoginRateLimit,
-        Password, PasswordHash, RefreshToken, RefreshTokenLifetime, Role,
+        AccessToken, AccountStatus, DisplayName, InviteExpiry, InviteToken, IssuedAccessToken,
+        LoginRateLimit, Password, PasswordHash, RefreshToken, RefreshTokenLifetime, ReviewStatus,
+        Role, VerificationToken,
     };
     use crate::domain::audit::{Actor, AuditAction, AuditEvent};
-    use crate::domain::shared::ids::AccountId;
+    use crate::domain::newsletter::ports::dto::newsletter::Page;
+    use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
-    use claims::{assert_matches, assert_ok};
+    use claims::{assert_matches, assert_none, assert_ok, assert_some};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -640,6 +718,14 @@ mod tests {
         /// An Invited Account a concurrent first Invite of the same email stores just before the
         /// next save of an Invite.
         before_next_invite_save: Option<Account>,
+        profiles: Vec<PublisherProfile>,
+        /// Each Newsletter's id, owning Account and status: all removal needs of them.
+        newsletters: Vec<(NewsletterId, AccountId, NewsletterStatus)>,
+        /// Each Verification Token's Account, expiry, and whether it is neither used nor
+        /// replaced: all a takeover needs of them.
+        verification_links: Vec<(AccountId, DateTime<Utc>, bool)>,
+        /// A resend that commits a fresh link for the Account just before the next takeover.
+        before_next_takeover: Option<(AccountId, DateTime<Utc>)>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -666,6 +752,32 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        fn with_profile(&self, profile: &PublisherProfile) {
+            let mut state = self.state.lock().unwrap();
+            state
+                .profiles
+                .retain(|p| p.account_id != profile.account_id);
+            state.profiles.push(profile.clone());
+        }
+
+        fn with_newsletter(&self, id: NewsletterId, owner: AccountId, status: NewsletterStatus) {
+            self.state
+                .lock()
+                .unwrap()
+                .newsletters
+                .push((id, owner, status));
+        }
+
+        fn newsletter_status(&self, id: NewsletterId) -> NewsletterStatus {
+            let state = self.state.lock().unwrap();
+            state
+                .newsletters
+                .iter()
+                .find(|(n, _, _)| *n == id)
+                .unwrap()
+                .2
         }
 
         /// The next save of an Invite finds `racer` already stored, with its own Invite, as if a
@@ -762,6 +874,32 @@ mod tests {
             }
         }
 
+        /// A Verification Token for `id`, neither used nor replaced, expiring at `expires_at`.
+        fn with_verification_link(&self, id: &AccountId, expires_at: DateTime<Utc>) {
+            self.state
+                .lock()
+                .unwrap()
+                .verification_links
+                .push((*id, expires_at, true));
+        }
+
+        /// Whether `id` has a Verification Token neither used nor replaced that has not expired.
+        fn has_live_verification_link(&self, id: &AccountId) -> bool {
+            let now = Utc::now();
+            self.state
+                .lock()
+                .unwrap()
+                .verification_links
+                .iter()
+                .any(|(a, expires_at, usable)| a == id && *usable && *expires_at > now)
+        }
+
+        /// Just before the next takeover, a resend commits a link for `id` expiring at
+        /// `expires_at`, as one that held the Account's lock first would.
+        fn before_next_takeover_resend(&self, id: &AccountId, expires_at: DateTime<Utc>) {
+            self.state.lock().unwrap().before_next_takeover = Some((*id, expires_at));
+        }
+
         fn revoke_usable_invites(state: &mut State, id: &AccountId) {
             let now = Utc::now();
             for invite in state
@@ -840,6 +978,76 @@ mod tests {
             state.accounts.push(account.clone());
             state.hashes.push((account.id(), hash.clone()));
             state.audit.push(event.clone());
+            Ok(())
+        }
+
+        async fn delete_verification_requests_before(
+            &self,
+            _before: DateTime<Utc>,
+        ) -> Result<u64, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn take_over_abandoned_sign_up(
+            &self,
+            account: &Account,
+            token: &InviteToken,
+            _invited_by: &AccountId,
+            expires_at: DateTime<Utc>,
+            now: DateTime<Utc>,
+            event: &AuditEvent,
+        ) -> Result<(), TakeOverSignUpError> {
+            let mut state = self.state.lock().unwrap();
+            if let Some((id, link_expires_at)) = state.before_next_takeover.take() {
+                for link in state.verification_links.iter_mut().filter(|l| l.0 == id) {
+                    link.2 = false;
+                }
+                state.verification_links.push((id, link_expires_at, true));
+            }
+            let still_a_sign_up = state.accounts.iter().any(|a| {
+                a.id() == account.id()
+                    && a.role() == Role::Publisher
+                    && a.status() == AccountStatus::Unverified
+            });
+            if !still_a_sign_up {
+                return Err(TakeOverSignUpError::StatusChanged);
+            }
+            let live = state
+                .verification_links
+                .iter()
+                .any(|(a, link_expires_at, usable)| {
+                    *a == account.id() && *usable && *link_expires_at > now
+                });
+            if live {
+                return Err(TakeOverSignUpError::SignUpPending);
+            }
+            if state
+                .newsletters
+                .iter()
+                .any(|(_, owner, _)| *owner == account.id())
+            {
+                return Err(anyhow::anyhow!("an unverified account owns newsletters").into());
+            }
+            state.audit.push(event.clone());
+            Self::store_account(&mut state, account);
+            state.profiles.retain(|p| p.account_id != account.id());
+            for link in state
+                .verification_links
+                .iter_mut()
+                .filter(|l| l.0 == account.id())
+            {
+                link.2 = false;
+            }
+            state.invites.push(StoredInvite {
+                id: InviteId::new(),
+                account_id: account.id(),
+                token: token.clone(),
+                expires_at,
+                used: false,
+                revoked: false,
+            });
             Ok(())
         }
 
@@ -964,6 +1172,16 @@ mod tests {
             Self::revoke_account_sessions(&mut state, &account.id());
             Self::revoke_usable_invites(&mut state, &account.id());
             state.audit.push(event.clone());
+            if account.role() == Role::Publisher {
+                let mut unpublished = Vec::new();
+                for (id, owner, status) in state.newsletters.iter_mut() {
+                    if *owner == account.id() && *status == NewsletterStatus::Published {
+                        *status = NewsletterStatus::Unpublished;
+                        unpublished.push(UnpublishCause::OwnerRemoved.event(event, id));
+                    }
+                }
+                state.audit.extend(unpublished);
+            }
             Ok(())
         }
 
@@ -1141,6 +1359,105 @@ mod tests {
                 .iter()
                 .find(|a| a.id() == session.account_id)
                 .cloned())
+        }
+
+        async fn insert_publisher(
+            &self,
+            _account: &Account,
+            _profile: &PublisherProfile,
+            _token: &VerificationToken,
+            _expires_at: DateTime<Utc>,
+            _event: &AuditEvent,
+        ) -> Result<(), InsertPublisherError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn find_verification(
+            &self,
+            _token: &VerificationToken,
+        ) -> Result<Option<StoredVerification>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn consume_verification(
+            &self,
+            _token: &VerificationToken,
+            _account: &Account,
+            _hash: &PasswordHash,
+            _event: &AuditEvent,
+        ) -> Result<(), ConsumeVerificationError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn record_verification_request(
+            &self,
+            _email: &EmailAddress,
+            _now: DateTime<Utc>,
+            _period_start: DateTime<Utc>,
+            _max: usize,
+        ) -> Result<RequestOutcome, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn replace_verification_token(
+            &self,
+            _id: &AccountId,
+            _token: &VerificationToken,
+            _expires_at: DateTime<Utc>,
+            _event: &AuditEvent,
+        ) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn find_publisher_profile(
+            &self,
+            id: &AccountId,
+        ) -> Result<Option<PublisherProfile>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state.profiles.iter().find(|p| p.account_id == *id).cloned())
+        }
+
+        async fn find_publisher_detail(
+            &self,
+            _id: &AccountId,
+        ) -> Result<Option<PublisherDetail>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn list_review_queue(
+            &self,
+            _status: Option<ReviewStatus>,
+            _page: Page,
+        ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn save_profile(
+            &self,
+            _profile: &PublisherProfile,
+            _event: &AuditEvent,
+            _expected_version: u64,
+        ) -> Result<(), SaveProfileError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
+        }
+
+        async fn suspend_publisher(
+            &self,
+            _profile: &PublisherProfile,
+            _event: &AuditEvent,
+            _expected_version: u64,
+        ) -> Result<Vec<NewsletterId>, SaveProfileError> {
+            Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
     }
 
@@ -1633,10 +1950,55 @@ mod tests {
             authenticated,
             AuthenticatedAccount {
                 account: account.clone(),
-                session_id
+                session_id,
+                publisher: None,
             }
         );
         assert_eq!(authenticated.actor(), Actor::Account(account.id()));
+    }
+
+    #[tokio::test]
+    async fn authenticate_loads_the_publishers_standing() {
+        let f = fixture();
+        let account = Account::restore(
+            AccountId::new(),
+            email(),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&account, Some(PASSWORD));
+        let mut profile = PublisherProfile::new(account.id(), DisplayName::new("Ada").unwrap());
+        profile.review_status = ReviewStatus::Verified;
+        f.datastore.with_profile(&profile);
+        let tokens = f.service.login(&login_request(PASSWORD)).await.unwrap();
+
+        let verified = f
+            .service
+            .authenticate(tokens.access.token.as_ref())
+            .await
+            .unwrap();
+        // The standing is read on every request, so a suspension applies to a token already
+        // issued.
+        profile.review_status = ReviewStatus::Suspended;
+        f.datastore.with_profile(&profile);
+        let suspended = f
+            .service
+            .authenticate(tokens.access.token.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            verified.publisher,
+            Some(PublisherStanding {
+                review_status: ReviewStatus::Verified
+            })
+        );
+        assert_eq!(
+            suspended.publisher,
+            Some(PublisherStanding {
+                review_status: ReviewStatus::Suspended
+            })
+        );
     }
 
     #[tokio::test]
@@ -1688,6 +2050,7 @@ mod tests {
         AuthenticatedAccount {
             account,
             session_id: SessionId::new(),
+            publisher: None,
         }
     }
 
@@ -1991,6 +2354,151 @@ mod tests {
         assert_eq!(f.datastore.audit().len(), audit);
     }
 
+    /// An Unverified Publisher Account for the invitee's address, with a Profile and a
+    /// verification link that expires at `link_expires_at`, if any.
+    fn unverified_sign_up(f: &Fixture, link_expires_at: Option<DateTime<Utc>>) -> Account {
+        let publisher = Account::unverified_publisher(invitee());
+        f.datastore.with_account(&publisher, None);
+        f.datastore.with_profile(&PublisherProfile::new(
+            publisher.id(),
+            DisplayName::new("Grace").unwrap(),
+        ));
+        if let Some(expires_at) = link_expires_at {
+            f.datastore
+                .with_verification_link(&publisher.id(), expires_at);
+        }
+        publisher
+    }
+
+    #[tokio::test]
+    async fn inviting_an_abandoned_sign_up_takes_the_account_over() {
+        // Abandoned: its only link expired, or it has none left.
+        for link in [Some(Utc::now() - TimeDelta::minutes(1)), None] {
+            let f = fixture();
+            let owner = owner_caller(&f);
+            let publisher = unverified_sign_up(&f, link);
+
+            let invited = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+            assert_eq!(invited.id(), publisher.id(), "{link:?}");
+            assert_eq!(invited.role(), Role::Admin);
+            assert_eq!(invited.status(), AccountStatus::Invited);
+            let stored = f
+                .datastore
+                .find_account(&publisher.id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored, invited);
+            assert_none!(
+                f.datastore
+                    .find_publisher_profile(&publisher.id())
+                    .await
+                    .unwrap()
+            );
+            assert!(!f.datastore.has_live_verification_link(&publisher.id()));
+            let invites = f.datastore.invites_of(&publisher.id());
+            assert_eq!(invites.len(), 1);
+            assert_eq!(f.sender.sent(), vec![(invitee(), invites[0].token.clone())]);
+            let audit = f.datastore.audit();
+            let event = audit.last().unwrap();
+            assert_eq!(event.action(), AuditAction::AccountInvited);
+            assert_eq!(event.actor(), &owner.actor());
+            assert_eq!(
+                event.details().get("took_over").map(String::as_str),
+                Some("abandoned_publisher_sign_up")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inviting_an_address_whose_sign_up_link_is_live_is_refused() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let publisher = unverified_sign_up(&f, Some(Utc::now() + TimeDelta::hours(1)));
+        let audit = f.datastore.audit().len();
+
+        let result = f.service.invite_admin(&owner, &invitee()).await;
+
+        assert_matches!(result, Err(InviteAdminError::SignUpPending));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "this address has a pending publisher sign-up; try again after its link expires"
+        );
+        let stored = f
+            .datastore
+            .find_account(&publisher.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, publisher);
+        assert_some!(
+            f.datastore
+                .find_publisher_profile(&publisher.id())
+                .await
+                .unwrap()
+        );
+        assert!(f.datastore.has_live_verification_link(&publisher.id()));
+        assert!(f.datastore.invites_of(&publisher.id()).is_empty());
+        assert!(f.sender.sent().is_empty());
+        assert_eq!(f.datastore.audit().len(), audit);
+    }
+
+    /// A resend that commits between the invite's lookup and its write leaves a live link, so
+    /// the takeover is refused rather than leaving that link on an Admin Account.
+    #[tokio::test]
+    async fn a_resend_racing_a_takeover_refuses_the_takeover() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let publisher = unverified_sign_up(&f, None);
+        f.datastore
+            .before_next_takeover_resend(&publisher.id(), Utc::now() + TimeDelta::hours(1));
+
+        let result = f.service.invite_admin(&owner, &invitee()).await;
+
+        assert_matches!(result, Err(InviteAdminError::SignUpPending));
+        let stored = f
+            .datastore
+            .find_account(&publisher.id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.role(), Role::Publisher);
+        assert!(f.sender.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inviting_a_publisher_is_refused_and_changes_nothing() {
+        // An Invite must never turn a Publisher into an Admin once their address is theirs:
+        // verified (Active) or Removed. An Unverified one is covered by the takeover tests.
+        for status in [AccountStatus::Removed, AccountStatus::Active] {
+            let f = fixture();
+            let owner = owner_caller(&f);
+            let publisher = Account::restore(AccountId::new(), invitee(), Role::Publisher, status);
+            f.datastore.with_account(&publisher, None);
+            let audit = f.datastore.audit().len();
+
+            let result = f.service.invite_admin(&owner, &invitee()).await;
+
+            assert_matches!(result, Err(InviteAdminError::IsPublisher), "{status:?}");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "this address belongs to a publisher account and cannot be invited as an admin"
+            );
+            let stored = f
+                .datastore
+                .find_account(&publisher.id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.role(), Role::Publisher, "{status:?}");
+            assert_eq!(stored.status(), status, "{status:?}");
+            assert!(f.datastore.invites_of(&publisher.id()).is_empty());
+            assert!(f.sender.sent().is_empty());
+            assert_eq!(f.datastore.audit().len(), audit, "{status:?}");
+        }
+    }
+
     #[tokio::test]
     async fn inviting_a_removed_email_reinvites_the_same_account() {
         let f = fixture();
@@ -2265,6 +2773,65 @@ mod tests {
         let last = f.datastore.audit().pop().unwrap();
         assert_eq!(last.action(), AuditAction::AccountRemoved);
         assert_eq!(last.actor(), &Actor::Account(owner.account.id()));
+    }
+
+    #[tokio::test]
+    async fn removing_a_publisher_unpublishes_their_newsletters() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let publisher = Account::restore(
+            AccountId::new(),
+            invitee(),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_account(&publisher, Some(PASSWORD));
+        let published = NewsletterId::new();
+        let draft = NewsletterId::new();
+        let someone_elses = NewsletterId::new();
+        f.datastore
+            .with_newsletter(published, publisher.id(), NewsletterStatus::Published);
+        f.datastore
+            .with_newsletter(draft, publisher.id(), NewsletterStatus::Draft);
+        f.datastore.with_newsletter(
+            someone_elses,
+            owner.account.id(),
+            NewsletterStatus::Published,
+        );
+
+        f.service
+            .remove_account(&owner, &publisher.id())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            f.datastore.newsletter_status(published),
+            NewsletterStatus::Unpublished
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(draft),
+            NewsletterStatus::Draft
+        );
+        assert_eq!(
+            f.datastore.newsletter_status(someone_elses),
+            NewsletterStatus::Published
+        );
+        let audit = f.datastore.audit();
+        let actions: Vec<_> = audit.iter().map(AuditEvent::action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                AuditAction::AccountRemoved,
+                AuditAction::NewsletterUnpublished
+            ]
+        );
+        let unpublished = &audit[1];
+        assert_eq!(unpublished.actor(), &Actor::Account(owner.account.id()));
+        assert_eq!(unpublished.resource().id(), published.as_uuid().to_string());
+        assert_eq!(
+            unpublished.details().get("reason").map(String::as_str),
+            Some("owner_removed")
+        );
     }
 
     #[tokio::test]
