@@ -9,8 +9,7 @@ use crate::domain::access::ports::access_datastore::{
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
-    AccountStatus, Country, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
-    PublisherDescription, RefreshToken, ReviewStatus, Role, VerificationToken, Website,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, Role, VerificationToken,
 };
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -23,6 +22,7 @@ use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_violation_of;
 use crate::outbound::datastore::audit;
 use crate::outbound::datastore::models::account_model::AccountRow;
+use crate::outbound::datastore::models::profile_model::{ProfileRow, profile_version};
 use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -64,111 +64,10 @@ pub struct AccessDatastore {
     client: PostgresClient,
 }
 
-/// An `accounts` row.
-struct AccountRow {
-    id: Uuid,
-    email: String,
-    role: String,
-    status: String,
-}
-
-impl TryFrom<AccountRow> for Account {
-    type Error = anyhow::Error;
-
-    fn try_from(row: AccountRow) -> Result<Self, Self::Error> {
-        let context = || format!("account {} is stored with invalid data", row.id);
-        Ok(Account::restore(
-            AccountId::from(row.id),
-            EmailAddress::new(&row.email).with_context(context)?,
-            Role::try_from(row.role.as_str()).with_context(context)?,
-            AccountStatus::try_from(row.status.as_str()).with_context(context)?,
-        ))
-    }
-}
-
-/// A `publisher_profiles` row.
-struct ProfileRow {
-    account_id: Uuid,
-    display_name: String,
-    legal_name: Option<String>,
-    organisation: Option<String>,
-    website: Option<String>,
-    description: Option<String>,
-    country: Option<String>,
-    review_status: String,
-    status_before_suspend: Option<String>,
-    re_review_pending: bool,
-    review_requested_at: Option<DateTime<Utc>>,
-    version: i64,
-}
-
-impl TryFrom<ProfileRow> for PublisherProfile {
-    type Error = anyhow::Error;
-
-    fn try_from(row: ProfileRow) -> Result<Self, Self::Error> {
-        let context = || {
-            format!(
-                "the profile of account {} is stored with invalid data",
-                row.account_id
-            )
-        };
-        Ok(PublisherProfile {
-            account_id: AccountId::from(row.account_id),
-            display_name: DisplayName::new(&row.display_name).with_context(context)?,
-            legal_name: row
-                .legal_name
-                .as_deref()
-                .map(LegalName::new)
-                .transpose()
-                .with_context(context)?,
-            organisation: row
-                .organisation
-                .as_deref()
-                .map(Organisation::new)
-                .transpose()
-                .with_context(context)?,
-            website: row
-                .website
-                .as_deref()
-                .map(Website::new)
-                .transpose()
-                .with_context(context)?,
-            description: row
-                .description
-                .as_deref()
-                .map(PublisherDescription::new)
-                .transpose()
-                .with_context(context)?,
-            country: row
-                .country
-                .as_deref()
-                .map(Country::new)
-                .transpose()
-                .with_context(context)?,
-            review_status: ReviewStatus::try_from(row.review_status.as_str())
-                .with_context(context)?,
-            status_before_suspend: row
-                .status_before_suspend
-                .as_deref()
-                .map(ReviewStatus::try_from)
-                .transpose()
-                .with_context(context)?,
-            re_review_pending: row.re_review_pending,
-            review_requested_at: row.review_requested_at,
-            version: profile_version(row.version).with_context(context)?,
-        })
-    }
-}
-
 /// A Profile's version as stored. The column is a `bigint` with a check that it is not
 /// negative.
 fn stored_version(version: u64) -> Result<i64, anyhow::Error> {
     i64::try_from(version).with_context(|| format!("profile version {version} is too large"))
-}
-
-/// A Profile's version as read from storage.
-fn profile_version(stored: i64) -> Result<u64, anyhow::Error> {
-    u64::try_from(stored).with_context(|| format!("profile version {stored} is negative"))
 }
 
 impl AccessDatastore {
@@ -576,7 +475,7 @@ impl AccessDatastore {
             r#"INSERT INTO verification_tokens (id, token_hash, account_id, expires_at)
             VALUES ($1, $2, $3, $4)"#,
             Uuid::new_v4(),
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             id.as_uuid(),
             expires_at,
         )
@@ -696,7 +595,7 @@ impl AccessDatastorePort for AccessDatastore {
         //     })
         // }).await?;
 
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
 
         Self::insert_account(&mut tx, account).await.map_err(|e| {
@@ -872,7 +771,7 @@ impl AccessDatastorePort for AccessDatastore {
             VALUES ($1, $2, $3, $4, $5)"#,
             InviteId::new().as_uuid(),
             id.as_uuid(),
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             invited_by.as_uuid(),
             expires_at,
         )
@@ -1335,7 +1234,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), InsertPublisherError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // The event's Actor is the new Account, which its foreign key needs stored first. The
         // transaction is tagged before that write, so its Change Record names the Actor too.
@@ -1373,7 +1272,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM verification_tokens t
             JOIN accounts a ON a.id = t.account_id
             WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.replaced_at IS NULL"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
         )
         .fetch_optional(self.client.pool())
         .await
@@ -1406,7 +1305,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), ConsumeVerificationError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
 
         // Guarded on the stored status: a concurrent use of the token that verified the Account
@@ -1436,7 +1335,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM verification_tokens
             WHERE token_hash = $1 AND account_id = $2
             FOR UPDATE"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             account.id().as_uuid(),
         )
         .fetch_optional(&mut *tx)
@@ -1469,22 +1368,6 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(())
     }
 
-    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
-    async fn delete_verification_requests_before(
-        &self,
-        before: DateTime<Utc>,
-    ) -> Result<u64, anyhow::Error> {
-        let deleted = sqlx::query!(
-            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
-            before,
-        )
-        .execute(self.client.pool())
-        .await
-        .context("failed to delete old verification requests")?
-        .rows_affected();
-        Ok(deleted)
-    }
-
     #[tracing::instrument(name = "Record a verification request in the database", skip_all)]
     async fn record_verification_request(
         &self,
@@ -1494,7 +1377,7 @@ impl AccessDatastorePort for AccessDatastore {
         max: usize,
     ) -> Result<RequestOutcome, anyhow::Error> {
         let max = i64::try_from(max).context("the verification request limit is too large")?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Requests for one address run one at a time, whether or not it has any rows yet, so
         // the count below cannot miss a concurrent request's insert. The lock ends with the
@@ -1548,6 +1431,22 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(RequestOutcome::Allowed)
     }
 
+    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
+    async fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, anyhow::Error> {
+        let deleted = sqlx::query!(
+            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
+            before,
+        )
+        .execute(self.client.pool())
+        .await
+        .context("failed to delete old verification requests")?
+        .rows_affected();
+        Ok(deleted)
+    }
+
     #[tracing::instrument(
         name = "Replace a verification token in the database",
         skip_all,
@@ -1560,7 +1459,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Waits for, and is waited for by, a verification of the Account.
         let stored = Self::lock_account(&mut tx, id).await?;
@@ -1745,7 +1644,7 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
         expected_version: u64,
     ) -> Result<(), SaveProfileError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::lock_profile_at(&mut tx, profile, expected_version).await?;
         Self::update_profile(&mut tx, profile).await?;
@@ -1766,7 +1665,7 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
         expected_version: u64,
     ) -> Result<Vec<NewsletterId>, SaveProfileError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::lock_profile_at(&mut tx, profile, expected_version).await?;
         Self::update_profile(&mut tx, profile).await?;
