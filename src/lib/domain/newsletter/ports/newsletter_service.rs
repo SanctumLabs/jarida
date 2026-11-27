@@ -4,7 +4,8 @@ use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
-    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UnpublishError, UpdateNewsletter,
+    UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
 use crate::domain::newsletter::values::image_content_type::ImageContentType;
@@ -17,8 +18,13 @@ use crate::domain::newsletter::values::restore_window::RestoreWindow;
 /// External modules must conform to this contract – the domain is not concerned with the
 /// implementation details or underlying technology of any external code.
 ///
-/// Operations that take an [AuthenticatedAccount] are for Accounts that may manage Newsletters:
-/// for any other, they fail with `Forbidden` before anything is read or written.
+/// Operations that take an [AuthenticatedAccount] follow the rules in
+/// [permission](crate::domain::newsletter::permission):
+///
+/// - A Newsletter the caller may not manage is `NotFound`, exactly as one that does not exist,
+///   in every operation; listing leaves it out.
+/// - A write the caller may not make to a Newsletter they may manage is `Forbidden`, before
+///   anything is written. So is creating one, for a caller who may not write.
 pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
     /// Create a Draft Newsletter, with a Slug made from its Newsletter Name.
     ///
@@ -47,17 +53,36 @@ pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
         req: UpdateNewsletter,
     ) -> impl Future<Output = Result<Newsletter, UpdateNewsletterError>> + Send;
 
-    /// Make a Draft Newsletter Published. Publishing a Published Newsletter changes nothing.
+    /// Make a Draft Newsletter Published, or republish an Unpublished one. Publishing a Published
+    /// Newsletter changes nothing.
     ///
     /// # Errors
     ///
     /// - [PublishNewsletterError::NotFound] if there is no such Newsletter.
+    /// - [PublishNewsletterError::Forbidden] if the caller may not publish, including when their
+    ///   standing changed after they were authenticated.
     /// - [PublishNewsletterError::Deleted] if the Newsletter is Deleted.
     fn publish(
         &self,
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> impl Future<Output = Result<Newsletter, PublishNewsletterError>> + Send;
+
+    /// Take a Published Newsletter down: it is hidden from the public and open to no new
+    /// Subscribes, and its Subscriptions are kept. Unpublishing an Unpublished Newsletter changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// - [UnpublishError::NotFound] if there is no such Newsletter.
+    /// - [UnpublishError::Forbidden] if the caller may not unpublish, including when their
+    ///   standing changed after they were authenticated.
+    /// - [UnpublishError::NotPublished] if it is a Draft or Deleted.
+    fn unpublish(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> impl Future<Output = Result<Newsletter, UnpublishError>> + Send;
 
     /// Delete a Newsletter, starting its Restore Window.
     ///
@@ -71,12 +96,14 @@ pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
         id: &NewsletterId,
     ) -> impl Future<Output = Result<Newsletter, DeleteNewsletterError>> + Send;
 
-    /// Restore a Deleted Newsletter within its Restore Window, to Published if it had been
-    /// Published and to Draft if not.
+    /// Restore a Deleted Newsletter within its Restore Window, to the status it had when it was
+    /// Deleted.
     ///
     /// # Errors
     ///
     /// - [RestoreNewsletterError::NotFound] if there is no such Newsletter.
+    /// - [RestoreNewsletterError::Forbidden] if the caller may not write, or it would return to
+    ///   Published and the caller may not publish.
     /// - [RestoreNewsletterError::NotDeleted] if it is not Deleted.
     /// - [RestoreNewsletterError::PermanentlyDeleted] if its Restore Window has passed.
     fn restore(
@@ -140,7 +167,8 @@ pub trait NewsletterServicePort: Send + Sync + Clone + 'static {
     /// The public URL of an image.
     fn image_url(&self, key: &ObjectKey) -> String;
 
-    /// Every Newsletter that is not purged, in any status, newest first. A Deleted Newsletter
+    /// Every Newsletter the caller may manage that is not purged, in any status, newest first:
+    /// all of them for staff, and their own for a Publisher. A Deleted Newsletter
     /// whose Restore Window has passed is Permanently Deleted but is listed until something purges
     /// it, so a caller checks [Newsletter::is_permanently_deleted].
     fn list_for_admins(

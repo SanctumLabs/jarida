@@ -3,14 +3,22 @@ Module `newsletter_service` provides the canonical implementation of the [Newsle
 port. All newsletter-lifecycle logic is defined here.
 */
 
-use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
+use crate::domain::access::ports::dto::authenticated_account::{
+    AuthenticatedAccount, PublisherStanding,
+};
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
-use crate::domain::newsletter::entities::newsletter::{Newsletter, Publication, RestoreRefused};
+use crate::domain::newsletter::entities::newsletter::{
+    Newsletter, Publication, RestoreRefused, Unpublish, UnpublishRefused,
+};
+use crate::domain::newsletter::permission::{
+    may_manage, may_publish, may_unpublish, may_upload_images, may_write,
+};
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
-    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UnpublishError, UpdateNewsletter,
+    UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
@@ -28,6 +36,7 @@ use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::newsletter::values::slug::Slug;
 use chrono::{DateTime, Utc};
+use std::num::NonZeroUsize;
 
 /// How many times a change is attempted when a concurrent write changes the Newsletter between
 /// reading it and storing the change.
@@ -44,6 +53,8 @@ where
     datastore: D,
     images: I,
     restore_window: RestoreWindow,
+    /// How many Newsletters an unreviewed Publisher may own.
+    max_unreviewed_newsletters: NonZeroUsize,
 }
 
 impl<D, I> NewsletterService<D, I>
@@ -51,11 +62,19 @@ where
     D: NewsletterDatastorePort,
     I: NewsletterImagesPort,
 {
-    pub fn new(datastore: D, images: I, restore_window: RestoreWindow) -> Self {
+    /// A service whose unreviewed Publishers may own at most `max_unreviewed_newsletters`
+    /// Newsletters that are not Permanently Deleted.
+    pub fn new(
+        datastore: D,
+        images: I,
+        restore_window: RestoreWindow,
+        max_unreviewed_newsletters: NonZeroUsize,
+    ) -> Self {
         Self {
             datastore,
             images,
             restore_window,
+            max_unreviewed_newsletters,
         }
     }
 
@@ -75,10 +94,31 @@ where
     fn purgeable_before(&self, now: &DateTime<Utc>) -> DateTime<Utc> {
         self.restore_window.purgeable_before(now)
     }
+
+    /// The Newsletter, if it exists and `caller` may manage it. One they may not manage is, to
+    /// them, not there.
+    async fn find_managed(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Option<Newsletter>, anyhow::Error> {
+        Ok(self
+            .datastore
+            .find(id)
+            .await?
+            .filter(|newsletter| may_manage(caller, newsletter)))
+    }
 }
 
-fn may_manage_newsletters(caller: &AuthenticatedAccount) -> bool {
-    caller.account.role().can_manage_newsletters()
+/// The standing the datastore re-checks under lock when `caller` creates a Newsletter, makes one
+/// live, takes it down, edits, deletes or restores it, or changes its images. Staff have none to
+/// check.
+fn expected_standing(caller: &AuthenticatedAccount) -> Option<&PublisherStanding> {
+    if caller.account.role().is_staff() {
+        None
+    } else {
+        caller.publisher.as_ref()
+    }
 }
 
 fn event(
@@ -135,21 +175,34 @@ where
         caller: &AuthenticatedAccount,
         req: CreateNewsletter,
     ) -> Result<Newsletter, CreateNewsletterError> {
-        if !may_manage_newsletters(caller) {
+        if !may_write(caller) {
             return Err(CreateNewsletterError::Forbidden);
         }
         let slug = Slug::from_name(&req.name);
         let draft = Newsletter::draft(req.name, slug, req.description, caller.account.id());
         let audit = event(caller, AuditAction::NewsletterCreated, &draft);
         let purgeable_before = self.purgeable_before(&Utc::now());
+        // An unreviewed Publisher could otherwise reserve any number of the service-wide names.
+        let standing = expected_standing(caller);
+        let max_owned = standing
+            .filter(|standing| !standing.review_status.is_reviewed())
+            .map(|_| self.max_unreviewed_newsletters);
         // The datastore picks the Slug, suffixing it when the plain one is taken.
         let slug = match self
             .datastore
-            .insert(&draft, purgeable_before, &audit)
+            .insert(&draft, purgeable_before, standing, max_owned, &audit)
             .await
         {
             Ok(slug) => slug,
             Err(SaveNewsletterError::NameTaken) => return Err(CreateNewsletterError::NameTaken),
+            Err(SaveNewsletterError::LimitReached) => {
+                return Err(CreateNewsletterError::LimitReached);
+            }
+            // A suspension the caller did not see. A retry would find the same stored standing.
+            Err(SaveNewsletterError::StandingChanged) => {
+                tracing::debug!("the publisher's standing changed while creating");
+                return Err(CreateNewsletterError::Forbidden);
+            }
             Err(SaveNewsletterError::Unknown(e)) => return Err(e.into()),
         };
         Ok(Newsletter::restore_from_storage(
@@ -158,7 +211,9 @@ where
             slug,
             draft.description().clone(),
             *draft.created_by(),
+            *draft.owner_id(),
             draft.status(),
+            draft.status_before_delete(),
             draft.published().copied(),
             draft.deleted().copied(),
             draft.icon().cloned(),
@@ -173,15 +228,16 @@ where
         id: &NewsletterId,
         req: UpdateNewsletter,
     ) -> Result<Newsletter, UpdateNewsletterError> {
-        if !may_manage_newsletters(caller) {
-            return Err(UpdateNewsletterError::Forbidden);
-        }
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
-                .datastore
-                .find(id)
+                .find_managed(caller, id)
                 .await?
                 .ok_or(UpdateNewsletterError::NotFound)?;
+            if !may_write(caller) {
+                return Err(UpdateNewsletterError::Forbidden);
+            }
             let read_status = newsletter.status();
             // A Deleted Newsletter is refused even when the request would change nothing.
             if read_status == NewsletterStatus::Deleted {
@@ -219,18 +275,32 @@ where
             let purgeable_before = self.purgeable_before(&Utc::now());
             match self
                 .datastore
-                .update(&newsletter, read_status, purgeable_before, &audit)
+                .update(
+                    &newsletter,
+                    read_status,
+                    expected_standing(caller),
+                    purgeable_before,
+                    &audit,
+                )
                 .await
             {
                 Ok(()) => return Ok(newsletter),
                 Err(UpdateNewsletterStoreError::NameTaken) => {
                     return Err(UpdateNewsletterError::NameTaken);
                 }
+                Err(UpdateNewsletterStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while updating");
+                }
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while updating; looking again");
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(UpdateNewsletterError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -241,30 +311,35 @@ where
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, PublishNewsletterError> {
-        if !may_manage_newsletters(caller) {
-            return Err(PublishNewsletterError::Forbidden);
-        }
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
-                .datastore
-                .find(id)
+                .find_managed(caller, id)
                 .await?
                 .ok_or(PublishNewsletterError::NotFound)?;
+            if !may_publish(caller) {
+                return Err(PublishNewsletterError::Forbidden);
+            }
             let read_status = newsletter.status();
             let now = Utc::now();
-            match newsletter
+            let republish = match newsletter
                 .publish(caller.account.id(), now)
                 .map_err(|_| PublishNewsletterError::Deleted)?
             {
                 Publication::AlreadyPublished => return Ok(newsletter),
-                Publication::Published => {}
+                Publication::Published { republish } => republish,
+            };
+            let mut audit = event(caller, AuditAction::NewsletterPublished, &newsletter);
+            if republish {
+                audit = audit.with_detail("republish", "true");
             }
-            let audit = event(caller, AuditAction::NewsletterPublished, &newsletter);
             match self
                 .datastore
                 .update(
                     &newsletter,
                     read_status,
+                    expected_standing(caller),
                     self.purgeable_before(&now),
                     &audit,
                 )
@@ -272,13 +347,83 @@ where
             {
                 Ok(()) => return Ok(newsletter),
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while publishing; looking again");
+                }
+                Err(UpdateNewsletterStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while publishing");
                 }
                 Err(UpdateNewsletterStoreError::NameTaken) => {
                     return Err(anyhow::anyhow!("publishing a newsletter claimed its name").into());
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(PublishNewsletterError::Forbidden);
+        }
+        Err(changed_concurrently().into())
+    }
+
+    #[tracing::instrument(name = "Unpublish newsletter", skip_all)]
+    async fn unpublish(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, UnpublishError> {
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
+        for _ in 0..ATTEMPTS {
+            let mut newsletter = self
+                .find_managed(caller, id)
+                .await?
+                .ok_or(UnpublishError::NotFound)?;
+            // Every Publisher but a Suspended one may take their Newsletter down, Verified or
+            // not.
+            if !may_unpublish(caller) {
+                return Err(UnpublishError::Forbidden);
+            }
+            let read_status = newsletter.status();
+            match newsletter.unpublish().map_err(|refused| match refused {
+                UnpublishRefused::NotPublished | UnpublishRefused::Deleted => {
+                    UnpublishError::NotPublished
+                }
+            })? {
+                Unpublish::AlreadyUnpublished => return Ok(newsletter),
+                Unpublish::Done => {}
+            }
+            let audit = event(caller, AuditAction::NewsletterUnpublished, &newsletter);
+            match self
+                .datastore
+                .update(
+                    &newsletter,
+                    read_status,
+                    expected_standing(caller),
+                    self.purgeable_before(&Utc::now()),
+                    &audit,
+                )
+                .await
+            {
+                Ok(()) => return Ok(newsletter),
+                Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
+                    tracing::debug!("the newsletter changed while unpublishing; looking again");
+                }
+                Err(UpdateNewsletterStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while unpublishing");
+                }
+                Err(UpdateNewsletterStoreError::NameTaken) => {
+                    return Err(
+                        anyhow::anyhow!("unpublishing a newsletter claimed its name").into(),
+                    );
+                }
+                Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        if standing_changed {
+            return Err(UnpublishError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -289,15 +434,16 @@ where
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, DeleteNewsletterError> {
-        if !may_manage_newsletters(caller) {
-            return Err(DeleteNewsletterError::Forbidden);
-        }
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
-                .datastore
-                .find(id)
+                .find_managed(caller, id)
                 .await?
                 .ok_or(DeleteNewsletterError::NotFound)?;
+            if !may_write(caller) {
+                return Err(DeleteNewsletterError::Forbidden);
+            }
             let read_status = newsletter.status();
             let now = Utc::now();
             newsletter
@@ -309,6 +455,7 @@ where
                 .update(
                     &newsletter,
                     read_status,
+                    expected_standing(caller),
                     self.purgeable_before(&now),
                     &audit,
                 )
@@ -316,13 +463,21 @@ where
             {
                 Ok(()) => return Ok(newsletter),
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while deleting; looking again");
+                }
+                Err(UpdateNewsletterStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while deleting");
                 }
                 Err(UpdateNewsletterStoreError::NameTaken) => {
                     return Err(anyhow::anyhow!("deleting a newsletter claimed its name").into());
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(DeleteNewsletterError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -333,20 +488,31 @@ where
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, RestoreNewsletterError> {
-        if !may_manage_newsletters(caller) {
-            return Err(RestoreNewsletterError::Forbidden);
-        }
+        let staff = caller.account.role().is_staff();
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
+        // Whether the last attempt would have made the Newsletter live again.
+        let mut went_live = false;
         for _ in 0..ATTEMPTS {
             let Some(mut newsletter) = self.datastore.find(id).await? else {
                 // Reads hide a purged Newsletter, but it was Permanently Deleted, not never there.
-                return Err(if self.datastore.was_purged(id).await? {
+                // Its row no longer says whose it was, so only staff, who may manage every
+                // Newsletter, are told.
+                return Err(if staff && self.datastore.was_purged(id).await? {
                     RestoreNewsletterError::PermanentlyDeleted
                 } else {
                     RestoreNewsletterError::NotFound
                 });
             };
+            if !may_manage(caller, &newsletter) {
+                return Err(RestoreNewsletterError::NotFound);
+            }
+            if !may_write(caller) {
+                return Err(RestoreNewsletterError::Forbidden);
+            }
             let read_status = newsletter.status();
             let now = Utc::now();
+            let target = newsletter.restores_to();
             newsletter
                 .restore(now, &self.restore_window)
                 .map_err(|refused| match refused {
@@ -355,12 +521,21 @@ where
                         RestoreNewsletterError::PermanentlyDeleted
                     }
                 })?;
+            // Bringing back a Newsletter that was live publishes it again.
+            let goes_live = target == NewsletterStatus::Published;
+            if goes_live && !may_publish(caller) {
+                return Err(RestoreNewsletterError::NotVerified);
+            }
+            went_live = goes_live;
             let audit = event(caller, AuditAction::NewsletterRestored, &newsletter);
             match self
                 .datastore
                 .update(
                     &newsletter,
                     read_status,
+                    // Every Restore is a write, so a suspension the caller did not see refuses
+                    // it, whatever status it restores to.
+                    expected_standing(caller),
                     self.purgeable_before(&now),
                     &audit,
                 )
@@ -368,7 +543,12 @@ where
             {
                 Ok(()) => return Ok(newsletter),
                 Err(UpdateNewsletterStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while restoring; looking again");
+                }
+                Err(UpdateNewsletterStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while restoring");
                 }
                 // Its name is held by its own Deleted self until the window closes, so no other
                 // Newsletter can have taken it.
@@ -379,6 +559,15 @@ where
                 }
                 Err(UpdateNewsletterStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        // A restore that goes live needed the right to Publish, so a change took that away; any
+        // other restore needed only the right to write, so a change took that away.
+        if standing_changed {
+            return Err(if went_live {
+                RestoreNewsletterError::NotVerified
+            } else {
+                RestoreNewsletterError::Forbidden
+            });
         }
         Err(changed_concurrently().into())
     }
@@ -392,14 +581,16 @@ where
         content_type: ImageContentType,
         size_bytes: u64,
     ) -> Result<ImageUpload, ImageUploadError> {
-        if !may_manage_newsletters(caller) {
-            return Err(ImageUploadError::Forbidden);
-        }
         let mut newsletter = self
-            .datastore
-            .find(id)
+            .find_managed(caller, id)
             .await?
             .ok_or(ImageUploadError::NotFound)?;
+        if !may_write(caller) {
+            return Err(ImageUploadError::Forbidden);
+        }
+        if !may_upload_images(caller) {
+            return Err(ImageUploadError::NotReviewed);
+        }
         // A Deleted Newsletter takes no images; the check is the entity's.
         newsletter
             .set_image(kind, None)
@@ -422,10 +613,23 @@ where
         // refusal here (the Newsletter was Deleted since it was read) discards the issued URL
         // unseen. Issuing is local signing; the object is not written until the caller PUTs.
         self.datastore
-            .start_image_upload(id, kind, &upload.object_key, upload.expires_at, &audit)
+            .start_image_upload(
+                &newsletter,
+                kind,
+                &upload.object_key,
+                upload.expires_at,
+                expected_standing(caller),
+                &audit,
+            )
             .await
             .map_err(|e| match e {
                 StartImageUploadStoreError::Deleted => ImageUploadError::Deleted,
+                // A suspension the caller did not see. Nothing was stored, and a retry would
+                // find the same stored standing, so the upload is refused at once.
+                StartImageUploadStoreError::StandingChanged => {
+                    tracing::debug!("the publisher's standing changed while starting an upload");
+                    ImageUploadError::Forbidden
+                }
                 StartImageUploadStoreError::Unknown(e) => e.into(),
             })?;
         Ok(upload)
@@ -439,17 +643,21 @@ where
         kind: ImageKind,
         key: ObjectKey,
     ) -> Result<Newsletter, ConfirmImageError> {
-        if !may_manage_newsletters(caller) {
-            return Err(ConfirmImageError::Forbidden);
-        }
         // What the uploaded object turned out to be, looked at once however often we retry.
         let mut inspected = None;
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
-                .datastore
-                .find(id)
+                .find_managed(caller, id)
                 .await?
                 .ok_or(ConfirmImageError::NotFound)?;
+            if !may_write(caller) {
+                return Err(ConfirmImageError::Forbidden);
+            }
+            if !may_upload_images(caller) {
+                return Err(ConfirmImageError::NotReviewed);
+            }
             // Fail on a Deleted Newsletter before looking at, let alone deleting, anything.
             newsletter
                 .set_image(kind, None)
@@ -499,7 +707,15 @@ where
             );
             match self
                 .datastore
-                .confirm_image(&newsletter, kind, &key, size_bytes, content_type, &audit)
+                .confirm_image(
+                    &newsletter,
+                    kind,
+                    &key,
+                    size_bytes,
+                    content_type,
+                    expected_standing(caller),
+                    &audit,
+                )
                 .await
             {
                 Ok(replaced) => {
@@ -512,10 +728,18 @@ where
                     return Err(ConfirmImageError::NotPending);
                 }
                 Err(ConfirmImageStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while confirming; looking again");
+                }
+                Err(ConfirmImageStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while confirming");
                 }
                 Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(ConfirmImageError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -527,15 +751,16 @@ where
         id: &NewsletterId,
         kind: ImageKind,
     ) -> Result<Newsletter, RemoveImageError> {
-        if !may_manage_newsletters(caller) {
-            return Err(RemoveImageError::Forbidden);
-        }
+        // Whether the last attempt found the caller's standing changed under lock.
+        let mut standing_changed = false;
         for _ in 0..ATTEMPTS {
             let mut newsletter = self
-                .datastore
-                .find(id)
+                .find_managed(caller, id)
                 .await?
                 .ok_or(RemoveImageError::NotFound)?;
+            if !may_write(caller) {
+                return Err(RemoveImageError::Forbidden);
+            }
             let had = newsletter
                 .set_image(kind, None)
                 .map_err(|_| RemoveImageError::Deleted)?;
@@ -548,7 +773,11 @@ where
                 &newsletter,
                 kind,
             );
-            match self.datastore.remove_image(&newsletter, kind, &audit).await {
+            match self
+                .datastore
+                .remove_image(&newsletter, kind, expected_standing(caller), &audit)
+                .await
+            {
                 Ok(removed) => {
                     if let Some(removed) = removed {
                         self.discard(&removed).await;
@@ -556,13 +785,21 @@ where
                     return Ok(newsletter);
                 }
                 Err(ConfirmImageStoreError::StatusChanged) => {
+                    standing_changed = false;
                     tracing::debug!("the newsletter changed while removing; looking again");
+                }
+                Err(ConfirmImageStoreError::StandingChanged) => {
+                    standing_changed = true;
+                    tracing::debug!("the publisher's standing changed while removing");
                 }
                 Err(ConfirmImageStoreError::NotPending) => {
                     return Err(anyhow::anyhow!("removing an image found a pending upload").into());
                 }
                 Err(ConfirmImageStoreError::Unknown(e)) => return Err(e.into()),
             }
+        }
+        if standing_changed {
+            return Err(RemoveImageError::Forbidden);
         }
         Err(changed_concurrently().into())
     }
@@ -576,10 +813,15 @@ where
         &self,
         caller: &AuthenticatedAccount,
     ) -> Result<Vec<Newsletter>, ListNewslettersError> {
-        if !may_manage_newsletters(caller) {
-            return Err(ListNewslettersError::Forbidden);
-        }
-        Ok(self.datastore.list_for_admins().await?)
+        // Staff manage every Newsletter; a Publisher only their own.
+        let owner = (!caller.account.role().is_staff()).then(|| caller.account.id());
+        Ok(self
+            .datastore
+            .list_for_admins(owner.as_ref())
+            .await?
+            .into_iter()
+            .filter(|newsletter| may_manage(caller, newsletter))
+            .collect())
     }
 
     #[tracing::instrument(name = "Get newsletter for admins", skip_all)]
@@ -588,11 +830,7 @@ where
         caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, GetNewsletterError> {
-        if !may_manage_newsletters(caller) {
-            return Err(GetNewsletterError::Forbidden);
-        }
-        self.datastore
-            .find(id)
+        self.find_managed(caller, id)
             .await?
             .ok_or(GetNewsletterError::NotFound)
     }
@@ -621,15 +859,17 @@ mod tests {
     use super::NewsletterService;
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::SessionId;
-    use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
-    use crate::domain::access::values::{AccountStatus, Role};
+    use crate::domain::access::ports::dto::authenticated_account::{
+        AuthenticatedAccount, PublisherStanding,
+    };
+    use crate::domain::access::values::{AccountStatus, ReviewStatus, Role};
     use crate::domain::audit::{AuditAction, AuditEvent, Resource};
     use crate::domain::newsletter::entities::id::NewsletterId;
     use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
     use crate::domain::newsletter::ports::dto::newsletter::{
         ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
         GetNewsletterError, ImageUploadError, Page, PublishNewsletterError, RemoveImageError,
-        RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+        RestoreNewsletterError, UnpublishError, UpdateNewsletter, UpdateNewsletterError,
     };
     use crate::domain::newsletter::ports::newsletter_datastore::{
         ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
@@ -653,6 +893,7 @@ mod tests {
     use chrono::{DateTime, TimeDelta, Utc};
     use claims::{assert_matches, assert_none};
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
@@ -683,6 +924,9 @@ mod tests {
         audit: Vec<AuditEvent>,
         /// A competing write that lands just before the next write checks the stored Newsletter.
         before_next_update: Option<Newsletter>,
+        /// The stored Review Status of each Publisher's Profile, which `update` re-checks a
+        /// caller's [PublisherStanding] against. A Publisher with no entry has no Profile.
+        standings: HashMap<AccountId, ReviewStatus>,
     }
 
     /// In-memory adapter for [NewsletterDatastorePort]: everything behind one lock, so each
@@ -698,6 +942,15 @@ mod tests {
                 newsletter,
                 purged: false,
             });
+        }
+
+        /// Store the Review Status of `publisher`'s Profile.
+        fn with_standing(&self, publisher: AccountId, review_status: ReviewStatus) {
+            self.state
+                .lock()
+                .unwrap()
+                .standings
+                .insert(publisher, review_status);
         }
 
         /// Commit `newsletter` as a competing write just before the next `update`.
@@ -750,6 +1003,18 @@ mod tests {
                     .expect("the competing write is for a stored newsletter");
                 slot.newsletter = competing;
             }
+        }
+
+        /// Whether the Owner's stored Profile still has the standing the caller acted on, when
+        /// one is expected.
+        fn standing_holds(
+            &self,
+            newsletter: &Newsletter,
+            expected_standing: Option<&PublisherStanding>,
+        ) -> bool {
+            expected_standing.is_none_or(|expected| {
+                self.standings.get(newsletter.owner_id()) == Some(&expected.review_status)
+            })
         }
 
         fn stored_is_deleted(&self, id: &NewsletterId) -> bool {
@@ -842,9 +1107,26 @@ mod tests {
             &self,
             newsletter: &Newsletter,
             purgeable_before: DateTime<Utc>,
+            expected_standing: Option<&PublisherStanding>,
+            max_owned: Option<NonZeroUsize>,
             event: &AuditEvent,
         ) -> Result<Slug, SaveNewsletterError> {
             let mut state = self.state.lock().unwrap();
+            // The Owner's Profile is checked first, as the real datastore locks it first.
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(SaveNewsletterError::StandingChanged);
+            }
+            if let Some(max) = max_owned.filter(|_| expected_standing.is_some()) {
+                let owned = state
+                    .live()
+                    .filter(|n| {
+                        n.owner_id() == newsletter.owner_id() && !is_purgeable(n, purgeable_before)
+                    })
+                    .count();
+                if owned >= max.get() {
+                    return Err(SaveNewsletterError::LimitReached);
+                }
+            }
             if state.name_taken(newsletter.id(), newsletter.name(), purgeable_before) {
                 return Err(SaveNewsletterError::NameTaken);
             }
@@ -869,7 +1151,9 @@ mod tests {
                 slug.clone(),
                 newsletter.description().clone(),
                 *newsletter.created_by(),
+                *newsletter.owner_id(),
                 newsletter.status(),
+                newsletter.status_before_delete(),
                 newsletter.published().copied(),
                 newsletter.deleted().copied(),
                 newsletter.icon().cloned(),
@@ -887,11 +1171,16 @@ mod tests {
             &self,
             newsletter: &Newsletter,
             read_status: NewsletterStatus,
+            expected_standing: Option<&PublisherStanding>,
             purgeable_before: DateTime<Utc>,
             event: &AuditEvent,
         ) -> Result<(), UpdateNewsletterStoreError> {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            // The Owner's Profile is checked first, as the real datastore locks it first.
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(UpdateNewsletterStoreError::StandingChanged);
+            }
             let stored_status = state
                 .live()
                 .find(|n| n.id() == newsletter.id())
@@ -927,14 +1216,19 @@ mod tests {
 
         async fn start_image_upload(
             &self,
-            id: &NewsletterId,
+            newsletter: &Newsletter,
             kind: ImageKind,
             key: &ObjectKey,
             expires_at: DateTime<Utc>,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<(), StartImageUploadStoreError> {
+            let id = newsletter.id();
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(StartImageUploadStoreError::StandingChanged);
+            }
             if state.stored_is_deleted(id) {
                 return Err(StartImageUploadStoreError::Deleted);
             }
@@ -955,10 +1249,14 @@ mod tests {
             key: &ObjectKey,
             _size_bytes: u64,
             _content_type: ImageContentType,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(ConfirmImageStoreError::StandingChanged);
+            }
             let pending = state.images.iter().any(|i| {
                 &i.newsletter == newsletter.id()
                     && i.kind == kind
@@ -980,10 +1278,14 @@ mod tests {
             &self,
             newsletter: &Newsletter,
             kind: ImageKind,
+            expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
             let mut state = self.state.lock().unwrap();
             state.apply_competing_write();
+            if !state.standing_holds(newsletter, expected_standing) {
+                return Err(ConfirmImageStoreError::StandingChanged);
+            }
             if state.stored_is_deleted(newsletter.id()) {
                 return Err(ConfirmImageStoreError::StatusChanged);
             }
@@ -1007,9 +1309,16 @@ mod tests {
                 .collect())
         }
 
-        async fn list_for_admins(&self) -> Result<Vec<Newsletter>, anyhow::Error> {
+        async fn list_for_admins(
+            &self,
+            owner: Option<&AccountId>,
+        ) -> Result<Vec<Newsletter>, anyhow::Error> {
             let state = self.state.lock().unwrap();
-            let mut all: Vec<Newsletter> = state.live().cloned().collect();
+            let mut all: Vec<Newsletter> = state
+                .live()
+                .filter(|n| owner.is_none_or(|owner| n.owner_id() == owner))
+                .cloned()
+                .collect();
             all.reverse();
             Ok(all)
         }
@@ -1171,14 +1480,56 @@ mod tests {
             AccountStatus::Active,
         );
         Fixture {
-            service: NewsletterService::new(datastore.clone(), images.clone(), window),
+            service: NewsletterService::new(
+                datastore.clone(),
+                images.clone(),
+                window,
+                NonZeroUsize::new(3).unwrap(),
+            ),
             datastore,
             images,
             admin: AuthenticatedAccount {
                 account,
                 session_id: SessionId::new(),
+                publisher: None,
             },
         }
+    }
+
+    /// A new Publisher whose Profile is stored with `review_status`, authenticated with that
+    /// standing.
+    fn publisher(f: &Fixture, review_status: ReviewStatus) -> AuthenticatedAccount {
+        let account = Account::restore(
+            AccountId::new(),
+            EmailAddress::new("publisher@example.com").unwrap(),
+            Role::Publisher,
+            AccountStatus::Active,
+        );
+        f.datastore.with_standing(account.id(), review_status);
+        AuthenticatedAccount {
+            account,
+            session_id: SessionId::new(),
+            publisher: Some(PublisherStanding { review_status }),
+        }
+    }
+
+    /// The same Publisher after their Review Status became `review_status`, as both the Profile
+    /// and the next authentication see it.
+    fn now_standing(
+        f: &Fixture,
+        caller: &AuthenticatedAccount,
+        review_status: ReviewStatus,
+    ) -> AuthenticatedAccount {
+        f.datastore
+            .with_standing(caller.account.id(), review_status);
+        AuthenticatedAccount {
+            publisher: Some(PublisherStanding { review_status }),
+            ..caller.clone()
+        }
+    }
+
+    async fn created_as(f: &Fixture, caller: &AuthenticatedAccount, raw_name: &str) -> Newsletter {
+        f.service.create(caller, create(raw_name)).await.unwrap()
     }
 
     fn name(raw: &str) -> NewsletterName {
@@ -1760,6 +2111,10 @@ mod tests {
         assert_matches!(
             f.service.restore(&f.admin, &id).await,
             Err(RestoreNewsletterError::NotFound)
+        );
+        assert_matches!(
+            f.service.unpublish(&f.admin, &id).await,
+            Err(UnpublishError::NotFound)
         );
         assert_matches!(
             f.service.get_for_admins(&f.admin, &id).await,
@@ -2416,5 +2771,848 @@ mod tests {
             f.service.image_url(&key),
             "https://cdn.test/newsletters/a/icon/b"
         );
+    }
+
+    // ---- unpublish ----
+
+    #[tokio::test]
+    async fn unpublishing_a_published_newsletter_keeps_it_and_hides_it() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        let published = f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+
+        let unpublished = f
+            .service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+
+        assert_eq!(unpublished.status(), NewsletterStatus::Unpublished);
+        assert_eq!(unpublished.published(), published.published());
+        assert_eq!(
+            f.service
+                .get_for_admins(&f.admin, newsletter.id())
+                .await
+                .unwrap(),
+            unpublished
+        );
+        assert_none!(f.service.get_published(newsletter.id()).await.unwrap());
+        assert!(
+            f.service
+                .list_published(Page::new(1, 10).unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let audit = f.datastore.audit();
+        let last = audit.last().unwrap();
+        assert_eq!(last.action(), AuditAction::NewsletterUnpublished);
+        assert_eq!(last.actor(), &f.admin.actor());
+        assert_eq!(last.resource(), &Resource::newsletter(newsletter.id()));
+        assert!(last.details().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unpublishing_twice_is_already_unpublished() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+        let first = f
+            .service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        let audit = f.datastore.audit().len();
+
+        let again = f
+            .service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+
+        assert_eq!(again, first);
+        assert_eq!(f.datastore.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn unpublishing_a_draft_is_refused() {
+        let f = fixture();
+        let draft = created(&f, "A Draft").await;
+        let gone = created(&f, "Gone").await;
+        f.service.publish(&f.admin, gone.id()).await.unwrap();
+        f.service.delete(&f.admin, gone.id()).await.unwrap();
+        let audit = f.datastore.audit().len();
+
+        assert_matches!(
+            f.service.unpublish(&f.admin, draft.id()).await,
+            Err(UnpublishError::NotPublished)
+        );
+        assert_matches!(
+            f.service.unpublish(&f.admin, gone.id()).await,
+            Err(UnpublishError::NotPublished)
+        );
+
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(
+            f.datastore
+                .find(draft.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            NewsletterStatus::Draft
+        );
+    }
+
+    #[tokio::test]
+    async fn republishing_reports_republish() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+        assert!(last_details(&f).is_empty());
+        f.service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+
+        let republished = f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+
+        assert_eq!(republished.status(), NewsletterStatus::Published);
+        assert_eq!(
+            f.datastore.audit_actions().last(),
+            Some(&AuditAction::NewsletterPublished)
+        );
+        assert_eq!(last_details(&f), details(&[("republish", "true")]));
+        assert_eq!(
+            f.service.get_published(newsletter.id()).await.unwrap(),
+            Some(republished)
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_an_unpublished_newsletter_returns_it_unpublished() {
+        let f = fixture();
+        let newsletter = created(&f, "Weekly Rust").await;
+        f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+        f.service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        let deleted = f.service.delete(&f.admin, newsletter.id()).await.unwrap();
+        assert_eq!(
+            deleted.status_before_delete(),
+            Some(NewsletterStatus::Unpublished)
+        );
+
+        let restored = f.service.restore(&f.admin, newsletter.id()).await.unwrap();
+
+        assert_eq!(restored.status(), NewsletterStatus::Unpublished);
+        assert_eq!(restored.status_before_delete(), None);
+        assert_none!(f.service.get_published(newsletter.id()).await.unwrap());
+    }
+
+    // ---- ownership and permissions ----
+
+    #[tokio::test]
+    async fn a_publisher_creates_newsletters_they_own() {
+        let f = fixture();
+        let publisher = publisher(&f, ReviewStatus::Verified);
+
+        let newsletter = created_as(&f, &publisher, "Weekly Rust").await;
+
+        assert_eq!(newsletter.owner_id(), &publisher.account.id());
+        assert_eq!(newsletter.created_by(), &publisher.account.id());
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap(),
+            Some(newsletter)
+        );
+        assert_eq!(f.datastore.audit()[0].actor(), &publisher.actor());
+    }
+
+    #[tokio::test]
+    async fn a_publisher_cannot_see_another_publishers_newsletter() {
+        let f = fixture();
+        let alice = publisher(&f, ReviewStatus::Verified);
+        let bob = publisher(&f, ReviewStatus::Verified);
+        let live = created_as(&f, &alice, "Weekly Rust").await;
+        f.service.publish(&alice, live.id()).await.unwrap();
+        let gone = created_as(&f, &alice, "Gone").await;
+        f.service.delete(&alice, gone.id()).await.unwrap();
+        let key = ObjectKey::upload(live.id(), ImageKind::Icon, uuid::Uuid::new_v4());
+        f.images.put(&key, PNG_BYTES.to_vec());
+        let audit = f.datastore.audit().len();
+        let missing = NewsletterId::new();
+
+        // Bob gets the same answer for Alice's Newsletters as for one that does not exist.
+        for id in [live.id(), gone.id(), &missing] {
+            assert_matches!(
+                f.service.get_for_admins(&bob, id).await,
+                Err(GetNewsletterError::NotFound)
+            );
+            assert_matches!(
+                f.service.update(&bob, id, rename("Mine Now")).await,
+                Err(UpdateNewsletterError::NotFound)
+            );
+            assert_matches!(
+                f.service.publish(&bob, id).await,
+                Err(PublishNewsletterError::NotFound)
+            );
+            assert_matches!(
+                f.service.unpublish(&bob, id).await,
+                Err(UnpublishError::NotFound)
+            );
+            assert_matches!(
+                f.service.delete(&bob, id).await,
+                Err(DeleteNewsletterError::NotFound)
+            );
+            assert_matches!(
+                f.service.restore(&bob, id).await,
+                Err(RestoreNewsletterError::NotFound)
+            );
+            assert_matches!(
+                f.service
+                    .start_image_upload(&bob, id, ImageKind::Icon, ImageContentType::Png, 12)
+                    .await,
+                Err(ImageUploadError::NotFound)
+            );
+            assert_matches!(
+                f.service
+                    .confirm_image(&bob, id, ImageKind::Icon, key.clone())
+                    .await,
+                Err(ConfirmImageError::NotFound)
+            );
+            assert_matches!(
+                f.service.remove_image(&bob, id, ImageKind::Icon).await,
+                Err(RemoveImageError::NotFound)
+            );
+        }
+
+        assert!(f.service.list_for_admins(&bob).await.unwrap().is_empty());
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.images.issued_count(), 0);
+        assert!(f.images.inspected().is_empty());
+        assert_eq!(
+            f.datastore.find(live.id()).await.unwrap().unwrap().status(),
+            NewsletterStatus::Published
+        );
+    }
+
+    #[tokio::test]
+    async fn a_purged_newsletter_of_someone_else_is_not_found_for_a_publisher() {
+        let f = fixture();
+        let bob = publisher(&f, ReviewStatus::Verified);
+        let old = deleted_newsletter("Weekly Rust", Utc::now() - TimeDelta::days(31));
+        f.datastore.with_newsletter(old.clone());
+        created(&f, "Weekly Rust").await;
+        assert!(f.datastore.is_purged(old.id()));
+
+        assert_matches!(
+            f.service.restore(&bob, old.id()).await,
+            Err(RestoreNewsletterError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_manages_a_publishers_newsletter() {
+        let f = fixture();
+        let publisher = publisher(&f, ReviewStatus::NotSubmitted);
+        let newsletter = created_as(&f, &publisher, "Weekly Rust").await;
+
+        let renamed = f
+            .service
+            .update(&f.admin, newsletter.id(), rename("Fortnightly Rust"))
+            .await
+            .unwrap();
+        let published = f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+        let unpublished = f
+            .service
+            .unpublish(&f.admin, newsletter.id())
+            .await
+            .unwrap();
+        f.service.publish(&f.admin, newsletter.id()).await.unwrap();
+        f.service.delete(&f.admin, newsletter.id()).await.unwrap();
+        let restored = f.service.restore(&f.admin, newsletter.id()).await.unwrap();
+
+        assert_eq!(renamed.name().as_ref(), "Fortnightly Rust");
+        assert_eq!(published.status(), NewsletterStatus::Published);
+        assert_eq!(unpublished.status(), NewsletterStatus::Unpublished);
+        assert_eq!(restored.status(), NewsletterStatus::Published);
+        // Ownership never changes, whoever manages it.
+        assert_eq!(restored.owner_id(), &publisher.account.id());
+        assert_eq!(restored.created_by(), &publisher.account.id());
+        assert!(
+            f.service
+                .list_for_admins(&f.admin)
+                .await
+                .unwrap()
+                .contains(&restored)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publisher_lists_only_their_own_newsletters() {
+        let f = fixture();
+        let alice = publisher(&f, ReviewStatus::Verified);
+        let bob = publisher(&f, ReviewStatus::Verified);
+        created_as(&f, &alice, "First").await;
+        created_as(&f, &bob, "Bobs").await;
+        let second = created_as(&f, &alice, "Second").await;
+        f.service.delete(&alice, second.id()).await.unwrap();
+        created(&f, "The Admins").await;
+
+        let alices = f.service.list_for_admins(&alice).await.unwrap();
+        let everyone = f.service.list_for_admins(&f.admin).await.unwrap();
+
+        let names = |list: &[Newsletter]| -> Vec<String> {
+            list.iter().map(|n| n.name().as_ref().to_string()).collect()
+        };
+        assert_eq!(names(&alices), ["Second", "First"]);
+        assert_eq!(names(&everyone), ["The Admins", "Second", "Bobs", "First"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreviewed_publisher_creates_drafts_but_cannot_publish() {
+        for review_status in [ReviewStatus::NotSubmitted, ReviewStatus::AwaitingReview] {
+            let f = fixture();
+            let publisher = publisher(&f, review_status);
+
+            let draft = created_as(&f, &publisher, "Weekly Rust").await;
+            let renamed = f
+                .service
+                .update(&publisher, draft.id(), rename("Fortnightly Rust"))
+                .await
+                .unwrap();
+            let published = f.service.publish(&publisher, draft.id()).await;
+            let deleted = f.service.delete(&publisher, draft.id()).await.unwrap();
+            let restored = f.service.restore(&publisher, draft.id()).await.unwrap();
+
+            assert_eq!(draft.status(), NewsletterStatus::Draft);
+            assert_eq!(renamed.name().as_ref(), "Fortnightly Rust");
+            assert_matches!(published, Err(PublishNewsletterError::Forbidden));
+            assert_eq!(deleted.status(), NewsletterStatus::Deleted);
+            assert_eq!(restored.status(), NewsletterStatus::Draft);
+
+            // One an Admin published for them they may take down, since taking content down is
+            // always safe, but not put back up.
+            f.service.publish(&f.admin, draft.id()).await.unwrap();
+            let unpublished = f.service.unpublish(&publisher, draft.id()).await.unwrap();
+            let republished = f.service.publish(&publisher, draft.id()).await;
+            assert_eq!(unpublished.status(), NewsletterStatus::Unpublished);
+            assert_matches!(republished, Err(PublishNewsletterError::Forbidden));
+            assert_eq!(
+                f.datastore
+                    .find(draft.id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                NewsletterStatus::Unpublished
+            );
+            assert_eq!(
+                f.datastore.audit().last().unwrap().actor(),
+                &publisher.actor()
+            );
+        }
+    }
+
+    /// Restoring returns a Newsletter to the status it had, so bringing back one that was live
+    /// is publishing it.
+    #[tokio::test]
+    async fn a_publisher_who_may_not_publish_cannot_restore_a_live_newsletter() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        f.service.publish(&verified, newsletter.id()).await.unwrap();
+        f.service.delete(&verified, newsletter.id()).await.unwrap();
+        let rejected = now_standing(&f, &verified, ReviewStatus::Rejected);
+
+        let result = f.service.restore(&rejected, newsletter.id()).await;
+
+        assert_matches!(result, Err(RestoreNewsletterError::NotVerified));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "your publisher profile must be verified first"
+        );
+        assert_eq!(
+            f.datastore
+                .find(newsletter.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            NewsletterStatus::Deleted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_re_review_publisher_may_unpublish_but_not_republish() {
+        for review_status in [ReviewStatus::AwaitingReReview, ReviewStatus::Rejected] {
+            let f = fixture();
+            let verified = publisher(&f, ReviewStatus::Verified);
+            let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+            let other = created_as(&f, &verified, "Another").await;
+            f.service.publish(&verified, newsletter.id()).await.unwrap();
+            let caller = now_standing(&f, &verified, review_status);
+
+            let unpublished = f.service.unpublish(&caller, newsletter.id()).await.unwrap();
+            let republished = f.service.publish(&caller, newsletter.id()).await;
+            let published = f.service.publish(&caller, other.id()).await;
+
+            assert_eq!(unpublished.status(), NewsletterStatus::Unpublished);
+            assert_matches!(republished, Err(PublishNewsletterError::Forbidden));
+            assert_matches!(published, Err(PublishNewsletterError::Forbidden));
+            assert_eq!(
+                f.datastore
+                    .find(newsletter.id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                NewsletterStatus::Unpublished
+            );
+            assert_eq!(f.datastore.audit().last().unwrap().actor(), &caller.actor());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_publisher_cannot_write() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let live = created_as(&f, &verified, "Weekly Rust").await;
+        let live = f.service.publish(&verified, live.id()).await.unwrap();
+        let gone = created_as(&f, &verified, "Gone").await;
+        f.service.delete(&verified, gone.id()).await.unwrap();
+        let key = ObjectKey::upload(live.id(), ImageKind::Icon, uuid::Uuid::new_v4());
+        f.images.put(&key, PNG_BYTES.to_vec());
+        let suspended = now_standing(&f, &verified, ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        assert_matches!(
+            f.service.create(&suspended, create("Another")).await,
+            Err(CreateNewsletterError::Forbidden)
+        );
+        assert_matches!(
+            f.service
+                .update(&suspended, live.id(), rename("Renamed"))
+                .await,
+            Err(UpdateNewsletterError::Forbidden)
+        );
+        assert_matches!(
+            f.service.publish(&suspended, live.id()).await,
+            Err(PublishNewsletterError::Forbidden)
+        );
+        let unpublished = f.service.unpublish(&suspended, live.id()).await;
+        assert_matches!(unpublished, Err(UnpublishError::Forbidden));
+        assert_eq!(
+            unpublished.unwrap_err().to_string(),
+            "your publisher profile does not allow changes"
+        );
+        assert_matches!(
+            f.service.delete(&suspended, live.id()).await,
+            Err(DeleteNewsletterError::Forbidden)
+        );
+        let restored = f.service.restore(&suspended, gone.id()).await;
+        assert_matches!(restored, Err(RestoreNewsletterError::Forbidden));
+        assert_eq!(
+            restored.unwrap_err().to_string(),
+            "your publisher profile does not allow changes"
+        );
+        assert_matches!(
+            f.service
+                .start_image_upload(
+                    &suspended,
+                    live.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    12
+                )
+                .await,
+            Err(ImageUploadError::Forbidden)
+        );
+        assert_matches!(
+            f.service
+                .confirm_image(&suspended, live.id(), ImageKind::Icon, key.clone())
+                .await,
+            Err(ConfirmImageError::Forbidden)
+        );
+        assert_matches!(
+            f.service
+                .remove_image(&suspended, live.id(), ImageKind::Icon)
+                .await,
+            Err(RemoveImageError::Forbidden)
+        );
+
+        // They may still read.
+        assert_eq!(
+            f.service
+                .get_for_admins(&suspended, live.id())
+                .await
+                .unwrap(),
+            live
+        );
+        assert_eq!(
+            f.service.list_for_admins(&suspended).await.unwrap().len(),
+            2
+        );
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.images.issued_count(), 0);
+        assert!(f.images.inspected().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_publisher_without_a_known_standing_may_only_read() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        let unknown = AuthenticatedAccount {
+            publisher: None,
+            ..verified.clone()
+        };
+
+        assert_matches!(
+            f.service.create(&unknown, create("Another")).await,
+            Err(CreateNewsletterError::Forbidden)
+        );
+        assert_matches!(
+            f.service.publish(&unknown, newsletter.id()).await,
+            Err(PublishNewsletterError::Forbidden)
+        );
+        assert_eq!(
+            f.service
+                .get_for_admins(&unknown, newsletter.id())
+                .await
+                .unwrap(),
+            newsletter
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_whose_standing_changed_is_forbidden() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let draft = created_as(&f, &verified, "Weekly Rust").await;
+        let live = created_as(&f, &verified, "Live").await;
+        f.service.publish(&verified, live.id()).await.unwrap();
+        // An Admin suspends them after this request was authenticated as Verified.
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        let published = f.service.publish(&verified, draft.id()).await;
+        let unpublished = f.service.unpublish(&verified, live.id()).await;
+
+        assert_matches!(published, Err(PublishNewsletterError::Forbidden));
+        assert_matches!(unpublished, Err(UnpublishError::Forbidden));
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(
+            f.datastore
+                .find(draft.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            NewsletterStatus::Draft
+        );
+        assert_eq!(
+            f.datastore.find(live.id()).await.unwrap().unwrap().status(),
+            NewsletterStatus::Published
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_delete_whose_standing_changed_is_forbidden() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        // An Admin suspends them after this request was authenticated as Verified.
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        let updated = f
+            .service
+            .update(&verified, newsletter.id(), rename("Renamed"))
+            .await;
+        let deleted = f.service.delete(&verified, newsletter.id()).await;
+
+        assert_matches!(updated, Err(UpdateNewsletterError::Forbidden));
+        assert_matches!(deleted, Err(DeleteNewsletterError::Forbidden));
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap().unwrap(),
+            newsletter
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_does_not_go_live_whose_standing_changed_is_forbidden() {
+        for unpublish in [false, true] {
+            let f = fixture();
+            let verified = publisher(&f, ReviewStatus::Verified);
+            let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+            if unpublish {
+                f.service.publish(&verified, newsletter.id()).await.unwrap();
+                f.service
+                    .unpublish(&verified, newsletter.id())
+                    .await
+                    .unwrap();
+            }
+            f.service.delete(&verified, newsletter.id()).await.unwrap();
+            // An Admin suspends them after this request was authenticated as Verified.
+            f.datastore
+                .with_standing(verified.account.id(), ReviewStatus::Suspended);
+            let audit = f.datastore.audit().len();
+
+            let restored = f.service.restore(&verified, newsletter.id()).await;
+
+            assert_matches!(restored, Err(RestoreNewsletterError::Forbidden));
+            assert_eq!(f.datastore.audit().len(), audit);
+            assert_eq!(
+                f.datastore
+                    .find(newsletter.id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                NewsletterStatus::Deleted
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn image_writes_whose_standing_changed_are_forbidden() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let newsletter = created_as(&f, &verified, "Weekly Rust").await;
+        // The Banner is current; an Icon upload is pending.
+        let banner = uploaded(&f, &newsletter, ImageKind::Banner).await;
+        let newsletter = f
+            .service
+            .confirm_image(
+                &verified,
+                newsletter.id(),
+                ImageKind::Banner,
+                banner.clone(),
+            )
+            .await
+            .unwrap();
+        let icon = uploaded(&f, &newsletter, ImageKind::Icon).await;
+        // An Admin suspends them after this request was authenticated as Verified.
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+        let audit = f.datastore.audit().len();
+
+        let started = f
+            .service
+            .start_image_upload(
+                &verified,
+                newsletter.id(),
+                ImageKind::Icon,
+                ImageContentType::Png,
+                12,
+            )
+            .await;
+        let confirmed = f
+            .service
+            .confirm_image(&verified, newsletter.id(), ImageKind::Icon, icon.clone())
+            .await;
+        let removed = f
+            .service
+            .remove_image(&verified, newsletter.id(), ImageKind::Banner)
+            .await;
+
+        assert_matches!(started, Err(ImageUploadError::Forbidden));
+        assert_matches!(confirmed, Err(ConfirmImageError::Forbidden));
+        assert_matches!(removed, Err(RemoveImageError::Forbidden));
+        assert_eq!(f.datastore.audit().len(), audit);
+        assert_eq!(f.datastore.image_statuses(&banner), [ImageStatus::Current]);
+        assert_matches!(
+            f.datastore.image_statuses(&icon).as_slice(),
+            [ImageStatus::Pending { .. }]
+        );
+        assert_eq!(
+            f.datastore.find(newsletter.id()).await.unwrap().unwrap(),
+            newsletter
+        );
+        assert!(f.images.deleted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_reviewed_publisher_uploads_images_but_anyone_who_may_write_removes_them() {
+        for review_status in [
+            ReviewStatus::NotSubmitted,
+            ReviewStatus::AwaitingReview,
+            ReviewStatus::Rejected,
+        ] {
+            let f = fixture();
+            let unreviewed = publisher(&f, review_status);
+            let newsletter = created_as(&f, &unreviewed, "Weekly Rust").await;
+            // An Admin gave it an Icon, and started a Banner upload for them.
+            let icon = uploaded(&f, &newsletter, ImageKind::Icon).await;
+            f.service
+                .confirm_image(&f.admin, newsletter.id(), ImageKind::Icon, icon.clone())
+                .await
+                .unwrap();
+            let banner = uploaded(&f, &newsletter, ImageKind::Banner).await;
+            let audit = f.datastore.audit().len();
+            let issued = f.images.issued_count();
+
+            let started = f
+                .service
+                .start_image_upload(
+                    &unreviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    12,
+                )
+                .await;
+            let confirmed = f
+                .service
+                .confirm_image(
+                    &unreviewed,
+                    newsletter.id(),
+                    ImageKind::Banner,
+                    banner.clone(),
+                )
+                .await;
+
+            assert_matches!(started, Err(ImageUploadError::NotReviewed));
+            assert_eq!(
+                started.unwrap_err().to_string(),
+                "your publisher profile must be reviewed before you can upload images"
+            );
+            assert_matches!(confirmed, Err(ConfirmImageError::NotReviewed));
+            assert_eq!(f.datastore.audit().len(), audit, "{review_status:?}");
+            assert_eq!(f.images.issued_count(), issued);
+            assert!(!f.images.inspected().contains(&banner));
+            assert_matches!(
+                f.datastore.image_statuses(&banner).as_slice(),
+                [ImageStatus::Pending { .. }]
+            );
+
+            // Removing is cleaning up, so they may.
+            let removed = f
+                .service
+                .remove_image(&unreviewed, newsletter.id(), ImageKind::Icon)
+                .await
+                .unwrap();
+            assert_none!(removed.icon());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reviewed_publisher_uploads_images() {
+        for review_status in [ReviewStatus::Verified, ReviewStatus::AwaitingReReview] {
+            let f = fixture();
+            let reviewed = publisher(&f, review_status);
+            let newsletter = created_as(&f, &reviewed, "Weekly Rust").await;
+
+            let upload = f
+                .service
+                .start_image_upload(
+                    &reviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    ImageContentType::Png,
+                    12,
+                )
+                .await
+                .unwrap();
+            f.images.put(&upload.object_key, PNG_BYTES.to_vec());
+            let confirmed = f
+                .service
+                .confirm_image(
+                    &reviewed,
+                    newsletter.id(),
+                    ImageKind::Icon,
+                    upload.object_key.clone(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                confirmed.icon(),
+                Some(&upload.object_key),
+                "{review_status:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreviewed_publisher_creates_at_most_the_cap_of_newsletters() {
+        for review_status in [
+            ReviewStatus::NotSubmitted,
+            ReviewStatus::AwaitingReview,
+            ReviewStatus::Rejected,
+        ] {
+            let f = fixture();
+            let unreviewed = publisher(&f, review_status);
+            let draft = created_as(&f, &unreviewed, "One").await;
+            let gone = created_as(&f, &unreviewed, "Two").await;
+            created_as(&f, &unreviewed, "Three").await;
+            // A Draft and a restorable Deleted Newsletter both count.
+            f.service.delete(&unreviewed, gone.id()).await.unwrap();
+            let audit = f.datastore.audit().len();
+
+            let refused = f.service.create(&unreviewed, create("Four")).await;
+
+            assert_matches!(refused, Err(CreateNewsletterError::LimitReached));
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                "your publisher profile must be reviewed before you can create more newsletters"
+            );
+            assert_eq!(f.datastore.audit().len(), audit, "{review_status:?}");
+            assert_eq!(
+                f.service.list_for_admins(&unreviewed).await.unwrap().len(),
+                3
+            );
+            assert_eq!(draft.owner_id(), &unreviewed.account.id());
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_publishers_and_staff_are_not_capped() {
+        for review_status in [ReviewStatus::Verified, ReviewStatus::AwaitingReReview] {
+            let f = fixture();
+            let reviewed = publisher(&f, review_status);
+            for n in 0..4 {
+                created_as(&f, &reviewed, &format!("Reviewed {n}")).await;
+            }
+            assert_eq!(f.service.list_for_admins(&reviewed).await.unwrap().len(), 4);
+        }
+        let f = fixture();
+        for n in 0..4 {
+            created(&f, &format!("Staff {n}")).await;
+        }
+        assert_eq!(f.service.list_for_admins(&f.admin).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_standing_changed_is_forbidden() {
+        let f = fixture();
+        let unreviewed = publisher(&f, ReviewStatus::NotSubmitted);
+        // An Admin suspends them after this request was authenticated.
+        f.datastore
+            .with_standing(unreviewed.account.id(), ReviewStatus::Suspended);
+
+        assert_matches!(
+            f.service.create(&unreviewed, create("One")).await,
+            Err(CreateNewsletterError::Forbidden)
+        );
+        assert!(f.datastore.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn staff_writes_do_not_check_a_standing() {
+        let f = fixture();
+        let verified = publisher(&f, ReviewStatus::Verified);
+        let draft = created_as(&f, &verified, "Weekly Rust").await;
+        f.datastore
+            .with_standing(verified.account.id(), ReviewStatus::Suspended);
+
+        let published = f.service.publish(&f.admin, draft.id()).await.unwrap();
+
+        assert_eq!(published.status(), NewsletterStatus::Published);
     }
 }

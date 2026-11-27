@@ -2,5 +2,6 @@
 
 pub mod entities;
 pub mod ports;
+pub mod publisher_service;
 pub mod service;
 pub mod values;

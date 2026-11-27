@@ -40,7 +40,8 @@ mod tests {
     use crate::domain::access::values::RefreshToken;
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{
-        UnusedNewsletterService, UnusedSubscriptionService, unused_admin_service,
+        UnusedNewsletterService, UnusedPublisherService, UnusedSubscriptionService,
+        unused_admin_service,
     };
     use actix_web::{App, test, web};
     use std::sync::{Arc, Mutex};
@@ -81,6 +82,9 @@ mod tests {
             web::Data::new(UnusedSubscriptionService),
             web::Data::new(service.clone()),
             web::Data::new(UnusedNewsletterService),
+            web::Data::new(UnusedPublisherService),
+            crate::inbound::http::test_support::pending_sign_ups(),
+            crate::inbound::http::test_support::sign_up_ip_limit(),
         )))
         .await;
         let request = test::TestRequest::post()

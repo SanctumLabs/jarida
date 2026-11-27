@@ -1,4 +1,4 @@
-use crate::domain::access::values::InviteToken;
+use crate::domain::access::values::{InviteToken, VerificationToken};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
@@ -44,13 +44,35 @@ fn invite_link(invite_url: &str, token: &InviteToken) -> String {
     format!("{invite_url}{separator}token={}", token.as_ref())
 }
 
+/// The link in a verification email: `verification_url`, the page that verifies an Email Address,
+/// carrying `token`. The token is a credential, so the link is built only to be placed in the
+/// message itself.
+fn verification_link(verification_url: &str, token: &VerificationToken) -> String {
+    let separator = if verification_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    format!("{verification_url}{separator}token={}", token.as_ref())
+}
+
 /// The subject of every Invite email.
 const INVITE_SUBJECT: &str = "You have been invited to administer Jarida";
 
+/// Subjects of the Publisher emails. None carries user input.
+const VERIFICATION_SUBJECT: &str = "Verify your email address for Jarida";
+const ALREADY_REGISTERED_SUBJECT: &str = "Someone tried to sign up to Jarida with your address";
+const VERIFIED_SUBJECT: &str = "Your Jarida publisher profile is verified";
+const REJECTED_SUBJECT: &str = "Your Jarida publisher profile was not verified";
+const SUSPENDED_SUBJECT: &str = "Your Jarida publisher account is suspended";
+const REINSTATED_SUBJECT: &str = "Your Jarida publisher account is reinstated";
+
 #[cfg(test)]
 mod tests {
-    use super::{confirmation_link, confirmation_subject, escape_html, invite_link};
-    use crate::domain::access::values::InviteToken;
+    use super::{
+        confirmation_link, confirmation_subject, escape_html, invite_link, verification_link,
+    };
+    use crate::domain::access::values::{InviteToken, VerificationToken};
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
@@ -92,6 +114,21 @@ mod tests {
         assert_eq!(
             invite_link("https://admin.example.com/invite?x=1", &token),
             format!("https://admin.example.com/invite?x=1&token={t}")
+        );
+    }
+
+    #[test]
+    fn the_verification_link_appends_the_token() {
+        let token = VerificationToken::generate();
+        let t = token.as_ref();
+
+        assert_eq!(
+            verification_link("https://publish.example.com/verify", &token),
+            format!("https://publish.example.com/verify?token={t}")
+        );
+        assert_eq!(
+            verification_link("https://publish.example.com/verify?x=1", &token),
+            format!("https://publish.example.com/verify?x=1&token={t}")
         );
     }
 }

@@ -1,13 +1,11 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::ImageUploadError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::newsletters::handlers::dto::image_upload_dto::ImageUploadResponseDto;
 use crate::inbound::http::admin::newsletters::handlers::image_kind;
 use crate::inbound::http::admin::newsletters::handlers::start_image_upload::start_image_upload_request_dto::{
     ParseStartImageUploadHttpRequestError, StartImageUploadRequestDto,
 };
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -23,7 +21,9 @@ impl From<ParseStartImageUploadHttpRequestError> for ApiError {
 impl From<ImageUploadError> for ApiError {
     fn from(e: ImageUploadError) -> Self {
         match e {
-            ImageUploadError::Forbidden => Self::Forbidden(e.to_string()),
+            ImageUploadError::Forbidden | ImageUploadError::NotReviewed => {
+                Self::Forbidden(e.to_string())
+            }
             ImageUploadError::NotFound => Self::NotFound(e.to_string()),
             ImageUploadError::Deleted => Self::Conflict(e.to_string()),
             ImageUploadError::TooLarge | ImageUploadError::Empty => Self::BadRequest(e.to_string()),
@@ -35,14 +35,12 @@ impl From<ImageUploadError> for ApiError {
 /// Starts uploading the Icon or Banner of a Newsletter: answers with the pre-signed request the
 /// client makes to object storage.
 #[tracing::instrument(name = "Start image upload request", skip_all)]
-pub async fn start_image_upload<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn start_image_upload<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     path: web::Path<(String, String)>,
     request: web::Json<StartImageUploadRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<ImageUploadResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let (id, kind) = path.into_inner();
     let kind = image_kind(&kind)?;
     let id = newsletter_id(&id)?;
@@ -158,6 +156,23 @@ mod tests {
 
         assert_eq!(status, 404);
         assert!(service.calls().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn an_unreviewed_publisher_is_403_saying_why() {
+        let service = StubNewsletterService::admin(NewsletterOutcome::NotReviewed, Vec::new());
+
+        let (status, body) = send_newsletters(
+            &service,
+            start(&uuid::Uuid::new_v4().to_string(), "icon", PNG),
+        )
+        .await;
+
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile must be reviewed before you can upload images"
+        );
     }
 
     #[actix_web::test]

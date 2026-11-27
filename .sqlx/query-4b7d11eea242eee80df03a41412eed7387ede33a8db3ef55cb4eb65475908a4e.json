@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE newsletters SET status = 'unpublished', updated_at = now()\n            WHERE id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b7d11eea242eee80df03a41412eed7387ede33a8db3ef55cb4eb65475908a4e"
+}

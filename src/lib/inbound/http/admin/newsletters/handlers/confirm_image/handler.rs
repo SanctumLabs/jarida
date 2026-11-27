@@ -1,12 +1,10 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::newsletter::ConfirmImageError;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::values::object_key::ObjectKeyError;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::newsletters::handlers::confirm_image::confirm_image_request_dto::ConfirmImageRequestDto;
 use crate::inbound::http::admin::newsletters::handlers::dto::admin_newsletter_dto::AdminNewsletterResponseDto;
 use crate::inbound::http::admin::newsletters::handlers::image_kind;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -23,7 +21,9 @@ impl From<ObjectKeyError> for ApiError {
 impl From<ConfirmImageError> for ApiError {
     fn from(e: ConfirmImageError) -> Self {
         match e {
-            ConfirmImageError::Forbidden => Self::Forbidden(e.to_string()),
+            ConfirmImageError::Forbidden | ConfirmImageError::NotReviewed => {
+                Self::Forbidden(e.to_string())
+            }
             ConfirmImageError::NotFound => Self::NotFound(e.to_string()),
             ConfirmImageError::Deleted => Self::Conflict(e.to_string()),
             ConfirmImageError::NotPending => Self::BadRequest(e.to_string()),
@@ -35,14 +35,12 @@ impl From<ConfirmImageError> for ApiError {
 
 /// Makes an uploaded object the Icon or Banner of a Newsletter.
 #[tracing::instrument(name = "Confirm image request", skip_all)]
-pub async fn confirm_image<A: AuthenticationServicePort, N: NewsletterServicePort>(
-    token: BearerToken,
+pub async fn confirm_image<N: NewsletterServicePort>(
+    Caller(caller): Caller,
     path: web::Path<(String, String)>,
     request: web::Json<ConfirmImageRequestDto>,
-    access_service: web::Data<A>,
     newsletter_service: web::Data<N>,
 ) -> Result<ApiSuccess<AdminNewsletterResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let (id, kind) = path.into_inner();
     let kind = image_kind(&kind)?;
     let id = newsletter_id(&id)?;
@@ -163,6 +161,23 @@ mod tests {
 
         assert_eq!(status, 404);
         assert!(service.calls().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn an_unreviewed_publisher_is_403_saying_why() {
+        let service = StubNewsletterService::admin(NewsletterOutcome::NotReviewed, Vec::new());
+
+        let (status, body) = send_newsletters(
+            &service,
+            confirm(&uuid::Uuid::new_v4().to_string(), "banner", KEY),
+        )
+        .await;
+
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["data"]["message"],
+            "your publisher profile must be reviewed before you can upload images"
+        );
     }
 
     #[actix_web::test]

@@ -89,6 +89,16 @@ pub enum InviteAdminError {
     #[error("the account is already active")]
     AlreadyActive,
 
+    /// The address belongs to a Publisher Account, in any Account Status. An Invite never turns
+    /// a Publisher into an Admin.
+    #[error("this address belongs to a publisher account and cannot be invited as an admin")]
+    IsPublisher,
+
+    /// The address belongs to an Unverified Publisher Account whose verification link is still
+    /// live. Once no link is live, the sign-up is abandoned and an Invite takes the Account over.
+    #[error("this address has a pending publisher sign-up; try again after its link expires")]
+    SignUpPending,
+
     /// No such Account, or (when resending) one that was removed.
     #[error("account not found")]
     NotFound,

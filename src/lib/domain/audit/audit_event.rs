@@ -33,6 +33,16 @@ pub enum AuditAction {
     SubscriptionConfirmed,
     SubscriptionUnsubscribed,
     SubscriptionRemoved,
+    PublisherSignedUp,
+    PublisherEmailVerified,
+    PublisherProfileUpdated,
+    PublisherReviewRequested,
+    PublisherVerified,
+    PublisherRejected,
+    PublisherSuspended,
+    PublisherReinstated,
+    PublisherVerificationResent,
+    NewsletterUnpublished,
 }
 
 impl AuditAction {
@@ -61,6 +71,16 @@ impl AuditAction {
             AuditAction::SubscriptionConfirmed => "subscription.confirmed",
             AuditAction::SubscriptionUnsubscribed => "subscription.unsubscribed",
             AuditAction::SubscriptionRemoved => "subscription.removed",
+            AuditAction::PublisherSignedUp => "publisher.signed_up",
+            AuditAction::PublisherEmailVerified => "publisher.email_verified",
+            AuditAction::PublisherProfileUpdated => "publisher.profile_updated",
+            AuditAction::PublisherReviewRequested => "publisher.review_requested",
+            AuditAction::PublisherVerified => "publisher.verified",
+            AuditAction::PublisherRejected => "publisher.rejected",
+            AuditAction::PublisherSuspended => "publisher.suspended",
+            AuditAction::PublisherReinstated => "publisher.reinstated",
+            AuditAction::PublisherVerificationResent => "publisher.verification_resent",
+            AuditAction::NewsletterUnpublished => "newsletter.unpublished",
         }
     }
 }
@@ -217,6 +237,28 @@ mod tests {
                 "subscription.unsubscribed",
             ),
             (AuditAction::SubscriptionRemoved, "subscription.removed"),
+            (AuditAction::PublisherSignedUp, "publisher.signed_up"),
+            (
+                AuditAction::PublisherEmailVerified,
+                "publisher.email_verified",
+            ),
+            (
+                AuditAction::PublisherProfileUpdated,
+                "publisher.profile_updated",
+            ),
+            (
+                AuditAction::PublisherReviewRequested,
+                "publisher.review_requested",
+            ),
+            (AuditAction::PublisherVerified, "publisher.verified"),
+            (AuditAction::PublisherRejected, "publisher.rejected"),
+            (AuditAction::PublisherSuspended, "publisher.suspended"),
+            (AuditAction::PublisherReinstated, "publisher.reinstated"),
+            (
+                AuditAction::PublisherVerificationResent,
+                "publisher.verification_resent",
+            ),
+            (AuditAction::NewsletterUnpublished, "newsletter.unpublished"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);

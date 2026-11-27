@@ -1,0 +1,45 @@
+type: http_request
+model: http_request
+id: rq_V3r1fyEmai
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_Publ1sh3rs
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "token": "${[ VERIFICATION_TOKEN ]}",
+      "password": "a long enough passphrase"
+    }
+bodyType: application/json
+description: 'Sets the password and makes the Account Active. 200; 400 for a password that breaks the rules (the token stays usable); 404 for an unknown or used token; 410 for an expired one.'
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: POST
+name: 'Verify Email'
+sortPriority: -1792394466699.0
+url: ${[ BASE_URL ]}/api/v1/publishers/verify-email
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

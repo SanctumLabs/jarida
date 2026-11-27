@@ -1,11 +1,9 @@
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::newsletter::ports::dto::admin_subscription::{AdminSubscription, LookupError};
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
-use crate::inbound::http::admin::handlers::caller::authenticate;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::admin::subscriptions::handlers::lookup_subscription::lookup_subscription_request_dto::{
     LookupSubscriptionRequestDto, ParseLookupSubscriptionHttpRequestError,
 };
-use crate::inbound::http::auth::bearer_token::BearerToken;
 use crate::inbound::http::newsletters::handlers::newsletter_id;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -54,14 +52,12 @@ impl From<LookupError> for ApiError {
 /// Finds a Subscriber's latest Subscription to a Newsletter by Email Address, for an Admin. A
 /// `POST`, so the address stays out of URLs and access logs.
 #[tracing::instrument(name = "Look up subscription request", skip_all)]
-pub async fn lookup_subscription<A: AuthenticationServicePort, S: SubscriptionServicePort>(
-    token: BearerToken,
+pub async fn lookup_subscription<S: SubscriptionServicePort>(
+    Caller(caller): Caller,
     id: web::Path<String>,
     request: web::Json<LookupSubscriptionRequestDto>,
-    access_service: web::Data<A>,
     subscription_service: web::Data<S>,
 ) -> Result<ApiSuccess<LookedUpSubscriptionResponseDto>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let newsletter_id = newsletter_id(&id)?;
     let email = request.try_into_domain()?;
     let subscription = subscription_service

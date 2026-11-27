@@ -1,0 +1,52 @@
+type: http_request
+model: http_request
+id: rq_Upd8Pr0f1l
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "legal_name": "Augusta Ada King",
+      "description": "Notes on computing",
+      "organisation": null,
+      "website": "https://ada.example.com",
+      "country": "GB"
+    }
+bodyType: application/json
+description: '200 the Profile; 400 for an invalid field or clearing a required one; 409 if the Profile kept changing. A legal_name or organisation change on a verified Profile moves it to awaiting_re_review.'
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: PATCH
+name: 'Update Profile'
+sortPriority: -1792394466696.0
+url: ${[ BASE_URL ]}/api/v1/publisher/profile
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

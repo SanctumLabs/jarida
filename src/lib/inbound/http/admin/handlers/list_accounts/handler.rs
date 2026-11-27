@@ -1,9 +1,7 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
-use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::dto::admin::ListAccountsError;
-use crate::inbound::http::admin::handlers::caller::authenticate;
 use crate::inbound::http::admin::handlers::dto::account_response_dto::AccountResponseDto;
-use crate::inbound::http::auth::bearer_token::BearerToken;
+use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
 use actix_web::http::StatusCode;
@@ -19,11 +17,10 @@ impl From<ListAccountsError> for ApiError {
 }
 
 /// Every Account, for an Owner.
-pub async fn list_accounts<A: AuthenticationServicePort + AdminServicePort>(
-    token: BearerToken,
+pub async fn list_accounts<A: AdminServicePort>(
+    Caller(caller): Caller,
     access_service: web::Data<A>,
 ) -> Result<ApiSuccess<Vec<AccountResponseDto>>, ApiError> {
-    let caller = authenticate(access_service.get_ref(), &token).await?;
     let accounts = access_service.list_accounts(&caller).await?;
 
     Ok(ApiSuccess::new(

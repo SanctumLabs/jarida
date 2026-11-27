@@ -1,0 +1,40 @@
+type: http_request
+model: http_request
+id: rq_G3tMyNewsl
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body: {}
+bodyType: null
+description: '200; 404 for a Newsletter the Publisher does not own. published_by and deleted_by may be staff Account ids.'
+headers:
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: GET
+name: 'Get Newsletter'
+sortPriority: -1792394466692.0
+url: ${[ BASE_URL ]}/api/v1/publisher/newsletters/${[ NEWSLETTER_ID ]}
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

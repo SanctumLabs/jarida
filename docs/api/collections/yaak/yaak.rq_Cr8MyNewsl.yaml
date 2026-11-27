@@ -1,0 +1,49 @@
+type: http_request
+model: http_request
+id: rq_Cr8MyNewsl
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "name": "Weekly Engines",
+      "description": "Notes on the week"
+    }
+bodyType: application/json
+description: '201 a Draft; 400; 403 while suspended; 409 if the name is taken by any Newsletter, whoever owns it (the accepted name leak).'
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: POST
+name: 'Create Newsletter'
+sortPriority: -1792394466693.0
+url: ${[ BASE_URL ]}/api/v1/publisher/newsletters
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM verification_requests\n            WHERE lower(email) = lower($1) AND requested_at < $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2fee2867502d0228f3c9af637fb471c0ebbcc365ee7fd2bba222a469efcbdee2"
+}

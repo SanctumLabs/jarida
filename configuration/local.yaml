@@ -10,6 +10,9 @@ subscriptions:
   unsubscribe_secret_key: "development-only-unsubscribe-key-not-for-production-0123456789"
   unsubscribe_url: "http://127.0.0.1:8900/docs/unsubscribe"
 
+publishers:
+  verification_url: "http://127.0.0.1:8900/docs/verify-email"
+
 database:
   # Development only: the jarida_app password compose.yaml and init-db.sh provision.
   password: "jarida-app-pass"

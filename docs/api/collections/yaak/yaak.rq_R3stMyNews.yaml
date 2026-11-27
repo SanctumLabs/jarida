@@ -1,0 +1,40 @@
+type: http_request
+model: http_request
+id: rq_R3stMyNews
+createdAt: 2026-11-25T12:00:00.000000
+updatedAt: 2026-11-25T12:00:00.000000
+workspaceId: wk_HyRHACDA3C
+folderId: fl_PublPr0f1l
+authentication: {}
+authenticationType: null
+body: {}
+bodyType: null
+description: 'Back to the status it had before Delete. 200; 403 while suspended, or restoring to Published without the right to publish; 404 if not theirs; 409 if not Deleted; 410 once Permanently Deleted.'
+headers:
+- enabled: true
+  name: Authorization
+  value: Bearer ${[ ACCESS_TOKEN ]}
+  id: Qm9wA1xZc7
+method: POST
+name: 'Restore Newsletter'
+sortPriority: -1792394466687.0
+url: ${[ BASE_URL ]}/api/v1/publisher/newsletters/${[ NEWSLETTER_ID ]}/restore
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

@@ -1,12 +1,23 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
+use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
-    AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, SaveInviteError, StartSessionError, StoredRefreshToken,
+    AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
+    InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome, SaveInviteError,
+    SaveProfileError, StartSessionError, StoredRefreshToken, StoredVerification,
+    TakeOverSignUpError, UnpublishCause,
 };
-use crate::domain::access::values::{AccountStatus, InviteToken, PasswordHash, RefreshToken, Role};
+use crate::domain::access::ports::dto::publisher::PublisherDetail;
+use crate::domain::access::values::{
+    AccountStatus, Country, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
+    PublisherDescription, RefreshToken, ReviewStatus, Role, VerificationToken, Website,
+};
 use crate::domain::audit::AuditEvent;
-use crate::domain::shared::ids::AccountId;
+use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
+use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::{audit, tokens};
@@ -21,8 +32,10 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 /// A PostgreSQL-backed implementation of the [`AccessDatastorePort`] trait.
 ///
 /// Accounts live in `accounts`, their Password Credentials in `credentials`, Invites in
-/// `invites`, Sessions in `sessions` and their Refresh Tokens in `refresh_tokens`. Invite and
-/// Refresh Tokens are stored only as their SHA-256 digests ([`tokens::digest`]).
+/// `invites`, Sessions in `sessions` and their Refresh Tokens in `refresh_tokens`. A Publisher's
+/// Profile lives in `publisher_profiles`, their Verification Tokens in `verification_tokens`, and
+/// sign-ups and resends are counted in `verification_requests`. Invite, Verification and Refresh
+/// Tokens are stored only as their SHA-256 digests ([`tokens::digest`]).
 ///
 /// Every write that takes an [`AuditEvent`] runs in one transaction that first records the
 /// event ([`audit::record`], which also tags the transaction with the Actor for the Change
@@ -37,6 +50,11 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 /// Starting a Session locks the Account and its password Credential `FOR SHARE` while it checks
 /// them, so it waits for, and is waited for by, a password reset or a removal of the Account,
 /// which lock the Account `FOR NO KEY UPDATE` first.
+///
+/// Every write to a Publisher records its event, then locks the Publisher Profile row
+/// `FOR UPDATE` (checking its version), then the Publisher's Newsletters `FOR NO KEY UPDATE` in
+/// id order. A Newsletter write by the Publisher locks the Profile `FOR SHARE` before any
+/// Newsletter row, so it and a suspension or removal wait for each other instead of deadlocking.
 #[derive(Debug, Clone)]
 pub struct AccessDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -63,6 +81,91 @@ impl TryFrom<AccountRow> for Account {
             AccountStatus::try_from(row.status.as_str()).with_context(context)?,
         ))
     }
+}
+
+/// A `publisher_profiles` row.
+struct ProfileRow {
+    account_id: Uuid,
+    display_name: String,
+    legal_name: Option<String>,
+    organisation: Option<String>,
+    website: Option<String>,
+    description: Option<String>,
+    country: Option<String>,
+    review_status: String,
+    status_before_suspend: Option<String>,
+    re_review_pending: bool,
+    review_requested_at: Option<DateTime<Utc>>,
+    version: i64,
+}
+
+impl TryFrom<ProfileRow> for PublisherProfile {
+    type Error = anyhow::Error;
+
+    fn try_from(row: ProfileRow) -> Result<Self, Self::Error> {
+        let context = || {
+            format!(
+                "the profile of account {} is stored with invalid data",
+                row.account_id
+            )
+        };
+        Ok(PublisherProfile {
+            account_id: AccountId::from(row.account_id),
+            display_name: DisplayName::new(&row.display_name).with_context(context)?,
+            legal_name: row
+                .legal_name
+                .as_deref()
+                .map(LegalName::new)
+                .transpose()
+                .with_context(context)?,
+            organisation: row
+                .organisation
+                .as_deref()
+                .map(Organisation::new)
+                .transpose()
+                .with_context(context)?,
+            website: row
+                .website
+                .as_deref()
+                .map(Website::new)
+                .transpose()
+                .with_context(context)?,
+            description: row
+                .description
+                .as_deref()
+                .map(PublisherDescription::new)
+                .transpose()
+                .with_context(context)?,
+            country: row
+                .country
+                .as_deref()
+                .map(Country::new)
+                .transpose()
+                .with_context(context)?,
+            review_status: ReviewStatus::try_from(row.review_status.as_str())
+                .with_context(context)?,
+            status_before_suspend: row
+                .status_before_suspend
+                .as_deref()
+                .map(ReviewStatus::try_from)
+                .transpose()
+                .with_context(context)?,
+            re_review_pending: row.re_review_pending,
+            review_requested_at: row.review_requested_at,
+            version: profile_version(row.version).with_context(context)?,
+        })
+    }
+}
+
+/// A Profile's version as stored. The column is a `bigint` with a check that it is not
+/// negative.
+fn stored_version(version: u64) -> Result<i64, anyhow::Error> {
+    i64::try_from(version).with_context(|| format!("profile version {version} is too large"))
+}
+
+/// A Profile's version as read from storage.
+fn profile_version(stored: i64) -> Result<u64, anyhow::Error> {
+    u64::try_from(stored).with_context(|| format!("profile version {stored} is negative"))
 }
 
 impl AccessDatastore {
@@ -279,6 +382,219 @@ impl AccessDatastore {
         .with_context(|| format!("failed to store a refresh token of session {session_id}"))?;
         Ok(())
     }
+
+    /// Inserts a new Publisher Profile.
+    async fn insert_profile(
+        tx: &mut Transaction<'_, Postgres>,
+        profile: &PublisherProfile,
+    ) -> Result<(), anyhow::Error> {
+        let id = profile.account_id.as_uuid();
+        sqlx::query!(
+            r#"INSERT INTO publisher_profiles
+                (account_id, display_name, legal_name, organisation, website, description,
+                 country, review_status, status_before_suspend, re_review_pending,
+                 review_requested_at, version)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+            id,
+            profile.display_name.as_ref(),
+            profile.legal_name.as_ref().map(AsRef::as_ref),
+            profile.organisation.as_ref().map(AsRef::as_ref),
+            profile.website.as_ref().map(AsRef::as_ref),
+            profile.description.as_ref().map(AsRef::as_ref),
+            profile.country.as_ref().map(AsRef::as_ref),
+            profile.review_status.as_str(),
+            profile.status_before_suspend.map(|s| s.as_str()),
+            profile.re_review_pending,
+            profile.review_requested_at,
+            stored_version(profile.version)?,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to insert the profile of account {id}"))?;
+        Ok(())
+    }
+
+    /// Writes every field of a stored Publisher Profile, its version included.
+    #[tracing::instrument(
+        name = "Update a publisher profile in the database",
+        skip_all,
+        fields(account_id = %profile.account_id.as_uuid())
+    )]
+    async fn update_profile(
+        tx: &mut Transaction<'_, Postgres>,
+        profile: &PublisherProfile,
+    ) -> Result<(), anyhow::Error> {
+        let id = profile.account_id.as_uuid();
+        let updated = sqlx::query!(
+            r#"UPDATE publisher_profiles SET
+                display_name = $2, legal_name = $3, organisation = $4, website = $5,
+                description = $6, country = $7, review_status = $8, status_before_suspend = $9,
+                re_review_pending = $10, review_requested_at = $11, version = $12,
+                updated_at = now()
+            WHERE account_id = $1"#,
+            id,
+            profile.display_name.as_ref(),
+            profile.legal_name.as_ref().map(AsRef::as_ref),
+            profile.organisation.as_ref().map(AsRef::as_ref),
+            profile.website.as_ref().map(AsRef::as_ref),
+            profile.description.as_ref().map(AsRef::as_ref),
+            profile.country.as_ref().map(AsRef::as_ref),
+            profile.review_status.as_str(),
+            profile.status_before_suspend.map(|s| s.as_str()),
+            profile.re_review_pending,
+            profile.review_requested_at,
+            stored_version(profile.version)?,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to update the profile of account {id}"))?;
+
+        if updated.rows_affected() != 1 {
+            bail!("the profile of account {id} is not stored");
+        }
+        Ok(())
+    }
+
+    /// Locks the Publisher Profile's row `FOR UPDATE` until `tx` ends and checks that its stored
+    /// version is still `expected_version`, the one `profile` was read at.
+    #[tracing::instrument(
+        name = "Lock a publisher profile row in the database",
+        skip_all,
+        fields(account_id = %profile.account_id.as_uuid())
+    )]
+    async fn lock_profile_at(
+        tx: &mut Transaction<'_, Postgres>,
+        profile: &PublisherProfile,
+        expected_version: u64,
+    ) -> Result<(), SaveProfileError> {
+        let id = profile.account_id.as_uuid();
+        if expected_version.checked_add(1) != Some(profile.version) {
+            return Err(anyhow!(
+                "the profile of account {id} is at version {}, not one past {expected_version}",
+                profile.version
+            )
+            .into());
+        }
+
+        let stored = Self::lock_profile(tx, &profile.account_id)
+            .await?
+            .ok_or_else(|| anyhow!("the profile of account {id} is not stored"))?;
+        if stored != expected_version {
+            tracing::debug!(stored, expected_version, "profile changed concurrently");
+            return Err(SaveProfileError::Changed);
+        }
+        Ok(())
+    }
+
+    /// Locks the Account's Publisher Profile row `FOR UPDATE` until `tx` ends and reads its
+    /// version, if it has a Profile. A Newsletter write by the Publisher locks it `FOR SHARE`
+    /// first, so it waits for this transaction, and this one for it.
+    async fn lock_profile(
+        tx: &mut Transaction<'_, Postgres>,
+        id: &AccountId,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        let version = sqlx::query_scalar!(
+            r#"SELECT version FROM publisher_profiles WHERE account_id = $1 FOR UPDATE"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock the profile of account {}", id.as_uuid()))?;
+
+        version.map(profile_version).transpose()
+    }
+
+    /// Unpublishes every Published Newsletter that `owner` owns, keeping their Subscriptions,
+    /// and records one `newsletter.unpublished` event per Newsletter after `cause`'s event. The
+    /// caller already locked the owner's Publisher Profile. Returns the Newsletters it
+    /// unpublished.
+    #[tracing::instrument(
+        name = "Unpublish the newsletters of a publisher in the database",
+        skip_all,
+        fields(account_id = %owner.as_uuid(), cause = cause.as_str())
+    )]
+    async fn unpublish_owned(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &AccountId,
+        cause: UnpublishCause,
+        event: &AuditEvent,
+    ) -> Result<Vec<NewsletterId>, anyhow::Error> {
+        // Every Newsletter the owner has, locked in one statement in id order as other
+        // Newsletter writes lock them. The status is read from the locked row, so a write that
+        // committed while this waited is seen.
+        let owned = sqlx::query!(
+            r#"SELECT id, status FROM newsletters WHERE owner_id = $1 ORDER BY id
+            FOR NO KEY UPDATE"#,
+            owner.as_uuid(),
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to lock the newsletters of account {}",
+                owner.as_uuid()
+            )
+        })?;
+        let published: Vec<Uuid> = owned
+            .into_iter()
+            .filter(|n| n.status == NewsletterStatus::Published.as_str())
+            .map(|n| n.id)
+            .collect();
+
+        let mut unpublished = Vec::with_capacity(published.len());
+        for id in &published {
+            let id = NewsletterId::from(*id);
+            audit::record(tx, &cause.event(event, &id)).await?;
+            unpublished.push(id);
+        }
+        let updated = sqlx::query!(
+            r#"UPDATE newsletters SET status = 'unpublished', updated_at = now()
+            WHERE id = ANY($1)"#,
+            &published,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to unpublish the newsletters of account {}",
+                owner.as_uuid()
+            )
+        })?;
+        anyhow::ensure!(
+            u64::try_from(published.len()).ok() == Some(updated.rows_affected()),
+            "unpublished {} newsletters of account {}, but recorded {}",
+            updated.rows_affected(),
+            owner.as_uuid(),
+            published.len()
+        );
+        Ok(unpublished)
+    }
+
+    /// Stores a Verification Token of the Account, as its digest.
+    async fn insert_verification_token(
+        tx: &mut Transaction<'_, Postgres>,
+        id: &AccountId,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"INSERT INTO verification_tokens (id, token_hash, account_id, expires_at)
+            VALUES ($1, $2, $3, $4)"#,
+            Uuid::new_v4(),
+            tokens::digest(token.as_ref()),
+            id.as_uuid(),
+            expires_at,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to store a verification token of account {}",
+                id.as_uuid()
+            )
+        })?;
+        Ok(())
+    }
 }
 
 impl AccessDatastorePort for AccessDatastore {
@@ -445,6 +761,113 @@ impl AccessDatastorePort for AccessDatastore {
     }
 
     #[tracing::instrument(
+        name = "Take over an abandoned publisher sign-up in the database",
+        skip_all,
+        fields(account_id = %account.id().as_uuid())
+    )]
+    async fn take_over_abandoned_sign_up(
+        &self,
+        account: &Account,
+        token: &InviteToken,
+        invited_by: &AccountId,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> Result<(), TakeOverSignUpError> {
+        let id = account.id();
+        let mut tx = self.begin().await?;
+
+        // A resend and a verification lock the Account's row too, so neither can commit a live
+        // token or an activation between these checks and the takeover.
+        let stored = sqlx::query!(
+            r#"SELECT role, status FROM accounts WHERE id = $1 FOR NO KEY UPDATE"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock account {}", id.as_uuid()))?;
+        if !stored.is_some_and(|row| row.role == "publisher" && row.status == "unverified") {
+            tracing::debug!("the account is no longer an unverified publisher");
+            return Err(TakeOverSignUpError::StatusChanged);
+        }
+
+        let live = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                SELECT 1 FROM verification_tokens
+                WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL
+                  AND expires_at > $2
+            ) AS "live!""#,
+            id.as_uuid(),
+            now,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look up the live verification tokens")?;
+        if live {
+            tracing::debug!("the sign-up still has a live verification link");
+            return Err(TakeOverSignUpError::SignUpPending);
+        }
+
+        // An Unverified Account never logged in, so it cannot own a Newsletter; never delete
+        // the Profile of one that somehow does.
+        let owns = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM newsletters WHERE owner_id = $1) AS "owns!""#,
+            id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to look up the newsletters of the account")?;
+        if owns {
+            return Err(anyhow!(
+                "unverified account {} owns newsletters; not taking it over",
+                id.as_uuid()
+            )
+            .into());
+        }
+
+        audit::record(&mut tx, event).await?;
+        sqlx::query!(
+            r#"UPDATE verification_tokens SET replaced_at = now()
+            WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL"#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to replace the verification tokens of account {}",
+                id.as_uuid()
+            )
+        })?;
+        sqlx::query!(
+            r#"DELETE FROM publisher_profiles WHERE account_id = $1"#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to delete the profile of account {}", id.as_uuid()))?;
+        Self::save_account(&mut tx, account)
+            .await
+            .with_context(|| format!("failed to save account {}", id.as_uuid()))?;
+        Self::revoke_usable_invites(&mut tx, &id).await?;
+        sqlx::query!(
+            r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)
+            VALUES ($1, $2, $3, $4, $5)"#,
+            InviteId::new().as_uuid(),
+            id.as_uuid(),
+            tokens::digest(token.as_ref()),
+            invited_by.as_uuid(),
+            expires_at,
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to store an invite of account {}", id.as_uuid()))?;
+
+        tx.commit().await.context("failed to commit the takeover")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(
         name = "Revoke the invites of an account in the database",
         skip_all,
         fields(account_id = %id.as_uuid())
@@ -586,6 +1009,13 @@ impl AccessDatastorePort for AccessDatastore {
         Self::update_account(&mut tx, account).await?;
         Self::revoke_usable_invites(&mut tx, &account.id()).await?;
         Self::revoke_account_sessions(&mut tx, &account.id()).await?;
+        if account.role() == Role::Publisher {
+            // Under the locks a suspension takes, in its order: the Profile, then the
+            // Newsletters.
+            Self::lock_profile(&mut tx, &account.id()).await?;
+            Self::unpublish_owned(&mut tx, &account.id(), UnpublishCause::OwnerRemoved, event)
+                .await?;
+        }
 
         tx.commit().await.context("failed to commit the removal")?;
         Ok(())
@@ -873,6 +1303,467 @@ impl AccessDatastorePort for AccessDatastore {
         .with_context(|| format!("failed to look up session {}", id.as_uuid()))?
         .map(Account::try_from)
         .transpose()
+    }
+
+    #[tracing::instrument(
+        name = "Insert a publisher in the database",
+        skip_all,
+        fields(account_id = %account.id().as_uuid())
+    )]
+    async fn insert_publisher(
+        &self,
+        account: &Account,
+        profile: &PublisherProfile,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> Result<(), InsertPublisherError> {
+        let mut tx = self.begin().await?;
+
+        // The event's Actor is the new Account, which its foreign key needs stored first. The
+        // transaction is tagged before that write, so its Change Record names the Actor too.
+        audit::tag(&mut tx, event.actor()).await?;
+        Self::insert_account(&mut tx, account).await.map_err(|e| {
+            if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
+                tracing::debug!("an account with the email address already exists");
+                InsertPublisherError::EmailTaken
+            } else {
+                anyhow!(e)
+                    .context(format!(
+                        "failed to insert account {}",
+                        account.id().as_uuid()
+                    ))
+                    .into()
+            }
+        })?;
+        audit::record(&mut tx, event).await?;
+        Self::insert_profile(&mut tx, profile).await?;
+        Self::insert_verification_token(&mut tx, &account.id(), token, expires_at).await?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the publisher")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Find a verification token in the database", skip_all)]
+    async fn find_verification(
+        &self,
+        token: &VerificationToken,
+    ) -> Result<Option<StoredVerification>, anyhow::Error> {
+        let row = sqlx::query!(
+            r#"SELECT t.expires_at, a.id, a.email, a.role, a.status
+            FROM verification_tokens t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.replaced_at IS NULL"#,
+            tokens::digest(token.as_ref()),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a verification token")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let account = Account::try_from(AccountRow {
+            id: row.id,
+            email: row.email,
+            role: row.role,
+            status: row.status,
+        })?;
+        Ok(Some(StoredVerification {
+            account,
+            expires_at: row.expires_at,
+        }))
+    }
+
+    #[tracing::instrument(
+        name = "Consume a verification in the database",
+        skip_all,
+        fields(account_id = %account.id().as_uuid())
+    )]
+    async fn consume_verification(
+        &self,
+        token: &VerificationToken,
+        account: &Account,
+        hash: &PasswordHash,
+        event: &AuditEvent,
+    ) -> Result<(), ConsumeVerificationError> {
+        let mut tx = self.begin().await?;
+        audit::record(&mut tx, event).await?;
+
+        // Guarded on the stored status: a concurrent use of the token that verified the Account
+        // first holds the row until it commits, and Postgres then checks the condition again
+        // against the row it committed.
+        let updated = sqlx::query!(
+            r#"UPDATE accounts SET email = $2, role = $3, status = $4, updated_at = now()
+            WHERE id = $1 AND status = 'unverified'"#,
+            account.id().as_uuid(),
+            account.email().as_ref(),
+            account.role().as_str(),
+            account.status().as_str(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("failed to verify account {}", account.id().as_uuid()))?;
+        if updated.rows_affected() == 0 {
+            tracing::debug!("account is no longer unverified");
+            return Err(ConsumeVerificationError::AlreadyUsed);
+        }
+
+        // The Account's row is held now, and a resend holds it while it replaces tokens, so this
+        // statement sees any resend that committed after the caller looked the token up. Locks
+        // are taken Account first, then tokens, as a resend takes them.
+        let usable = sqlx::query_scalar!(
+            r#"SELECT used_at IS NULL AND replaced_at IS NULL AS "usable!"
+            FROM verification_tokens
+            WHERE token_hash = $1 AND account_id = $2
+            FOR UPDATE"#,
+            tokens::digest(token.as_ref()),
+            account.id().as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock the verification token")?;
+        if usable != Some(true) {
+            // Dropping the transaction rolls back the Account's activation.
+            tracing::debug!("the verification token was used or replaced since it was looked up");
+            return Err(ConsumeVerificationError::AlreadyUsed);
+        }
+
+        Self::save_password(&mut tx, &account.id(), hash).await?;
+        sqlx::query!(
+            r#"UPDATE verification_tokens SET used_at = now()
+            WHERE account_id = $1 AND used_at IS NULL"#,
+            account.id().as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to mark the verification tokens of account {} used",
+                account.id().as_uuid()
+            )
+        })?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the verification")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
+    async fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, anyhow::Error> {
+        let deleted = sqlx::query!(
+            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
+            before,
+        )
+        .execute(self.client.pool())
+        .await
+        .context("failed to delete old verification requests")?
+        .rows_affected();
+        Ok(deleted)
+    }
+
+    #[tracing::instrument(name = "Record a verification request in the database", skip_all)]
+    async fn record_verification_request(
+        &self,
+        email: &EmailAddress,
+        now: DateTime<Utc>,
+        period_start: DateTime<Utc>,
+        max: usize,
+    ) -> Result<RequestOutcome, anyhow::Error> {
+        let max = i64::try_from(max).context("the verification request limit is too large")?;
+        let mut tx = self.begin().await?;
+
+        // Requests for one address run one at a time, whether or not it has any rows yet, so
+        // the count below cannot miss a concurrent request's insert. The lock ends with the
+        // transaction.
+        sqlx::query_scalar!(
+            r#"SELECT true AS "locked!"
+            FROM pg_advisory_xact_lock(hashtext('jarida.verification_requests'), hashtext(lower($1)))"#,
+            email.as_ref(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to lock the verification requests of an address")?;
+
+        // Requests before the period's start no longer count, so they are forgotten.
+        sqlx::query!(
+            r#"DELETE FROM verification_requests
+            WHERE lower(email) = lower($1) AND requested_at < $2"#,
+            email.as_ref(),
+            period_start,
+        )
+        .execute(&mut *tx)
+        .await
+        .context("failed to prune old verification requests")?;
+
+        let made = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM verification_requests
+            WHERE lower(email) = lower($1) AND requested_at >= $2"#,
+            email.as_ref(),
+            period_start,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to count verification requests")?;
+        if made >= max {
+            tracing::debug!("the address is over the verification request limit");
+            return Ok(RequestOutcome::Limited);
+        }
+
+        sqlx::query!(
+            r#"INSERT INTO verification_requests (email, requested_at) VALUES ($1, $2)"#,
+            email.as_ref(),
+            now,
+        )
+        .execute(&mut *tx)
+        .await
+        .context("failed to record a verification request")?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the verification request")?;
+        Ok(RequestOutcome::Allowed)
+    }
+
+    #[tracing::instrument(
+        name = "Replace a verification token in the database",
+        skip_all,
+        fields(account_id = %id.as_uuid())
+    )]
+    async fn replace_verification_token(
+        &self,
+        id: &AccountId,
+        token: &VerificationToken,
+        expires_at: DateTime<Utc>,
+        event: &AuditEvent,
+    ) -> Result<(), anyhow::Error> {
+        let mut tx = self.begin().await?;
+
+        // Waits for, and is waited for by, a verification of the Account.
+        let stored = Self::lock_account(&mut tx, id).await?;
+        if stored != Some(AccountStatus::Unverified) {
+            tracing::debug!(?stored, "account is no longer unverified");
+            return Ok(());
+        }
+
+        audit::record(&mut tx, event).await?;
+        sqlx::query!(
+            r#"UPDATE verification_tokens SET replaced_at = now()
+            WHERE account_id = $1 AND used_at IS NULL AND replaced_at IS NULL"#,
+            id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to replace the verification tokens of account {}",
+                id.as_uuid()
+            )
+        })?;
+        Self::insert_verification_token(&mut tx, id, token, expires_at).await?;
+
+        tx.commit()
+            .await
+            .context("failed to commit the verification token")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Find a publisher profile in the database",
+        skip_all,
+        fields(account_id = %id.as_uuid())
+    )]
+    async fn find_publisher_profile(
+        &self,
+        id: &AccountId,
+    ) -> Result<Option<PublisherProfile>, anyhow::Error> {
+        sqlx::query_as!(
+            ProfileRow,
+            r#"SELECT account_id, display_name, legal_name, organisation, website, description,
+                country, review_status, status_before_suspend, re_review_pending,
+                review_requested_at, version
+            FROM publisher_profiles WHERE account_id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to look up the profile of account {}", id.as_uuid()))?
+        .map(PublisherProfile::try_from)
+        .transpose()
+    }
+
+    #[tracing::instrument(
+        name = "Find a publisher in the database",
+        skip_all,
+        fields(account_id = %id.as_uuid())
+    )]
+    async fn find_publisher_detail(
+        &self,
+        id: &AccountId,
+    ) -> Result<Option<PublisherDetail>, anyhow::Error> {
+        let row = sqlx::query!(
+            r#"SELECT a.email, a.created_at,
+                p.account_id, p.display_name, p.legal_name, p.organisation, p.website,
+                p.description, p.country, p.review_status, p.status_before_suspend,
+                p.re_review_pending, p.review_requested_at, p.version
+            FROM publisher_profiles p
+            JOIN accounts a ON a.id = p.account_id
+            WHERE p.account_id = $1 AND a.role = 'publisher' AND a.status <> 'removed'"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to look up publisher {}", id.as_uuid()))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let context = || format!("account {} is stored with invalid data", id.as_uuid());
+        let email = EmailAddress::new(&row.email).with_context(context)?;
+        let profile = PublisherProfile::try_from(ProfileRow {
+            account_id: row.account_id,
+            display_name: row.display_name,
+            legal_name: row.legal_name,
+            organisation: row.organisation,
+            website: row.website,
+            description: row.description,
+            country: row.country,
+            review_status: row.review_status,
+            status_before_suspend: row.status_before_suspend,
+            re_review_pending: row.re_review_pending,
+            review_requested_at: row.review_requested_at,
+            version: row.version,
+        })?;
+
+        let newsletters = sqlx::query!(
+            r#"SELECT id, name, status FROM newsletters WHERE owner_id = $1 ORDER BY created_at, id"#,
+            id.as_uuid(),
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to list the newsletters of publisher {}",
+                id.as_uuid()
+            )
+        })?
+        .into_iter()
+        .map(|n| {
+            let context = || format!("newsletter {} is stored with invalid data", n.id);
+            let purged = n.status == "purged";
+            // A purged Newsletter is Permanently Deleted.
+            let status = if purged {
+                NewsletterStatus::Deleted
+            } else {
+                NewsletterStatus::try_from(n.status.as_str()).with_context(context)?
+            };
+            Ok(NewsletterSummary {
+                id: NewsletterId::from(n.id),
+                name: NewsletterName::new(&n.name).with_context(context)?,
+                status,
+                purged,
+            })
+        })
+        .collect::<Result<Vec<_>, anyhow::Error>>()?;
+
+        Ok(Some(PublisherDetail {
+            profile,
+            email,
+            created_at: row.created_at,
+            newsletters,
+        }))
+    }
+
+    #[tracing::instrument(name = "List the publisher review queue in the database", skip_all)]
+    async fn list_review_queue(
+        &self,
+        status: Option<ReviewStatus>,
+        page: Page,
+    ) -> Result<Vec<PublisherProfile>, anyhow::Error> {
+        // Only Publishers: a former Publisher invited back as an Admin keeps their Profile row.
+        // With no status: waiting for an Admin, re-reviews first. With one, that status alone, so
+        // the first sort key is the same for every row and the rest orders them.
+        sqlx::query_as!(
+            ProfileRow,
+            r#"SELECT p.account_id, p.display_name, p.legal_name, p.organisation, p.website,
+                p.description, p.country, p.review_status, p.status_before_suspend,
+                p.re_review_pending, p.review_requested_at, p.version
+            FROM publisher_profiles p
+            JOIN accounts a ON a.id = p.account_id
+            WHERE a.role = 'publisher'
+              AND a.status <> 'removed'
+              AND CASE
+                    WHEN $1::text IS NULL
+                        THEN p.review_status IN ('awaiting_re_review', 'awaiting_review')
+                    ELSE p.review_status = $1
+                  END
+            ORDER BY p.review_status = 'awaiting_review', p.review_requested_at, p.account_id
+            LIMIT $2 OFFSET $3"#,
+            status.map(|s| s.as_str()),
+            i64::from(page.per_page()),
+            i64::try_from(page.offset()).context("the page offset is too large")?,
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .context("failed to list the publisher review queue")?
+        .into_iter()
+        .map(PublisherProfile::try_from)
+        .collect()
+    }
+
+    #[tracing::instrument(
+        name = "Save a publisher profile in the database",
+        skip_all,
+        fields(account_id = %profile.account_id.as_uuid())
+    )]
+    async fn save_profile(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_version: u64,
+    ) -> Result<(), SaveProfileError> {
+        let mut tx = self.begin().await?;
+        audit::record(&mut tx, event).await?;
+        Self::lock_profile_at(&mut tx, profile, expected_version).await?;
+        Self::update_profile(&mut tx, profile).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the publisher profile")?;
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Suspend a publisher in the database",
+        skip_all,
+        fields(account_id = %profile.account_id.as_uuid())
+    )]
+    async fn suspend_publisher(
+        &self,
+        profile: &PublisherProfile,
+        event: &AuditEvent,
+        expected_version: u64,
+    ) -> Result<Vec<NewsletterId>, SaveProfileError> {
+        let mut tx = self.begin().await?;
+        audit::record(&mut tx, event).await?;
+        Self::lock_profile_at(&mut tx, profile, expected_version).await?;
+        Self::update_profile(&mut tx, profile).await?;
+        let unpublished = Self::unpublish_owned(
+            &mut tx,
+            &profile.account_id,
+            UnpublishCause::Suspended,
+            event,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .context("failed to commit the suspension")?;
+        Ok(unpublished)
     }
 }
 

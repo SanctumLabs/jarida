@@ -80,6 +80,8 @@ impl TestNewsletters {
             .insert(
                 &newsletter,
                 Self::purgeable_before(),
+                None,
+                None,
                 &self.event(AuditAction::NewsletterCreated, &newsletter),
             )
             .await
@@ -102,6 +104,17 @@ impl TestNewsletters {
         newsletter
     }
 
+    /// Unpublishes `newsletter`, stored Published, and commits.
+    pub async fn unpublish(&self, newsletter: &mut Newsletter) {
+        newsletter.unpublish().unwrap();
+        self.save(
+            newsletter,
+            NewsletterStatus::Published,
+            AuditAction::NewsletterUnpublished,
+        )
+        .await;
+    }
+
     /// Deletes `newsletter`, stored with status `read_status`, and commits.
     pub async fn delete(&self, newsletter: &mut Newsletter) {
         let read_status = newsletter.status();
@@ -122,6 +135,7 @@ impl TestNewsletters {
             .update(
                 newsletter,
                 read_status,
+                None,
                 Self::purgeable_before(),
                 &self.event(action, newsletter),
             )

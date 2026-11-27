@@ -24,7 +24,8 @@ use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, Confi
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
-    RemoveImageError, RestoreNewsletterError, UpdateNewsletter, UpdateNewsletterError,
+    RemoveImageError, RestoreNewsletterError, UnpublishError, UpdateNewsletter,
+    UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
@@ -37,6 +38,8 @@ use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
+use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
+use crate::inbound::http::publishers::sign_up_ip_limit::SignUpIpLimit;
 
 /// Implements [`AdminServicePort`] for `$service`, every method `unimplemented!()`, for tests of
 /// handlers that never call it.
@@ -363,6 +366,9 @@ pub(crate) async fn send_admin_subscriptions(
         web::Data::new(service.clone()),
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(UnusedNewsletterService),
+        web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -401,6 +407,14 @@ macro_rules! unimplemented_newsletter_admin_operations {
             _: &NewsletterId,
         ) -> Result<Newsletter, PublishNewsletterError> {
             unimplemented!("this test never publishes a newsletter")
+        }
+
+        async fn unpublish(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &NewsletterId,
+        ) -> Result<Newsletter, UnpublishError> {
+            unimplemented!("this test never unpublishes a newsletter")
         }
 
         async fn delete(
@@ -495,6 +509,12 @@ impl NewsletterServicePort for UnusedNewsletterService {
 pub(crate) enum NewsletterOutcome {
     Succeeds,
     Forbidden,
+    /// `restore`: the Publisher may write but must be Verified first.
+    NotVerified,
+    /// Image uploads: the Publisher may write but must be reviewed first.
+    NotReviewed,
+    /// `create`: an unreviewed Publisher already owns as many Newsletters as they may.
+    LimitReached,
     NotFound,
     NameTaken,
     Deleted,
@@ -591,6 +611,15 @@ impl StubNewsletterService {
         }
     }
 
+    /// Whether the stub holds `id` but `caller` may not manage it, by the domain's own rule: such
+    /// a Newsletter is, to them, not there.
+    fn hidden_from(&self, caller: &AuthenticatedAccount, id: &NewsletterId) -> bool {
+        use crate::domain::newsletter::permission::may_manage;
+        self.newsletters
+            .iter()
+            .any(|n| n.id() == id && !may_manage(caller, n))
+    }
+
     fn found(&self, id: Option<&NewsletterId>) -> Newsletter {
         self.newsletters
             .iter()
@@ -614,6 +643,7 @@ impl NewsletterServicePort for StubNewsletterService {
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(None)),
             NewsletterOutcome::Forbidden => Err(CreateNewsletterError::Forbidden),
+            NewsletterOutcome::LimitReached => Err(CreateNewsletterError::LimitReached),
             NewsletterOutcome::NameTaken => Err(CreateNewsletterError::NameTaken),
             _ => Err(self.unexpected("create").into()),
         }
@@ -621,7 +651,7 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn update(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
         req: UpdateNewsletter,
     ) -> Result<Newsletter, UpdateNewsletterError> {
@@ -631,6 +661,15 @@ impl NewsletterServicePort for StubNewsletterService {
             req.name.as_ref().map(|n| n.to_string()),
             req.description.as_ref().map(|d| d.as_ref().to_string())
         ));
+        if self.hidden_from(caller, id) {
+            return Err(UpdateNewsletterError::NotFound);
+        }
+        if caller
+            .publisher
+            .is_some_and(|standing| !standing.review_status.may_write())
+        {
+            return Err(UpdateNewsletterError::Forbidden);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(UpdateNewsletterError::Forbidden),
@@ -643,10 +682,13 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn publish(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, PublishNewsletterError> {
         self.record(format!("publish {}", id.as_uuid()));
+        if self.hidden_from(caller, id) {
+            return Err(PublishNewsletterError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => {
                 let mut newsletter = self.found(Some(id));
@@ -662,12 +704,39 @@ impl NewsletterServicePort for StubNewsletterService {
         }
     }
 
+    async fn unpublish(
+        &self,
+        caller: &AuthenticatedAccount,
+        id: &NewsletterId,
+    ) -> Result<Newsletter, UnpublishError> {
+        self.record(format!("unpublish {}", id.as_uuid()));
+        if self.hidden_from(caller, id) {
+            return Err(UnpublishError::NotFound);
+        }
+        match self.admin {
+            NewsletterOutcome::Succeeds => {
+                // The entity decides, as in the real service: a Draft or Deleted one is refused.
+                let mut newsletter = self.found(Some(id));
+                newsletter
+                    .unpublish()
+                    .map_err(|_| UnpublishError::NotPublished)?;
+                Ok(newsletter)
+            }
+            NewsletterOutcome::Forbidden => Err(UnpublishError::Forbidden),
+            NewsletterOutcome::NotFound => Err(UnpublishError::NotFound),
+            _ => Err(self.unexpected("unpublish").into()),
+        }
+    }
+
     async fn delete(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, DeleteNewsletterError> {
         self.record(format!("delete {}", id.as_uuid()));
+        if self.hidden_from(caller, id) {
+            return Err(DeleteNewsletterError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => {
                 let mut newsletter = self.found(Some(id));
@@ -683,13 +752,17 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn restore(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, RestoreNewsletterError> {
         self.record(format!("restore {}", id.as_uuid()));
+        if self.hidden_from(caller, id) {
+            return Err(RestoreNewsletterError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(RestoreNewsletterError::Forbidden),
+            NewsletterOutcome::NotVerified => Err(RestoreNewsletterError::NotVerified),
             NewsletterOutcome::NotFound => Err(RestoreNewsletterError::NotFound),
             NewsletterOutcome::NotDeleted => Err(RestoreNewsletterError::NotDeleted),
             NewsletterOutcome::PermanentlyDeleted => {
@@ -701,7 +774,7 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn start_image_upload(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
         kind: ImageKind,
         content_type: ImageContentType,
@@ -713,9 +786,13 @@ impl NewsletterServicePort for StubNewsletterService {
             kind.as_str(),
             content_type.as_str()
         ));
+        if self.hidden_from(caller, id) {
+            return Err(ImageUploadError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.upload.clone()),
             NewsletterOutcome::Forbidden => Err(ImageUploadError::Forbidden),
+            NewsletterOutcome::NotReviewed => Err(ImageUploadError::NotReviewed),
             NewsletterOutcome::NotFound => Err(ImageUploadError::NotFound),
             NewsletterOutcome::Deleted => Err(ImageUploadError::Deleted),
             NewsletterOutcome::TooLarge => Err(ImageUploadError::TooLarge),
@@ -726,7 +803,7 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn confirm_image(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
         kind: ImageKind,
         key: ObjectKey,
@@ -737,9 +814,13 @@ impl NewsletterServicePort for StubNewsletterService {
             kind.as_str(),
             key.as_ref()
         ));
+        if self.hidden_from(caller, id) {
+            return Err(ConfirmImageError::NotFound);
+        }
         match &self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(ConfirmImageError::Forbidden),
+            NewsletterOutcome::NotReviewed => Err(ConfirmImageError::NotReviewed),
             NewsletterOutcome::NotFound => Err(ConfirmImageError::NotFound),
             NewsletterOutcome::Deleted => Err(ConfirmImageError::Deleted),
             NewsletterOutcome::NotPending => Err(ConfirmImageError::NotPending),
@@ -750,11 +831,14 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn remove_image(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
         kind: ImageKind,
     ) -> Result<Newsletter, RemoveImageError> {
         self.record(format!("remove_image {} {}", id.as_uuid(), kind.as_str()));
+        if self.hidden_from(caller, id) {
+            return Err(RemoveImageError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => Ok(self.found(Some(id))),
             NewsletterOutcome::Forbidden => Err(RemoveImageError::Forbidden),
@@ -766,22 +850,30 @@ impl NewsletterServicePort for StubNewsletterService {
 
     async fn list_for_admins(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
     ) -> Result<Vec<Newsletter>, ListNewslettersError> {
+        use crate::domain::newsletter::permission::may_manage;
         self.record("list_for_admins".to_string());
         match self.admin {
-            NewsletterOutcome::Succeeds => Ok(self.newsletters.clone()),
-            NewsletterOutcome::Forbidden => Err(ListNewslettersError::Forbidden),
+            NewsletterOutcome::Succeeds => Ok(self
+                .newsletters
+                .iter()
+                .filter(|n| may_manage(caller, n))
+                .cloned()
+                .collect()),
             _ => Err(self.unexpected("list_for_admins").into()),
         }
     }
 
     async fn get_for_admins(
         &self,
-        _: &AuthenticatedAccount,
+        caller: &AuthenticatedAccount,
         id: &NewsletterId,
     ) -> Result<Newsletter, GetNewsletterError> {
         self.record(format!("get_for_admins {}", id.as_uuid()));
+        if self.hidden_from(caller, id) {
+            return Err(GetNewsletterError::NotFound);
+        }
         match self.admin {
             NewsletterOutcome::Succeeds => self
                 .newsletters
@@ -789,7 +881,6 @@ impl NewsletterServicePort for StubNewsletterService {
                 .find(|n| n.id() == id)
                 .cloned()
                 .ok_or(GetNewsletterError::NotFound),
-            NewsletterOutcome::Forbidden => Err(GetNewsletterError::Forbidden),
             NewsletterOutcome::NotFound => Err(GetNewsletterError::NotFound),
             _ => Err(self.unexpected("get_for_admins").into()),
         }
@@ -864,6 +955,10 @@ pub(crate) enum Outcome {
     NotFound,
     AlreadyActive,
     LastOwner,
+    /// `invite_admin`: the address belongs to a Publisher Account.
+    IsPublisher,
+    /// `invite_admin`: the address has an Unverified sign-up whose link is still live.
+    SignUpPending,
 }
 
 /// Both access ports for the admin handler tests.
@@ -889,6 +984,7 @@ impl StubAccessService {
             caller: AuthenticatedAccount {
                 account,
                 session_id: SessionId::new(),
+                publisher: None,
             },
             outcome,
             listed: Vec::new(),
@@ -898,6 +994,14 @@ impl StubAccessService {
 
     pub fn owner(outcome: Outcome) -> Self {
         Self::new(Role::Owner, outcome)
+    }
+
+    /// A caller who is an Active Publisher with this Review Status.
+    pub fn publisher(review_status: crate::domain::access::values::ReviewStatus) -> Self {
+        use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
+        let mut service = Self::new(Role::Publisher, Outcome::Succeeds);
+        service.caller.publisher = Some(PublisherStanding { review_status });
+        service
     }
 
     pub fn calls(&self) -> Vec<String> {
@@ -958,6 +1062,8 @@ impl AdminServicePort for StubAccessService {
             Outcome::Forbidden => Err(InviteAdminError::Forbidden),
             Outcome::NotFound => Err(InviteAdminError::NotFound),
             Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
+            Outcome::IsPublisher => Err(InviteAdminError::IsPublisher),
+            Outcome::SignUpPending => Err(InviteAdminError::SignUpPending),
             Outcome::LastOwner => {
                 Err(anyhow::anyhow!("unexpected outcome for invite_admin").into())
             }
@@ -975,7 +1081,7 @@ impl AdminServicePort for StubAccessService {
             Outcome::Forbidden => Err(InviteAdminError::Forbidden),
             Outcome::NotFound => Err(InviteAdminError::NotFound),
             Outcome::AlreadyActive => Err(InviteAdminError::AlreadyActive),
-            Outcome::LastOwner => {
+            Outcome::LastOwner | Outcome::IsPublisher | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for resend_invite").into())
             }
         }
@@ -991,7 +1097,10 @@ impl AdminServicePort for StubAccessService {
             Outcome::Succeeds => Ok(()),
             Outcome::Forbidden => Err(RevokeInviteError::Forbidden),
             Outcome::NotFound => Err(RevokeInviteError::NotFound),
-            Outcome::AlreadyActive | Outcome::LastOwner => {
+            Outcome::AlreadyActive
+            | Outcome::LastOwner
+            | Outcome::IsPublisher
+            | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for revoke_invite").into())
             }
         }
@@ -1008,7 +1117,7 @@ impl AdminServicePort for StubAccessService {
             Outcome::Forbidden => Err(RemoveAccountError::Forbidden),
             Outcome::NotFound => Err(RemoveAccountError::NotFound),
             Outcome::LastOwner => Err(RemoveAccountError::LastOwner),
-            Outcome::AlreadyActive => {
+            Outcome::AlreadyActive | Outcome::IsPublisher | Outcome::SignUpPending => {
                 Err(anyhow::anyhow!("unexpected outcome for remove_account").into())
             }
         }
@@ -1040,6 +1149,9 @@ pub(crate) async fn send(
         web::Data::new(UnusedSubscriptionService),
         web::Data::new(service.clone()),
         web::Data::new(UnusedNewsletterService),
+        web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1062,6 +1174,9 @@ pub(crate) async fn send_newsletters(
         web::Data::new(UnusedSubscriptionService),
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(service.clone()),
+        web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, request.to_request()).await;
@@ -1100,6 +1215,9 @@ pub(crate) async fn get_public(
         web::Data::new(UnusedSubscriptionService),
         web::Data::new(UnusedAccessService),
         web::Data::new(service.clone()),
+        web::Data::new(UnusedPublisherService),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
     )))
     .await;
     let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
@@ -1125,6 +1243,7 @@ pub(crate) fn newsletter_fixture(
     use chrono::Utc;
 
     let name = NewsletterName::new(name).unwrap();
+    let creator = AccountId::new();
     let stamp = || Stamp {
         at: Utc::now(),
         by: AccountId::new(),
@@ -1134,8 +1253,10 @@ pub(crate) fn newsletter_fixture(
         name.clone(),
         Slug::from_name(&name),
         Description::new("Notes on writing").unwrap(),
-        AccountId::new(),
+        creator,
+        creator,
         status,
+        (status == NewsletterStatus::Deleted).then_some(NewsletterStatus::Published),
         (status != NewsletterStatus::Draft).then(stamp),
         (status == NewsletterStatus::Deleted).then(stamp),
         icon.map(|k| ObjectKey::new(k.to_string()).unwrap()),
@@ -1153,6 +1274,7 @@ pub(crate) fn deleted_fixture(name: &str, days_ago: i64) -> Newsletter {
     use chrono::{TimeDelta, Utc};
 
     let name = NewsletterName::new(name).unwrap();
+    let creator = AccountId::new();
     let stamp = |at| Stamp {
         at,
         by: AccountId::new(),
@@ -1162,10 +1284,708 @@ pub(crate) fn deleted_fixture(name: &str, days_ago: i64) -> Newsletter {
         name.clone(),
         Slug::from_name(&name),
         Description::new("Notes on writing").unwrap(),
-        AccountId::new(),
+        creator,
+        creator,
         NewsletterStatus::Deleted,
+        Some(NewsletterStatus::Draft),
         None,
         Some(stamp(Utc::now() - TimeDelta::days(days_ago))),
+        None,
+        None,
+    )
+}
+
+/// The review operations of [`PublisherServicePort`], each `unimplemented!()`: no route reaches
+/// them yet.
+macro_rules! unimplemented_publisher_review_operations {
+    () => {
+        async fn review_queue(
+            &self,
+            _: &AuthenticatedAccount,
+            _: Option<crate::domain::access::values::ReviewStatus>,
+            _: Page,
+        ) -> Result<
+            Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
+            crate::domain::access::ports::dto::publisher::ReviewQueueError,
+        > {
+            unimplemented!("this test never lists the review queue")
+        }
+
+        async fn get_publisher(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &AccountId,
+        ) -> Result<
+            crate::domain::access::ports::dto::publisher::PublisherDetail,
+            crate::domain::access::ports::dto::publisher::GetPublisherError,
+        > {
+            unimplemented!("this test never gets a publisher")
+        }
+
+        async fn verify(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &AccountId,
+            _: u64,
+        ) -> Result<
+            crate::domain::access::entities::publisher_profile::PublisherProfile,
+            crate::domain::access::ports::dto::publisher::ReviewError,
+        > {
+            unimplemented!("this test never verifies a publisher")
+        }
+
+        async fn reject(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &AccountId,
+            _: &crate::domain::access::values::Reason,
+            _: u64,
+        ) -> Result<
+            crate::domain::access::entities::publisher_profile::PublisherProfile,
+            crate::domain::access::ports::dto::publisher::ReviewError,
+        > {
+            unimplemented!("this test never rejects a publisher")
+        }
+
+        async fn suspend(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &AccountId,
+            _: &crate::domain::access::values::Reason,
+        ) -> Result<
+            crate::domain::access::entities::publisher_profile::PublisherProfile,
+            crate::domain::access::ports::dto::publisher::ReviewError,
+        > {
+            unimplemented!("this test never suspends a publisher")
+        }
+
+        async fn reinstate(
+            &self,
+            _: &AuthenticatedAccount,
+            _: &AccountId,
+        ) -> Result<
+            crate::domain::access::entities::publisher_profile::PublisherProfile,
+            crate::domain::access::ports::dto::publisher::ReviewError,
+        > {
+            unimplemented!("this test never reinstates a publisher")
+        }
+    };
+}
+
+/// A [`PublisherServicePort`] for tests of other resources: every method is `unimplemented!()`.
+#[derive(Debug, Clone)]
+pub(crate) struct UnusedPublisherService;
+
+impl crate::domain::access::ports::publisher_service::PublisherServicePort
+    for UnusedPublisherService
+{
+    async fn sign_up(
+        &self,
+        _: &crate::domain::access::ports::dto::publisher::SignUp,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::SignUpError> {
+        unimplemented!("this test never signs up")
+    }
+
+    async fn verify_email(
+        &self,
+        _: &crate::domain::access::values::VerificationToken,
+        _: &crate::domain::access::values::Password,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::VerifyEmailError> {
+        unimplemented!("this test never verifies an email address")
+    }
+
+    async fn resend_verification(
+        &self,
+        _: &EmailAddress,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::ResendVerificationError> {
+        unimplemented!("this test never resends a verification")
+    }
+
+    async fn get_profile(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ProfileError,
+    > {
+        unimplemented!("this test never reads a profile")
+    }
+
+    async fn update_profile(
+        &self,
+        _: &AuthenticatedAccount,
+        _: crate::domain::access::entities::publisher_profile::ProfileChanges,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ProfileError,
+    > {
+        unimplemented!("this test never edits a profile")
+    }
+
+    async fn request_review(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::RequestReviewError,
+    > {
+        unimplemented!("this test never requests review")
+    }
+
+    unimplemented_publisher_review_operations!();
+}
+
+/// How a [`StubPublisherService`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublisherOutcome {
+    Succeeds,
+    Forbidden,
+    /// `verify_email`: the token is unknown, used or replaced.
+    UnknownToken,
+    /// `verify_email`: the token has expired.
+    Expired,
+    /// `update_profile`: other writes kept storing the Profile.
+    Conflict,
+    /// The review operations: no such Publisher.
+    NotFound,
+    /// `request_review` and the review operations: the Review Status does not allow it.
+    WrongStatus,
+    /// `verify` and `reject`: the Profile is no longer the version the Admin viewed.
+    Changed,
+    /// `request_review`: these fields are missing.
+    Missing(Vec<&'static str>),
+    /// An unexpected failure, whose cause must not reach the client.
+    Fails,
+}
+
+/// The Publisher service for the handler tests.
+///
+/// Sign-up and resend always succeed unless `outcome` is `Fails`, as the real service answers
+/// `Ok` whether or not the address has an Account. The other operations answer with `outcome`;
+/// on `Succeeds` the Profile operations answer with `profile` (an edit applies its changes to a
+/// copy). Each call is recorded in `calls`, never with a password.
+///
+/// The handlers run sign-up and resend detached from the request, so a test waits for them with
+/// [`Self::finished`]. With a `gate` ([`Self::gated`]), sign-up and resend wait for the test to
+/// add a permit to it before they finish.
+#[derive(Debug, Clone)]
+pub(crate) struct StubPublisherService {
+    pub outcome: PublisherOutcome,
+    pub profile: crate::domain::access::entities::publisher_profile::PublisherProfile,
+    /// What `review_queue` lists, in this order: the stub does not sort or filter.
+    pub queue: Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
+    /// What `get_publisher` shows.
+    pub detail: crate::domain::access::ports::dto::publisher::PublisherDetail,
+    pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// One permit per sign-up or resend that finished.
+    pub done: std::sync::Arc<tokio::sync::Semaphore>,
+    /// When set, each sign-up or resend takes a permit from it before finishing.
+    pub gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+impl StubPublisherService {
+    pub fn new(outcome: PublisherOutcome) -> Self {
+        use crate::domain::access::entities::publisher_profile::PublisherProfile;
+        use crate::domain::access::ports::dto::publisher::PublisherDetail;
+        use crate::domain::access::values::DisplayName;
+        let profile = PublisherProfile::new(AccountId::new(), DisplayName::new("Ada").unwrap());
+        Self {
+            outcome,
+            detail: PublisherDetail {
+                profile: profile.clone(),
+                email: EmailAddress::new("ada@example.com").unwrap(),
+                created_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+                newsletters: Vec::new(),
+            },
+            queue: Vec::new(),
+            profile,
+            calls: Default::default(),
+            done: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            gate: None,
+        }
+    }
+
+    /// A stub whose sign-ups and resends block until the test adds a permit to the gate.
+    pub fn gated(outcome: PublisherOutcome) -> (Self, std::sync::Arc<tokio::sync::Semaphore>) {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let mut stub = Self::new(outcome);
+        stub.gate = Some(gate.clone());
+        (stub, gate)
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// Wait until `n` sign-ups or resends have finished, failing after five seconds.
+    pub async fn finished(&self, n: u32) {
+        let finished =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.done.acquire_many(n))
+                .await
+                .expect("the detached service calls did not finish")
+                .unwrap();
+        finished.forget();
+    }
+
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    /// The end of a sign-up or resend: wait for the gate if there is one, then signal `done`.
+    async fn finish_detached(&self) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        self.done.add_permits(1);
+    }
+
+    /// A review operation's answer: the Profile in `now`, or the `outcome`'s refusal.
+    fn reviewed(
+        &self,
+        operation: &str,
+        now: crate::domain::access::values::ReviewStatus,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ReviewError;
+        match self.outcome {
+            PublisherOutcome::Succeeds => {
+                let mut profile = self.profile.clone();
+                profile.review_status = now;
+                Ok(profile)
+            }
+            PublisherOutcome::Forbidden => Err(ReviewError::Forbidden),
+            PublisherOutcome::NotFound => Err(ReviewError::NotFound),
+            PublisherOutcome::WrongStatus => Err(ReviewError::WrongStatus),
+            PublisherOutcome::Changed => Err(ReviewError::Changed),
+            _ => Err(self.unexpected(operation).into()),
+        }
+    }
+
+    fn unexpected(&self, operation: &str) -> anyhow::Error {
+        if self.outcome == PublisherOutcome::Fails {
+            anyhow::anyhow!(STUB_CAUSE)
+        } else {
+            anyhow::anyhow!("unexpected outcome for {operation}")
+        }
+    }
+}
+
+impl crate::domain::access::ports::publisher_service::PublisherServicePort
+    for StubPublisherService
+{
+    async fn sign_up(
+        &self,
+        req: &crate::domain::access::ports::dto::publisher::SignUp,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::SignUpError> {
+        self.record(format!("sign_up {} {}", req.email, req.display_name));
+        self.finish_detached().await;
+        match self.outcome {
+            PublisherOutcome::Fails => Err(self.unexpected("sign_up").into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn verify_email(
+        &self,
+        token: &crate::domain::access::values::VerificationToken,
+        _: &crate::domain::access::values::Password,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::VerifyEmailError> {
+        use crate::domain::access::ports::dto::publisher::VerifyEmailError;
+        self.record(format!("verify_email {}", token.as_ref()));
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(()),
+            PublisherOutcome::UnknownToken => Err(VerifyEmailError::UnknownToken),
+            PublisherOutcome::Expired => Err(VerifyEmailError::Expired),
+            _ => Err(self.unexpected("verify_email").into()),
+        }
+    }
+
+    async fn resend_verification(
+        &self,
+        email: &EmailAddress,
+    ) -> Result<(), crate::domain::access::ports::dto::publisher::ResendVerificationError> {
+        self.record(format!("resend_verification {email}"));
+        self.finish_detached().await;
+        match self.outcome {
+            PublisherOutcome::Fails => Err(self.unexpected("resend_verification").into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn get_profile(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ProfileError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ProfileError;
+        self.record("get_profile".to_string());
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(self.profile.clone()),
+            PublisherOutcome::Forbidden => Err(ProfileError::Forbidden),
+            _ => Err(self.unexpected("get_profile").into()),
+        }
+    }
+
+    async fn update_profile(
+        &self,
+        _: &AuthenticatedAccount,
+        changes: crate::domain::access::entities::publisher_profile::ProfileChanges,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ProfileError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ProfileError;
+        self.record(format!("update_profile {changes:?}"));
+        match self.outcome {
+            PublisherOutcome::Succeeds => {
+                let mut profile = self.profile.clone();
+                profile.update(changes, chrono::Utc::now());
+                Ok(profile)
+            }
+            PublisherOutcome::Forbidden => Err(ProfileError::Forbidden),
+            PublisherOutcome::Conflict => Err(ProfileError::Conflict),
+            _ => Err(self.unexpected("update_profile").into()),
+        }
+    }
+
+    async fn request_review(
+        &self,
+        _: &AuthenticatedAccount,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::RequestReviewError,
+    > {
+        use crate::domain::access::ports::dto::publisher::RequestReviewError;
+        self.record("request_review".to_string());
+        match &self.outcome {
+            PublisherOutcome::Succeeds => {
+                let mut profile = self.profile.clone();
+                profile.review_status = crate::domain::access::values::ReviewStatus::AwaitingReview;
+                Ok(profile)
+            }
+            PublisherOutcome::Forbidden => Err(RequestReviewError::Forbidden),
+            PublisherOutcome::WrongStatus => Err(RequestReviewError::WrongStatus),
+            PublisherOutcome::Missing(fields) => Err(RequestReviewError::Missing(fields.clone())),
+            _ => Err(self.unexpected("request_review").into()),
+        }
+    }
+
+    async fn review_queue(
+        &self,
+        _: &AuthenticatedAccount,
+        status: Option<crate::domain::access::values::ReviewStatus>,
+        page: Page,
+    ) -> Result<
+        Vec<crate::domain::access::entities::publisher_profile::PublisherProfile>,
+        crate::domain::access::ports::dto::publisher::ReviewQueueError,
+    > {
+        use crate::domain::access::ports::dto::publisher::ReviewQueueError;
+        self.record(format!(
+            "review_queue {:?} {} {}",
+            status.map(|s| s.as_str()),
+            page.number(),
+            page.per_page()
+        ));
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(self.queue.clone()),
+            PublisherOutcome::Forbidden => Err(ReviewQueueError::Forbidden),
+            _ => Err(self.unexpected("review_queue").into()),
+        }
+    }
+
+    async fn get_publisher(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<
+        crate::domain::access::ports::dto::publisher::PublisherDetail,
+        crate::domain::access::ports::dto::publisher::GetPublisherError,
+    > {
+        use crate::domain::access::ports::dto::publisher::GetPublisherError;
+        self.record(format!("get_publisher {}", id.as_uuid()));
+        match self.outcome {
+            PublisherOutcome::Succeeds => Ok(self.detail.clone()),
+            PublisherOutcome::Forbidden => Err(GetPublisherError::Forbidden),
+            PublisherOutcome::NotFound => Err(GetPublisherError::NotFound),
+            _ => Err(self.unexpected("get_publisher").into()),
+        }
+    }
+
+    async fn verify(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+        viewed: u64,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("verify {} {viewed}", id.as_uuid()));
+        self.reviewed(
+            "verify",
+            crate::domain::access::values::ReviewStatus::Verified,
+        )
+    }
+
+    async fn reject(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &crate::domain::access::values::Reason,
+        viewed: u64,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!(
+            "reject {} {} {viewed}",
+            id.as_uuid(),
+            reason.as_ref()
+        ));
+        self.reviewed(
+            "reject",
+            crate::domain::access::values::ReviewStatus::Rejected,
+        )
+    }
+
+    async fn suspend(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+        reason: &crate::domain::access::values::Reason,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("suspend {} {}", id.as_uuid(), reason.as_ref()));
+        self.reviewed(
+            "suspend",
+            crate::domain::access::values::ReviewStatus::Suspended,
+        )
+    }
+
+    async fn reinstate(
+        &self,
+        _: &AuthenticatedAccount,
+        id: &AccountId,
+    ) -> Result<
+        crate::domain::access::entities::publisher_profile::PublisherProfile,
+        crate::domain::access::ports::dto::publisher::ReviewError,
+    > {
+        self.record(format!("reinstate {}", id.as_uuid()));
+        self.reviewed(
+            "reinstate",
+            crate::domain::access::values::ReviewStatus::Verified,
+        )
+    }
+}
+
+/// What a request to `/api/v1` answered: the status, the headers and the body as JSON (`Null`
+/// when the body is not JSON).
+pub(crate) struct Answer {
+    pub status: u16,
+    pub headers: actix_web::http::header::HeaderMap,
+    pub body: serde_json::Value,
+}
+
+/// The cap on detached sign-ups and resends for tests that never reach it: the base.yaml
+/// default.
+pub(crate) fn pending_sign_ups() -> actix_web::web::Data<PendingSignUps> {
+    actix_web::web::Data::new(PendingSignUps::new(
+        std::num::NonZeroUsize::new(32).unwrap(),
+    ))
+}
+
+/// A per-IP limit on sign-ups and resends for tests that never reach it.
+pub(crate) fn sign_up_ip_limit() -> actix_web::web::Data<SignUpIpLimit> {
+    actix_web::web::Data::new(SignUpIpLimit::new(
+        std::num::NonZeroU32::MAX,
+        std::time::Duration::from_secs(60),
+        std::num::NonZeroUsize::new(1024).unwrap(),
+        crate::inbound::http::publishers::sign_up_ip_limit::ClientIpSource::Peer,
+    ))
+}
+
+/// Sends `request` to `/api/v1` backed by these services.
+pub(crate) async fn send_to<S, A, N, P>(
+    subscriptions: S,
+    access: A,
+    newsletters: N,
+    publishers: P,
+    request: actix_web::test::TestRequest,
+) -> Answer
+where
+    S: SubscriptionServicePort,
+    A: AuthenticationServicePort + AdminServicePort,
+    N: NewsletterServicePort,
+    P: crate::domain::access::ports::publisher_service::PublisherServicePort,
+{
+    send_to_capped(
+        subscriptions,
+        access,
+        newsletters,
+        publishers,
+        pending_sign_ups(),
+        request,
+    )
+    .await
+}
+
+/// [`send_to`], with `pending` as the cap on detached sign-ups and resends. Pass clones of one
+/// [`PendingSignUps`] to share its permits across requests.
+pub(crate) async fn send_to_capped<S, A, N, P>(
+    subscriptions: S,
+    access: A,
+    newsletters: N,
+    publishers: P,
+    pending: actix_web::web::Data<PendingSignUps>,
+    request: actix_web::test::TestRequest,
+) -> Answer
+where
+    S: SubscriptionServicePort,
+    A: AuthenticationServicePort + AdminServicePort,
+    N: NewsletterServicePort,
+    P: crate::domain::access::ports::publisher_service::PublisherServicePort,
+{
+    send_to_limited(
+        subscriptions,
+        access,
+        newsletters,
+        publishers,
+        pending,
+        sign_up_ip_limit(),
+        request,
+    )
+    .await
+}
+
+/// [`send_to_capped`], with `ip_limit` as the per-IP limit on sign-ups and resends. Pass clones
+/// of one [`SignUpIpLimit`] to share its windows across requests.
+pub(crate) async fn send_to_limited<S, A, N, P>(
+    subscriptions: S,
+    access: A,
+    newsletters: N,
+    publishers: P,
+    pending: actix_web::web::Data<PendingSignUps>,
+    ip_limit: actix_web::web::Data<SignUpIpLimit>,
+    request: actix_web::test::TestRequest,
+) -> Answer
+where
+    S: SubscriptionServicePort,
+    A: AuthenticationServicePort + AdminServicePort,
+    N: NewsletterServicePort,
+    P: crate::domain::access::ports::publisher_service::PublisherServicePort,
+{
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(subscriptions),
+        web::Data::new(access),
+        web::Data::new(newsletters),
+        web::Data::new(publishers),
+        pending,
+        ip_limit,
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = test::read_body(response).await;
+    Answer {
+        status,
+        headers,
+        body: serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// Sends `request` to `/api/v1` backed by `publishers`, signed in (with
+/// [`StubAccessService::TOKEN`]) as `access`'s caller.
+pub(crate) async fn send_publishers(
+    publishers: &StubPublisherService,
+    access: &StubAccessService,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to(
+        UnusedSubscriptionService,
+        access.clone(),
+        UnusedNewsletterService,
+        publishers.clone(),
+        request,
+    )
+    .await
+}
+
+/// [`send_publishers`], with `pending` as the cap on detached sign-ups and resends.
+pub(crate) async fn send_publishers_capped(
+    publishers: &StubPublisherService,
+    pending: &PendingSignUps,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to_capped(
+        UnusedSubscriptionService,
+        StubAccessService::owner(Outcome::Succeeds),
+        UnusedNewsletterService,
+        publishers.clone(),
+        actix_web::web::Data::new(pending.clone()),
+        request,
+    )
+    .await
+}
+
+/// [`send_publishers_capped`], with `ip_limit` as the per-IP limit on sign-ups and resends.
+pub(crate) async fn send_publishers_limited(
+    publishers: &StubPublisherService,
+    pending: &PendingSignUps,
+    ip_limit: &actix_web::web::Data<SignUpIpLimit>,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to_limited(
+        UnusedSubscriptionService,
+        StubAccessService::owner(Outcome::Succeeds),
+        UnusedNewsletterService,
+        publishers.clone(),
+        actix_web::web::Data::new(pending.clone()),
+        ip_limit.clone(),
+        request,
+    )
+    .await
+}
+
+/// Sends `request` to `/api/v1` backed by `newsletters`, with `access`'s caller.
+pub(crate) async fn send_newsletters_as(
+    newsletters: &StubNewsletterService,
+    access: &StubAccessService,
+    request: actix_web::test::TestRequest,
+) -> Answer {
+    send_to(
+        UnusedSubscriptionService,
+        access.clone(),
+        newsletters.clone(),
+        UnusedPublisherService,
+        request,
+    )
+    .await
+}
+
+/// A Newsletter in `status` owned by `owner`, for the isolation tests.
+pub(crate) fn owned_fixture(name: &str, status: NewsletterStatus, owner: AccountId) -> Newsletter {
+    let newsletter = newsletter_fixture(name, status, None, None);
+    Newsletter::restore_from_storage(
+        *newsletter.id(),
+        newsletter.name().clone(),
+        newsletter.slug().clone(),
+        newsletter.description().clone(),
+        owner,
+        owner,
+        newsletter.status(),
+        newsletter.status_before_delete(),
+        newsletter.published().copied(),
+        newsletter.deleted().copied(),
         None,
         None,
     )
