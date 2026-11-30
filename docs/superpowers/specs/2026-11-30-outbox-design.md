@@ -1,6 +1,6 @@
 # Transactional outbox for every email: design
 
-Status: draft for approval. Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
+Status: ready for approval (builder check done). Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
 
 Related issues:
 - SanctumLabs/jarida#10: the epic.
@@ -177,6 +177,9 @@ Unchanged from the 2026-11-10 design.
   - Retryable: timeout, connection failure, an open circuit, `408`, `429` and any `5xx`.
   - Rejected: any other `4xx`, and an invalid request.
   - An oversized `2xx` body is still a success.
+  - **A `409` from Resend's idempotency check is not a rejection (my call).** This closes the HttpClient design's "known concern" about 409 (`docs/superpowers/specs/2026-11-08-http-client-design.md`).
+    - `concurrent_idempotent_requests` means another attempt under the same key is still in flight, for example after a lease expired mid-send. It is `Retryable`. The next attempt finds the first one finished, and Resend answers with its result.
+    - `invalid_idempotent_request` means a request under this key was already accepted with a different body. That can happen because the address and names are loaded fresh at each attempt. It counts as `Delivered`, because the person already received this message.
   - The sender takes the `OutboxMessageId` as the `Idempotency-Key`. That replaces today's fresh `Uuid::new_v4()` per send.
 - **Retry schedule:**
   - Delay after attempt *n* is `min(base × 2^(n-1), cap)` ±20 % jitter, with base 10 s, cap 1 h and 10 attempts. That spans about 1.5 h.
@@ -184,7 +187,7 @@ Unchanged from the 2026-11-10 design.
   - `HttpClient`'s in-attempt retries stay. They absorb blips; the outbox absorbs outages.
 - **Loop:**
   - Claim up to `batch_size` messages and send them one at a time. A full batch starts the next tick at once.
-  - Startup fails unless `lease ≥ 2 × batch_size × send_timeout`.
+  - Startup fails unless `lease ≥ 2 × batch_size × send_timeout`. `send_timeout` is the Resend client's total deadline, which `application.rs` already sets.
   - A failed tick (database unreachable) is logged at `error`, and the loop carries on.
 - **Lifecycle:**
   - `Application::run` runs the HTTP server and the relay together.
@@ -198,11 +201,13 @@ The handler loads current state and decides. "Dead" below means the row ends `de
 
 | Kind | Discarded when, at send time | Dead when |
 |---|---|---|
-| `confirmation_request` | the Subscription is Confirmed, Expired, Unsubscribed or Removed | the Subscription doesn't exist |
+| `confirmation_request` | the Subscription is no longer Pending (Confirmed, Expired, or Ended: Unsubscribed, Removed or Closed), or its Newsletter is Deleted (*user decision*). An Unpublished Newsletter still gets the email: Confirm works while it is Unpublished, and Issues resume on republish | the Subscription doesn't exist |
 | `admin_invite` | the Invite is revoked, accepted or expired, or a resend replaced it | the Invite doesn't exist; the derived token's digest doesn't match |
 | `publisher_verification` | the token is used, replaced or expired, or the Account is no longer Unverified | the token row doesn't exist; the digest doesn't match |
-| `publisher_already_registered` | never | the Account doesn't exist |
-| `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` | never: each records something that happened | the Account doesn't exist |
+| `publisher_already_registered` | the Account is Removed, or no longer has the Publisher role (*user decision*) | the Account doesn't exist |
+| `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` | the Account is Removed, or no longer has the Publisher role, for example after an Admin invite took an Abandoned Sign-up over (*user decision*). Otherwise always sent: each records something that happened | the Account doesn't exist |
+
+Nothing in the codebase deletes Subscriptions, Invites, Accounts or token rows today, so the "doesn't exist" cases are defensive.
 
 All kinds also follow the provider rules: a retryable failure backs off unless attempts are exhausted, in which case the row is dead. A rejection is dead.
 
@@ -213,7 +218,8 @@ All kinds also follow the provider rules: a retryable failure backs off unless a
 ## What changes in the existing code
 
 - **`EmailSenderPort`, `InviteSenderPort` and `PublisherNotifierPort` stop being called from request paths.** Their services build `OutboxMessage`s instead, and the datastores insert them in the same transaction as the change that made them owed. The ports' send methods move behind the delivery handlers, returning `SendError`, and taking the message id and the already-built link.
-- **The access datastore methods** that issue tokens take the derived token's digest. These are `save_invite`, `resend_invite`, `insert_publisher` and `replace_verification_token`. The other Publisher emails' outbox rows ride in the transaction of their change: verify, reject, suspend, reinstate, and the already-registered branch of sign-up.
+- **The access datastore methods** that issue tokens take the derived token's digest. These are `save_invite` (which also serves resend), `take_over_abandoned_sign_up`, `insert_publisher` and `replace_verification_token`.
+  - A brand-new address that signs up while over the Verification Request Limit owes no email. It keeps today's behaviour: a digest is stored and never mailed. The token can be derived from a message id that never becomes a row, or drawn at random as today; either way it is never sent. The other Publisher emails' outbox rows ride in the transaction of their change: verify, reject, suspend, reinstate, and the already-registered branch of sign-up.
 - **Sign-up and resend:** the handlers keep running the service call detached and answering 202 at once (ruling R20), and the per-IP limit and the `max_pending_sign_ups` cap stay. The "already registered" branch now writes an outbox row, so every sign-up branch writes something. That narrows the timing gap further.
 - **Remove** the `email.max_pending_sends` semaphore and `ResendEmailSender::dispatch`'s detached spawn. The relay bounds concurrency now. Remove the `PublisherNotifierPort` "hand off without awaiting" contract (ruling R10), because the request path no longer touches the sender.
 - **Behaviour changes to accept:**
