@@ -1,0 +1,159 @@
+//! The relay's retry schedule: exponential backoff with a cap and jitter.
+
+use chrono::TimeDelta;
+use uuid::Uuid;
+
+const MAX_JITTER: f64 = 0.2;
+/// Doubling past this many steps only overflows; the cap has long applied.
+const MAX_DOUBLINGS: u32 = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RetryScheduleError {
+    #[error("the base delay must be positive and the cap at least the base")]
+    InvalidDelays,
+    #[error("a schedule needs at least one attempt")]
+    NoAttempts,
+    #[error(
+        "the worst case of {worst_case_seconds} s reaches the key retention of {retention_seconds} s"
+    )]
+    ReachesKeyRetention {
+        worst_case_seconds: i64,
+        retention_seconds: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrySchedule {
+    base: TimeDelta,
+    cap: TimeDelta,
+    max_attempts: u32,
+}
+
+impl RetrySchedule {
+    /// Refuses a schedule whose worst case (every jitter at +20 %) reaches `key_retention`, the
+    /// time the email service remembers an Idempotency-Key.
+    pub fn new(
+        base: TimeDelta,
+        cap: TimeDelta,
+        max_attempts: u32,
+        key_retention: TimeDelta,
+    ) -> Result<Self, RetryScheduleError> {
+        if base <= TimeDelta::zero() || cap < base {
+            return Err(RetryScheduleError::InvalidDelays);
+        }
+        if max_attempts == 0 {
+            return Err(RetryScheduleError::NoAttempts);
+        }
+        let schedule = Self {
+            base,
+            cap,
+            max_attempts,
+        };
+        let worst_case = schedule.worst_case_span();
+        if worst_case >= key_retention {
+            return Err(RetryScheduleError::ReachesKeyRetention {
+                worst_case_seconds: worst_case.num_seconds(),
+                retention_seconds: key_retention.num_seconds(),
+            });
+        }
+        Ok(schedule)
+    }
+
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// The wait after failed attempt `attempt` (1-based): `min(base * 2^(attempt-1), cap)`
+    /// moved by `jitter`, a fraction in [-0.2, 0.2]. Computed in milliseconds and rounded.
+    pub fn delay_after(&self, attempt: u32, jitter: f64) -> TimeDelta {
+        let doublings = attempt.saturating_sub(1).min(MAX_DOUBLINGS);
+        let cap_ms = self.cap.num_milliseconds();
+        let unjittered_ms = self
+            .base
+            .num_milliseconds()
+            .saturating_mul(1_i64 << doublings)
+            .min(cap_ms);
+        let jittered_ms = (unjittered_ms as f64 * (1.0 + jitter)).round() as i64;
+        TimeDelta::milliseconds(jittered_ms)
+    }
+
+    /// The longest a message can keep retrying: every wait with +20 % jitter.
+    pub fn worst_case_span(&self) -> TimeDelta {
+        (1..self.max_attempts)
+            .map(|attempt| self.delay_after(attempt, MAX_JITTER))
+            .fold(TimeDelta::zero(), |total, delay| total + delay)
+    }
+}
+
+/// A jitter fraction, uniform in [-0.2, 0.2]. Taken from the random bits of a v4 UUID, since the
+/// domain has no `rand`.
+pub fn random_jitter() -> f64 {
+    let bytes = Uuid::new_v4().into_bytes();
+    // Bytes 0..6 are random in a v4 UUID; the version and variant bits sit further on.
+    let bits = bytes[..6]
+        .iter()
+        .fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    let unit = bits as f64 / ((1_u64 << 48) - 1) as f64;
+    (unit * 2.0 - 1.0) * MAX_JITTER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_schedule() -> RetrySchedule {
+        RetrySchedule::new(
+            TimeDelta::seconds(10),
+            TimeDelta::hours(1),
+            10,
+            TimeDelta::hours(24),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn delays_double_from_the_base_up_to_the_cap() {
+        let s = default_schedule();
+        assert_eq!(s.delay_after(1, 0.0), TimeDelta::seconds(10));
+        assert_eq!(s.delay_after(2, 0.0), TimeDelta::seconds(20));
+        assert_eq!(s.delay_after(9, 0.0), TimeDelta::seconds(2560));
+        assert_eq!(s.delay_after(20, 0.0), TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn jitter_moves_the_delay_by_at_most_a_fifth() {
+        assert_eq!(
+            default_schedule().delay_after(1, 0.2),
+            TimeDelta::seconds(12)
+        );
+        assert_eq!(
+            default_schedule().delay_after(1, -0.2),
+            TimeDelta::seconds(8)
+        );
+    }
+
+    #[test]
+    fn the_default_schedule_spans_under_two_hours() {
+        assert!(default_schedule().worst_case_span() < TimeDelta::hours(2));
+    }
+
+    #[test]
+    fn a_schedule_reaching_the_key_retention_is_refused() {
+        assert!(
+            RetrySchedule::new(
+                TimeDelta::hours(1),
+                TimeDelta::hours(1),
+                30,
+                TimeDelta::hours(24)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn random_jitter_stays_within_a_fifth() {
+        for _ in 0..1000 {
+            assert!((-0.2..=0.2).contains(&random_jitter()));
+        }
+    }
+}
