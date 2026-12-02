@@ -1,6 +1,6 @@
 # Transactional outbox for every email: design
 
-Status: revised 2026-12-02 after review (email service contract, superseded review emails); ready for approval. Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
+Status: approved 2026-12-02 (revised after review: email service contract, superseded review emails). Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
 
 Related issues:
 - SanctumLabs/jarida#10: the epic.
