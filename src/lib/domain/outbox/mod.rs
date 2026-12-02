@@ -4,4 +4,5 @@
 
 pub mod ports;
 pub mod retry_schedule;
+pub mod service;
 pub mod values;

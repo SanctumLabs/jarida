@@ -1,0 +1,391 @@
+//! Delivers due outbox messages: claims a batch, hands each to the handler and completes it.
+
+use chrono::TimeDelta;
+
+use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
+use crate::domain::outbox::retry_schedule::{RetrySchedule, random_jitter};
+use crate::domain::outbox::values::{ClaimedMessage, Completion, DeliveryResult, OutboxKind};
+
+/// PR 1's handler: it owns no kinds, so a relay built on it claims nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoDelivery;
+
+impl DeliveryHandlerPort for NoDelivery {
+    fn kinds(&self) -> Vec<OutboxKind> {
+        vec![]
+    }
+
+    async fn deliver(&self, _message: &ClaimedMessage) -> DeliveryResult {
+        DeliveryResult::Delivered
+    }
+}
+
+pub struct OutboxService<D: OutboxDatastorePort, H: DeliveryHandlerPort> {
+    datastore: D,
+    handler: H,
+    schedule: RetrySchedule,
+    batch_size: u32,
+    lease: TimeDelta,
+}
+
+impl<D: OutboxDatastorePort, H: DeliveryHandlerPort> OutboxService<D, H> {
+    pub fn new(
+        datastore: D,
+        handler: H,
+        schedule: RetrySchedule,
+        batch_size: u32,
+        lease: TimeDelta,
+    ) -> Self {
+        Self {
+            datastore,
+            handler,
+            schedule,
+            batch_size,
+            lease,
+        }
+    }
+
+    /// Claims one batch and delivers it. Returns how many messages it claimed.
+    pub async fn deliver_due(&self) -> Result<usize, anyhow::Error> {
+        let kinds = self.handler.kinds();
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let claimed = self
+            .datastore
+            .claim_due(self.batch_size, self.lease, &kinds)
+            .await?;
+        let count = claimed.len();
+        for message in &claimed {
+            let completion = self.decide(message).await;
+            if let Completion::Dead(reason) = &completion {
+                tracing::error!(
+                    message_id = %message.id.as_uuid(),
+                    kind = message.kind.as_str(),
+                    subject_id = %message.subject_id,
+                    reason = %reason,
+                    "an outbox message ended dead"
+                );
+            }
+            match self
+                .datastore
+                .complete(&message.id, &message.claim_id, &completion)
+                .await
+            {
+                Ok(()) => {}
+                Err(CompleteError::ClaimLost) => tracing::warn!(
+                    message_id = %message.id.as_uuid(),
+                    "the claim on an outbox message was lost; skipping it"
+                ),
+                Err(CompleteError::Unknown(error)) => tracing::error!(
+                    message_id = %message.id.as_uuid(),
+                    error = ?error,
+                    "failed to complete an outbox message"
+                ),
+            }
+        }
+        Ok(count)
+    }
+
+    async fn decide(&self, message: &ClaimedMessage) -> Completion {
+        let max_attempts = self.schedule.max_attempts();
+        if message.attempts > max_attempts {
+            return Completion::Dead("attempts exhausted".to_string());
+        }
+        match self.handler.deliver(message).await {
+            DeliveryResult::Delivered => Completion::Delivered,
+            DeliveryResult::Discarded(reason) => Completion::Discarded(reason),
+            DeliveryResult::Dead(reason) => Completion::Dead(reason),
+            DeliveryResult::Retryable(error) if message.attempts >= max_attempts => {
+                Completion::Dead(format!("retries exhausted: {error}"))
+            }
+            DeliveryResult::Retryable(error) => Completion::RetryIn {
+                delay: self.schedule.delay_after(message.attempts, random_jitter()),
+                error,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::domain::outbox::values::{ClaimId, EncodedPayload, OutboxMessageId};
+
+    #[derive(Clone, Default)]
+    struct FakeDatastore {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        queue: Vec<ClaimedMessage>,
+        claims: Vec<Vec<OutboxKind>>,
+        completed: Vec<(OutboxMessageId, Completion)>,
+        lose_claim_for: Vec<OutboxMessageId>,
+    }
+
+    impl FakeDatastore {
+        fn with(messages: Vec<ClaimedMessage>) -> Self {
+            let fake = Self::default();
+            fake.state.lock().unwrap().queue = messages;
+            fake
+        }
+        fn lose_claim_on(&self, id: OutboxMessageId) {
+            self.state.lock().unwrap().lose_claim_for.push(id);
+        }
+        fn completed(&self) -> Vec<(OutboxMessageId, Completion)> {
+            self.state.lock().unwrap().completed.clone()
+        }
+        fn claims(&self) -> Vec<Vec<OutboxKind>> {
+            self.state.lock().unwrap().claims.clone()
+        }
+    }
+
+    impl OutboxDatastorePort for FakeDatastore {
+        async fn claim_due(
+            &self,
+            batch: u32,
+            _lease: TimeDelta,
+            kinds: &[OutboxKind],
+        ) -> Result<Vec<ClaimedMessage>, anyhow::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.claims.push(kinds.to_vec());
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.queue)
+                .into_iter()
+                .partition(|m| kinds.contains(&m.kind));
+            let take = (batch as usize).min(mine.len());
+            let (claimed, left) = mine.split_at(take);
+            state.queue = rest.into_iter().chain(left.iter().cloned()).collect();
+            Ok(claimed.to_vec())
+        }
+
+        async fn complete(
+            &self,
+            id: &OutboxMessageId,
+            _claim: &ClaimId,
+            completion: &Completion,
+        ) -> Result<(), CompleteError> {
+            let mut state = self.state.lock().unwrap();
+            if state.lose_claim_for.contains(id) {
+                return Err(CompleteError::ClaimLost);
+            }
+            state.completed.push((*id, completion.clone()));
+            Ok(())
+        }
+
+        async fn find_newer(
+            &self,
+            _subject_id: Uuid,
+            _kinds: &[OutboxKind],
+            _after_seq: i64,
+        ) -> Result<Option<(OutboxKind, OutboxMessageId)>, anyhow::Error> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedHandler {
+        kinds: Vec<OutboxKind>,
+        results: Arc<Mutex<Vec<DeliveryResult>>>,
+        delivered: Arc<Mutex<Vec<OutboxMessageId>>>,
+    }
+
+    impl ScriptedHandler {
+        fn returning(results: Vec<DeliveryResult>) -> Self {
+            Self {
+                kinds: OutboxKind::ALL.to_vec(),
+                results: Arc::new(Mutex::new(results)),
+                delivered: Arc::default(),
+            }
+        }
+        fn only(mut self, kinds: Vec<OutboxKind>) -> Self {
+            self.kinds = kinds;
+            self
+        }
+        fn delivered(&self) -> Vec<OutboxMessageId> {
+            self.delivered.lock().unwrap().clone()
+        }
+    }
+
+    impl DeliveryHandlerPort for ScriptedHandler {
+        fn kinds(&self) -> Vec<OutboxKind> {
+            self.kinds.clone()
+        }
+
+        async fn deliver(&self, message: &ClaimedMessage) -> DeliveryResult {
+            self.delivered.lock().unwrap().push(message.id);
+            self.results.lock().unwrap().remove(0)
+        }
+    }
+
+    fn message(kind: OutboxKind, attempts: u32) -> ClaimedMessage {
+        ClaimedMessage {
+            id: OutboxMessageId::new(),
+            claim_id: ClaimId::new(),
+            seq: 1,
+            kind,
+            subject_id: Uuid::new_v4(),
+            attempts,
+            payload: EncodedPayload {
+                version: 1,
+                json: "{}".into(),
+            },
+        }
+    }
+
+    fn schedule() -> RetrySchedule {
+        RetrySchedule::new(
+            TimeDelta::seconds(10),
+            TimeDelta::hours(1),
+            10,
+            TimeDelta::hours(24),
+        )
+        .unwrap()
+    }
+
+    fn service(
+        datastore: &FakeDatastore,
+        handler: &ScriptedHandler,
+    ) -> OutboxService<FakeDatastore, ScriptedHandler> {
+        OutboxService::new(
+            datastore.clone(),
+            handler.clone(),
+            schedule(),
+            5,
+            TimeDelta::seconds(120),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_delivered_message_completes_delivered() {
+        let m = message(OutboxKind::AdminInvite, 1);
+        let datastore = FakeDatastore::with(vec![m.clone()]);
+        let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered]);
+
+        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(claimed, 1);
+        assert_eq!(datastore.completed(), vec![(m.id, Completion::Delivered)]);
+    }
+
+    #[tokio::test]
+    async fn a_discard_and_a_dead_keep_their_reasons() {
+        let a = message(OutboxKind::AdminInvite, 1);
+        let b = message(OutboxKind::AdminInvite, 1);
+        let datastore = FakeDatastore::with(vec![a.clone(), b.clone()]);
+        let handler = ScriptedHandler::returning(vec![
+            DeliveryResult::Discarded("superseded".into()),
+            DeliveryResult::Dead("rejected".into()),
+        ]);
+
+        service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(
+            datastore.completed(),
+            vec![
+                (a.id, Completion::Discarded("superseded".into())),
+                (b.id, Completion::Dead("rejected".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retryable_failure_is_retried_after_the_scheduled_delay() {
+        let m = message(OutboxKind::AdminInvite, 1);
+        let datastore = FakeDatastore::with(vec![m.clone()]);
+        let handler = ScriptedHandler::returning(vec![DeliveryResult::Retryable("503".into())]);
+
+        service(&datastore, &handler).deliver_due().await.unwrap();
+
+        let completed = datastore.completed();
+        assert_eq!(completed.len(), 1);
+        match &completed[0].1 {
+            Completion::RetryIn { delay, error } => {
+                assert!(*delay >= TimeDelta::seconds(8) && *delay <= TimeDelta::seconds(12));
+                assert_eq!(error, "503");
+            }
+            other => panic!("expected RetryIn, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_attempt_ends_dead_with_the_last_error() {
+        let m = message(OutboxKind::AdminInvite, 10);
+        let datastore = FakeDatastore::with(vec![m.clone()]);
+        let handler = ScriptedHandler::returning(vec![DeliveryResult::Retryable("503".into())]);
+
+        service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(
+            datastore.completed(),
+            vec![(m.id, Completion::Dead("retries exhausted: 503".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_claimed_past_max_attempts_ends_dead_unsent() {
+        let m = message(OutboxKind::AdminInvite, 11);
+        let datastore = FakeDatastore::with(vec![m.clone()]);
+        let handler = ScriptedHandler::returning(vec![]);
+
+        service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(
+            datastore.completed(),
+            vec![(m.id, Completion::Dead("attempts exhausted".into()))]
+        );
+        assert!(handler.delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lost_claim_is_skipped_and_the_batch_continues() {
+        let a = message(OutboxKind::AdminInvite, 1);
+        let b = message(OutboxKind::AdminInvite, 1);
+        let datastore = FakeDatastore::with(vec![a.clone(), b.clone()]);
+        datastore.lose_claim_on(a.id);
+        let handler =
+            ScriptedHandler::returning(vec![DeliveryResult::Delivered, DeliveryResult::Delivered]);
+
+        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(claimed, 2);
+        assert_eq!(handler.delivered(), vec![a.id, b.id]);
+        assert_eq!(datastore.completed(), vec![(b.id, Completion::Delivered)]);
+    }
+
+    #[tokio::test]
+    async fn only_the_handlers_kinds_are_claimed() {
+        let invite = message(OutboxKind::AdminInvite, 1);
+        let other = message(OutboxKind::PublisherVerified, 1);
+        let datastore = FakeDatastore::with(vec![invite.clone(), other]);
+        let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered])
+            .only(vec![OutboxKind::AdminInvite]);
+
+        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(claimed, 1);
+        assert_eq!(datastore.claims(), vec![vec![OutboxKind::AdminInvite]]);
+        assert_eq!(handler.delivered(), vec![invite.id]);
+    }
+
+    #[tokio::test]
+    async fn a_handler_without_kinds_never_touches_the_datastore() {
+        let datastore = FakeDatastore::with(vec![message(OutboxKind::AdminInvite, 1)]);
+        let service = OutboxService::new(
+            datastore.clone(),
+            NoDelivery,
+            schedule(),
+            5,
+            TimeDelta::seconds(120),
+        );
+
+        assert_eq!(service.deliver_due().await.unwrap(), 0);
+        assert!(datastore.claims().is_empty());
+    }
+}
