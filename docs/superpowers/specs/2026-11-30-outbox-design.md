@@ -1,6 +1,6 @@
 # Transactional outbox for every email: design
 
-Status: ready for approval (builder check done). Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
+Status: revised 2026-12-02 after review (email service contract, superseded review emails); ready for approval. Roadmap: the first slice of "Posts and delivery" (SanctumLabs/jarida#13). It implements SanctumLabs/jarida#11 phase 1, widened by the user to every email the application sends. It supersedes the 2026-11-10 outbox design on branch `claude/wizardly-babbage-qnax4h`, which predates Admin authentication, Newsletters, Unsubscribe and Publisher Accounts. This document keeps that design's core (claim, lease, fencing, retries, priority, relay lifecycle) and changes what the code it was written against no longer matches.
 
 Related issues:
 - SanctumLabs/jarida#10: the epic.
@@ -125,6 +125,7 @@ The payload is a **reference plus the minimum**: the relay loads current state a
 ```sql
 CREATE TABLE outbox_messages(
     id uuid PRIMARY KEY,                         -- also the Idempotency-Key, and the token derivation input
+    seq bigint GENERATED ALWAYS AS IDENTITY,     -- recording order; decides which review email is newer
     kind text NOT NULL,
     payload jsonb NOT NULL,                      -- kind-specific, encoded by the adapter
     payload_version smallint NOT NULL,
@@ -135,7 +136,8 @@ CREATE TABLE outbox_messages(
     available_at timestamptz NOT NULL DEFAULT now(),
     claim_id uuid NULL,                          -- fencing token of the current claim
     locked_until timestamptz NULL,               -- lease expiry of the current claim
-    last_error text NULL,                        -- never a response body, an address or a token
+    last_error text NULL,                        -- the latest failed attempt; never a response body, an address or a token
+    outcome_reason text NULL,                    -- why the row ended discarded or dead; set once, with the status
     created_at timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz NULL,
     CONSTRAINT outbox_messages_kind_check CHECK (kind IN (
@@ -145,7 +147,7 @@ CREATE TABLE outbox_messages(
     CONSTRAINT outbox_messages_status_check CHECK (status IN ('pending', 'delivered', 'discarded', 'dead'))
 );
 CREATE INDEX outbox_messages_due_idx ON outbox_messages(priority, available_at) WHERE status = 'pending';
-CREATE INDEX outbox_messages_subject_id_idx ON outbox_messages(subject_id);
+CREATE INDEX outbox_messages_subject_id_idx ON outbox_messages(subject_id, kind, seq);
 GRANT SELECT, INSERT, UPDATE ON outbox_messages TO jarida_app;
 ```
 
@@ -171,19 +173,13 @@ Unchanged from the 2026-11-10 design.
   - All time comparisons use the database clock.
 - **Complete, fenced:** every completion is `UPDATE ... WHERE id = $id AND claim_id = $claim`.
   - Zero rows means the lease expired and another relay took the row. The stale relay gets `ClaimLost`, logs it at `warn`, and skips.
-  - `Delivered`, `Discarded{reason}` and `Dead{error}` set the status, `last_error` and `completed_at`, and clear the lease.
+  - `Delivered`, `Discarded{reason}` and `Dead{reason}` set the status, `outcome_reason` and `completed_at`, and clear the lease. Every discard and every dead row carries a reason; there is no terminal row without one except `delivered`.
   - `RetryIn{delay, error}` sets `available_at = now() + delay` and `last_error`, and clears the lease.
-- **Typed send failures:** the sender returns `SendError::{Retryable, Rejected}`.
-  - Retryable: timeout, connection failure, an open circuit, `408`, `429` and any `5xx`.
-  - Rejected: any other `4xx`, and an invalid request.
-  - An oversized `2xx` body is still a success.
-  - **A `409` from Resend's idempotency check is not a rejection (my call).** This closes the HttpClient design's "known concern" about 409 (`docs/superpowers/specs/2026-11-08-http-client-design.md`).
-    - `concurrent_idempotent_requests` means another attempt under the same key is still in flight, for example after a lease expired mid-send. It is `Retryable`. The next attempt finds the first one finished, and Resend answers with its result.
-    - `invalid_idempotent_request` means a request under this key was already accepted with a different body. That can happen because the address and names are loaded fresh at each attempt. It counts as `Delivered`, because the person already received this message.
+- **Typed send failures:** the sender returns `SendError::{Retryable, Rejected}`, mapped from the email service's answer as the contract below defines.
   - The sender takes the `OutboxMessageId` as the `Idempotency-Key`. That replaces today's fresh `Uuid::new_v4()` per send.
 - **Retry schedule:**
   - Delay after attempt *n* is `min(base × 2^(n-1), cap)` ±20 % jitter, with base 10 s, cap 1 h and 10 attempts. That spans about 1.5 h.
-  - `RetrySchedule::new` rejects any schedule whose worst case reaches 24 h, the provider's key retention.
+  - `RetrySchedule::new` rejects any schedule whose worst case reaches the email service's key retention (`outbox.provider_key_retention_hours`, 24 for Resend).
   - `HttpClient`'s in-attempt retries stay. They absorb blips; the outbox absorbs outages.
 - **Loop:**
   - Claim up to `batch_size` messages and send them one at a time. A full batch starts the next tick at once.
@@ -195,6 +191,26 @@ Unchanged from the 2026-11-10 design.
   - If the relay task ends by itself (a panic), `run` returns an error and the process exits, so the orchestrator restarts it.
   - `outbox.relay_enabled` (default `true`) lets a deployment run the relay on some instances only.
 
+## The email service contract
+
+Jarida is moving from calling Resend directly to an email service the user owns, which will take over delivery and idempotency. That service keeps a consistent API, so the switch is a change of adapter configuration, not of this design. Jarida's side stops at "the service accepted this message under this key". How and when the email reaches an inbox is the service's concern.
+
+The outbox depends on these guarantees from whatever sits behind the sender port. The owned service must provide them, and they are what its API is held to:
+
+| Guarantee | Why the outbox needs it |
+|---|---|
+| A request carrying an `Idempotency-Key` the service has already **accepted** returns that original acceptance (2xx), whatever the new body. The key alone identifies the message. | Each attempt loads the address and names fresh, so a retry's body can differ from the first. A repeat must never be a second email, and must never look like a failure. |
+| A request whose key is **still being processed** answers a retryable status (409 or 429). | A lease can expire mid-send, and another relay then sends again under the same key. |
+| A key from a request the service **rejected** is not retained, so a corrected retry can succeed. | A rejection ends the row `dead`; a re-drive (SanctumLabs/jarida#12) reuses the id. |
+| Keys are retained for at least `provider_key_retention_hours`. | The retry schedule is checked against it at startup. |
+| 2xx is accepted; 408, 429 and 5xx are retryable; any other 4xx is a rejection. | The relay's outcome mapping. |
+
+**While Resend is still the adapter** (Jarida maps its answers onto the contract; my call):
+- `409 concurrent_idempotent_requests` is `Retryable`.
+- `409 invalid_idempotent_request` (same key, different body) is `Rejected`, so the row ends `dead` with reason "idempotency conflict" and is logged at `error`. The earlier draft counted it as `Delivered`. That assumed Resend only keeps keys it accepted, which nobody verified, and a wrong guess would mark an unsent email delivered without a trace. A loud `dead` is the safer default until the owned service provides the first guarantee.
+- An oversized `2xx` body is still a success.
+- This closes the HttpClient design's "known concern" about 409 (`docs/superpowers/specs/2026-11-08-http-client-design.md`).
+
 ## Delivery rules
 
 The handler loads current state and decides. "Dead" below means the row ends `dead` with that reason.
@@ -205,7 +221,7 @@ The handler loads current state and decides. "Dead" below means the row ends `de
 | `admin_invite` | the Invite is revoked, accepted or expired, or a resend replaced it | the Invite doesn't exist; the derived token's digest doesn't match |
 | `publisher_verification` | the token is used, replaced or expired, or the Account is no longer Unverified | the token row doesn't exist; the digest doesn't match |
 | `publisher_already_registered` | the Account is Removed, or no longer has the Publisher role (*user decision*) | the Account doesn't exist |
-| `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` | the Account is Removed, or no longer has the Publisher role, for example after an Admin invite took an Abandoned Sign-up over (*user decision*). Otherwise always sent: each records something that happened | the Account doesn't exist |
+| `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` (the review emails) | the Account is Removed, or no longer has the Publisher role, for example after an Admin invite took an Abandoned Sign-up over (*user decision*); or a newer review email for the same Account has been recorded (*user decision*, see below) | the Account doesn't exist |
 
 Nothing in the codebase deletes Subscriptions, Invites, Accounts or token rows today, so the "doesn't exist" cases are defensive.
 
@@ -213,7 +229,12 @@ All kinds also follow the provider rules: a retryable failure backs off unless a
 
 - **Queued Confirmation Requests (my call):** after an outage, every Confirmation Request still waiting is sent. Each comes from a real Subscribe and each token works. The Confirmation Request Limit caps them at 3 an hour. This was open question 3 of the 2026-11-10 design.
 - **Dead messages (my call):** logged at `error` with the message id, kind and subject id, never an address. Alerting stays in SanctumLabs/jarida#12.
-- **Review emails out of order (my call):** if an Admin verifies a Publisher and then suspends them quickly, both emails go out, possibly in the order their retries allow. Each email states what happened, not the current state.
+- **Superseded review emails (user decision):** a review email is abandoned when a newer one for the same Account exists, so a Publisher never receives a stale review decision after a current one.
+  - "Newer" means another review-kind row with the same `subject_id` and a higher `seq`, in any status. Review actions on one Account already lock its Publisher Profile row `FOR UPDATE` and check its version (`access_datastore.rs`). The review email's outbox row must be inserted after that lock is taken, so `seq` order is decision order.
+  - The check runs at send time, so it also covers an older email that failed, waited for a retry, and is now due after the newer one was delivered.
+  - The row ends `discarded` with `outcome_reason` "superseded by <kind> <message id>", and the relay logs that at `info` with the message id, kind and subject id. An operator can read why from the row alone.
+  - An email already accepted by the email service cannot be recalled. If "verified" was sent before "suspended" was recorded, the Publisher gets both, in the right order.
+  - Consequence to accept (my call): after a quick suspend and reinstate, only "reinstated" is sent. Its copy must stand on its own and not assume the Publisher saw the suspension email.
 
 ## What changes in the existing code
 
@@ -238,6 +259,7 @@ outbox:
   max_attempts: 10
   backoff_base_seconds: 10
   backoff_max_seconds: 3600
+  provider_key_retention_hours: 24   # the email service's Idempotency-Key retention
   token_key: <no default in production; at least 32 bytes>   # APP_OUTBOX__TOKEN_KEY
 ```
 
@@ -266,14 +288,17 @@ Then reword **Subscribe**, **Invite** and the Publisher email terms to say their
   - an undecodable payload ends `dead`;
   - each owed email's row commits with its change, and a refused change (Duplicate, the Confirmation Request Limit, the Invite and Publisher refusals) records no row;
   - no Invite or Verification Token appears in any table or Change Record.
-- **End to end** with a wiremock Resend:
+- **End to end** with a wiremock email service (Resend's API today):
   - with Resend answering 503, Subscribe and invite are 2xx, and the row is `pending` with `attempts ≥ 1`;
   - with Resend healthy, every kind ends `delivered`, and the request's `Idempotency-Key` equals the row id;
+  - `409 concurrent_idempotent_requests` leaves the row `pending` for a retry, and `409 invalid_idempotent_request` ends it `dead` with reason "idempotency conflict";
+  - verify then suspend with the first send failing: "suspended" is delivered, "verified" ends `discarded` with a "superseded by" reason, and only one request reaches the email service per row;
   - the existing Publisher end-to-end flow still passes with emails delivered by the relay;
   - Postgres unreachable during a tick stops neither the relay nor the HTTP server.
 
 ## Open, left to the builder
 
 - Whether the plug-in point is a trait object registry or a closed enum dispatch in the composition root. Either keeps the contexts independent.
+- How the work is split into stacked pull requests for review (user preference: stacked PRs, split left to the builder). Each PR must build, pass CI and keep email flowing on its own.
 - Exact Rust names, the JSON field names within the payloads above, and file splits.
 - The order of the work. Every step must keep email flowing: build the relay and handlers, then switch each context's request path over one at a time.
