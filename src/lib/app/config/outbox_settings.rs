@@ -56,6 +56,7 @@ impl OutboxSettings {
             seconds("backoff_base_seconds", self.backoff_base_seconds)?,
             seconds("backoff_max_seconds", self.backoff_max_seconds)?,
             self.max_attempts,
+            seconds("lease_seconds", self.lease_seconds)?,
             retention,
         )
         .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
