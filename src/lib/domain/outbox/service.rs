@@ -46,6 +46,11 @@ impl<D: OutboxDatastorePort, H: DeliveryHandlerPort> OutboxService<D, H> {
         }
     }
 
+    /// How many messages one tick claims at most.
+    pub fn batch_size(&self) -> u32 {
+        self.batch_size
+    }
+
     /// Claims one batch and delivers it. Returns how many messages it claimed.
     pub async fn deliver_due(&self) -> Result<usize, anyhow::Error> {
         let kinds = self.handler.kinds();

@@ -1,4 +1,5 @@
 use crate::app::config::email_settings::EmailProvider;
+use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
 use crate::domain::access::ports::access_datastore::AccessDatastorePort;
@@ -11,16 +12,19 @@ use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+use crate::domain::outbox::service::{NoDelivery, OutboxService};
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
+use crate::inbound::worker::outbox_relay::run_outbox_relay;
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::access_datastore::AccessDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
+use crate::outbound::datastore::outbox_datastore::OutboxDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
@@ -41,6 +45,8 @@ pub struct Application {
     server: Server,
     /// Background work that lives as long as the server; aborted once it is dropped.
     background: BackgroundTask,
+    /// The outbox relay, when this instance runs one.
+    relay: Option<Relay>,
 }
 
 /// A spawned background task that is aborted when this is dropped, so it lives no longer than
@@ -52,6 +58,13 @@ impl Drop for BackgroundTask {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// The running outbox relay: its task, and the channel that tells it to stop.
+#[derive(Debug)]
+struct Relay {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: BackgroundTask,
 }
 
 impl Application {
@@ -73,12 +86,13 @@ impl Application {
         let listener = TcpListener::bind(address)?;
 
         let port = listener.local_addr()?.port();
-        let (server, background) = run(listener, &configuration)?;
+        let (server, background, relay) = run(listener, &configuration)?;
 
         Ok(Self {
             port,
             server,
             background,
+            relay,
         })
     }
 
@@ -87,11 +101,92 @@ impl Application {
         self.port
     }
 
-    /// Runs the server until it stops. The background work stops with it.
+    /// Runs the server, and the outbox relay beside it, until the server stops. The background
+    /// work stops with it.
+    ///
+    /// When the server ends, the relay is told to stop and finishes its tick in hand before this
+    /// returns the server's result. The relay never ends on its own; if it does (it panicked),
+    /// this returns an error so the process exits and its orchestrator restarts it.
     pub async fn run(self) -> Result<(), std::io::Error> {
         let _background = self.background;
-        self.server.await
+        run_with_relay(self.server, self.relay).await
     }
+}
+
+/// Awaits `server`, and `relay` beside it, as [`Application::run`] describes.
+async fn run_with_relay(
+    server: impl std::future::Future<Output = Result<(), std::io::Error>>,
+    relay: Option<Relay>,
+) -> Result<(), std::io::Error> {
+    let Some(mut relay) = relay else {
+        return server.await;
+    };
+    tokio::select! {
+        result = server => {
+            // A send fails only when the relay has already gone, which is what we wait for.
+            let _ = relay.stop.send(true);
+            if let Err(error) = (&mut relay.task.0).await {
+                tracing::error!(error = ?error, "the outbox relay ended abnormally while stopping");
+            }
+            result
+        }
+        ended = &mut relay.task.0 => {
+            tracing::error!(result = ?ended, "the outbox relay stopped; shutting down");
+            Err(std::io::Error::other("the outbox relay stopped"))
+        }
+    }
+}
+
+/// How long the log provider's send is assumed to take, for sizing the outbox lease.
+const LOG_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether this instance runs the outbox relay, warning at startup when it does not.
+fn announce_relay(outbox: &OutboxSettings) -> bool {
+    if !outbox.relay_enabled {
+        tracing::warn!(
+            "outbox relay disabled on this instance; emails will queue until an instance with the relay enabled picks them up"
+        );
+    }
+    outbox.relay_enabled
+}
+
+/// Starts the outbox relay when `outbox.relay_enabled`. The settings are validated either way, so
+/// a bad lease or schedule fails startup on every instance.
+///
+/// # Errors
+/// Returns an error if the retry schedule is invalid, `outbox.poll_interval_milliseconds` or
+/// `outbox.batch_size` is 0, or `outbox.lease_seconds` is shorter than twice a batch of sends
+/// that each take the send timeout.
+fn start_outbox_relay(
+    configuration: &Settings,
+    postgres: PostgresClient,
+) -> anyhow::Result<Option<Relay>> {
+    let outbox = &configuration.outbox;
+    let send_timeout = match configuration.email.provider {
+        EmailProvider::Resend => {
+            let resend = configuration.email.resend.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("email.provider is resend but email.resend is not set")
+            })?;
+            Duration::from_millis(resend.timeout_milliseconds)
+        }
+        EmailProvider::Log => LOG_SEND_TIMEOUT,
+    };
+    let schedule = outbox.retry_schedule()?;
+    let lease = outbox.validated_lease(send_timeout)?;
+    let poll = outbox.poll_interval()?;
+    if !announce_relay(outbox) {
+        return Ok(None);
+    }
+    let service = OutboxService::new(
+        OutboxDatastore::new(postgres),
+        NoDelivery,
+        schedule,
+        outbox.batch_size,
+        lease,
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = BackgroundTask(tokio::spawn(run_outbox_relay(service, poll, stopped)));
+    Ok(Some(Relay { stop, task }))
 }
 
 /// How often the verification requests that no longer count towards any limit are deleted.
@@ -139,7 +234,7 @@ where
 fn run(
     listener: TcpListener,
     configuration: &Settings,
-) -> Result<(Server, BackgroundTask), std::io::Error> {
+) -> Result<(Server, BackgroundTask, Option<Relay>), std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
@@ -191,7 +286,8 @@ fn run(
         .map_err(std::io::Error::other)?,
     );
     let newsletter_service = web::Data::new(
-        newsletter_service(configuration, postgres_client).map_err(std::io::Error::other)?,
+        newsletter_service(configuration, postgres_client.clone())
+            .map_err(std::io::Error::other)?,
     );
     // One cap for every worker, shared by sign-up and resend.
     let pending_sign_ups = web::Data::new(PendingSignUps::new(
@@ -204,6 +300,10 @@ fn run(
     // The verification request log only matters over the limit's period; forget the rest.
     // Dropped (and so stopped) with the server, or here if the setup below fails.
     let background = forget_old_verification_requests(publisher_service.clone());
+
+    // The outbox relay stops the same way, after finishing its tick in hand.
+    let relay =
+        start_outbox_relay(configuration, postgres_client).map_err(std::io::Error::other)?;
 
     // One per-IP limit for every worker, shared by sign-up and resend.
     let (sign_up_requests_per_ip, sign_up_ip_period) = configuration
@@ -254,7 +354,7 @@ fn run(
     .listen(listener)?
     .run();
 
-    Ok((server, background))
+    Ok((server, background, relay))
 }
 
 /// The Newsletter service: Newsletters stored through `postgres`, their images in the bucket
@@ -427,9 +527,131 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
 
 #[cfg(test)]
 mod tests {
-    use super::newsletter_service;
+    use super::{BackgroundTask, Relay, announce_relay, newsletter_service, run_with_relay};
     use crate::app::config::settings::{Settings, get_configuration};
     use crate::infra::database::postgres_client::PostgresClient;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn outbox_with_relay(enabled: bool) -> crate::app::config::outbox_settings::OutboxSettings {
+        let mut settings = get_configuration()
+            .expect("the committed configuration loads")
+            .outbox;
+        settings.relay_enabled = enabled;
+        settings
+    }
+
+    #[test]
+    fn a_disabled_relay_warns_at_startup() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert!(!announce_relay(&outbox_with_relay(false)));
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(
+            logged.contains("outbox relay disabled on this instance; emails will queue"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn an_enabled_relay_does_not_warn() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        assert!(announce_relay(&outbox_with_relay(true)));
+
+        assert!(captured.0.lock().unwrap().is_empty());
+    }
+
+    /// A relay stand-in that stops when told to, and says so.
+    fn relay_that_stops_when_told() -> (Relay, tokio::sync::oneshot::Receiver<()>) {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (done, was_stopped) = tokio::sync::oneshot::channel();
+        let task = BackgroundTask(tokio::spawn(async move {
+            let _ = stopped.changed().await;
+            // The tick in hand takes a moment to finish.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = done.send(());
+        }));
+        (Relay { stop, task }, was_stopped)
+    }
+
+    #[tokio::test]
+    async fn when_the_server_ends_the_relay_is_stopped_and_awaited() {
+        let (relay, was_stopped) = relay_that_stops_when_told();
+
+        let result = run_with_relay(async { Ok(()) }, Some(relay)).await;
+
+        assert!(result.is_ok());
+        // `run` returned only after the relay finished, so its signal is already there.
+        was_stopped.await.expect("the relay was not awaited");
+    }
+
+    #[tokio::test]
+    async fn the_servers_error_is_returned_after_the_relay_stops() {
+        let (relay, was_stopped) = relay_that_stops_when_told();
+
+        let result = run_with_relay(
+            async { Err(std::io::Error::other("the server failed")) },
+            Some(relay),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the server failed");
+        was_stopped.await.expect("the relay was not awaited");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_ends_on_its_own_ends_run_with_an_error() {
+        let (stop, _stopped) = tokio::sync::watch::channel(false);
+        let task = BackgroundTask(tokio::spawn(async { panic!("the relay broke") }));
+
+        let result = run_with_relay(
+            std::future::pending::<Result<(), std::io::Error>>(),
+            Some(Relay { stop, task }),
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err().to_string(), "the outbox relay stopped");
+    }
+
+    #[tokio::test]
+    async fn without_a_relay_run_just_awaits_the_server() {
+        assert!(run_with_relay(async { Ok(()) }, None).await.is_ok());
+    }
 
     type Change = fn(&mut Settings);
 

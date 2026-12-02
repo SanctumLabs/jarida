@@ -1,0 +1,149 @@
+use crate::domain::outbox::retry_schedule::RetrySchedule;
+use chrono::TimeDelta;
+use serde::Deserialize;
+use serde_aux::field_attributes::deserialize_number_from_string;
+use std::time::Duration;
+
+/// How the outbox relay delivers the emails the application owes.
+#[derive(Debug, Deserialize, Clone)]
+pub struct OutboxSettings {
+    /// Whether this instance runs the relay. Turn it off to run the relay on some instances only;
+    /// if it is off everywhere, emails queue and none is sent.
+    pub relay_enabled: bool,
+    /// How long the relay waits after a tick that did not fill a batch. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub poll_interval_milliseconds: u64,
+    /// How many messages one tick claims and sends, one at a time. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub batch_size: u32,
+    /// How long a claim holds a message before another relay may take it. It must cover the
+    /// whole batch: at least twice `batch_size` times the send timeout.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub lease_seconds: u64,
+    /// How many times a message is attempted before it ends Dead.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub max_attempts: u32,
+    /// The wait after the first failed attempt; it doubles with each further one.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub backoff_base_seconds: u64,
+    /// The longest wait between two attempts.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub backoff_max_seconds: u64,
+    /// How long the email service remembers an Idempotency-Key. The retry schedule must end
+    /// before it.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub provider_key_retention_hours: u64,
+}
+
+impl OutboxSettings {
+    /// The retry schedule these settings describe.
+    ///
+    /// # Errors
+    /// Returns an error if a duration is too long to count, or the schedule is invalid or its
+    /// worst case reaches `provider_key_retention_hours`.
+    pub fn retry_schedule(&self) -> anyhow::Result<RetrySchedule> {
+        let seconds = |name: &str, value: u64| {
+            i64::try_from(value)
+                .ok()
+                .and_then(TimeDelta::try_seconds)
+                .ok_or_else(|| anyhow::anyhow!("outbox.{name} is too long"))
+        };
+        let retention = i64::try_from(self.provider_key_retention_hours)
+            .ok()
+            .and_then(TimeDelta::try_hours)
+            .ok_or_else(|| anyhow::anyhow!("outbox.provider_key_retention_hours is too long"))?;
+        RetrySchedule::new(
+            seconds("backoff_base_seconds", self.backoff_base_seconds)?,
+            seconds("backoff_max_seconds", self.backoff_max_seconds)?,
+            self.max_attempts,
+            retention,
+        )
+        .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
+    }
+
+    /// How long the relay waits between ticks that did not fill a batch.
+    ///
+    /// # Errors
+    /// Returns an error if `poll_interval_milliseconds` is 0.
+    pub fn poll_interval(&self) -> anyhow::Result<Duration> {
+        if self.poll_interval_milliseconds == 0 {
+            anyhow::bail!("outbox.poll_interval_milliseconds must be at least 1");
+        }
+        Ok(Duration::from_millis(self.poll_interval_milliseconds))
+    }
+
+    /// The lease, once it is known to cover a whole batch of sends of at most `send_timeout`
+    /// each, twice over.
+    ///
+    /// # Errors
+    /// Returns an error naming `outbox.lease_seconds` and the minimum if the lease is shorter
+    /// than `2 × batch_size × send_timeout`, and if `batch_size` is 0.
+    pub fn validated_lease(&self, send_timeout: Duration) -> anyhow::Result<TimeDelta> {
+        if self.batch_size == 0 {
+            anyhow::bail!("outbox.batch_size must be at least 1");
+        }
+        let minimum = send_timeout
+            .checked_mul(self.batch_size)
+            .and_then(|batch| batch.checked_mul(2))
+            .ok_or_else(|| {
+                anyhow::anyhow!("outbox.batch_size times the send timeout is too long")
+            })?;
+        let lease = Duration::from_secs(self.lease_seconds);
+        if lease < minimum {
+            anyhow::bail!(
+                "outbox.lease_seconds is {} but must be at least {} (2 x outbox.batch_size {} x the {} s send timeout)",
+                self.lease_seconds,
+                minimum.as_secs_f64().ceil(),
+                self.batch_size,
+                send_timeout.as_secs_f64(),
+            );
+        }
+        i64::try_from(self.lease_seconds)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .ok_or_else(|| anyhow::anyhow!("outbox.lease_seconds is too long"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> OutboxSettings {
+        OutboxSettings {
+            relay_enabled: true,
+            poll_interval_milliseconds: 1000,
+            batch_size: 5,
+            lease_seconds: 120,
+            max_attempts: 10,
+            backoff_base_seconds: 10,
+            backoff_max_seconds: 3600,
+            provider_key_retention_hours: 24,
+        }
+    }
+
+    #[test]
+    fn the_default_lease_fits_five_ten_second_sends() {
+        // 120 s >= 2 x 5 x 10 s
+        let lease = defaults().validated_lease(Duration::from_secs(10)).unwrap();
+        assert_eq!(lease, TimeDelta::seconds(120));
+    }
+
+    #[test]
+    fn a_short_lease_is_refused_naming_the_setting() {
+        let mut settings = defaults();
+        settings.lease_seconds = 99;
+        let error = settings
+            .validated_lease(Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outbox.lease_seconds"), "{error}");
+        assert!(error.contains("at least 100"), "{error}");
+    }
+
+    #[test]
+    fn the_default_schedule_is_valid() {
+        let schedule = defaults().retry_schedule().unwrap();
+        assert_eq!(schedule.max_attempts(), 10);
+    }
+}

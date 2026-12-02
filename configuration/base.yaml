@@ -112,6 +112,23 @@ newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.
   restore_window_days: 30
 
+# Delivery of the emails the application owes (the outbox). `token_key` is added with the
+# emails that carry derived tokens.
+outbox:
+  # Whether this instance runs the relay. If it is off on every instance, emails queue unsent.
+  relay_enabled: true
+  poll_interval_milliseconds: 1000
+  # Messages claimed and sent, one at a time, per tick.
+  batch_size: 5
+  # Must be at least 2 x batch_size x the send timeout (email.resend.timeout_milliseconds).
+  lease_seconds: 120
+  max_attempts: 10
+  # The wait after attempt n is min(base x 2^(n-1), max), give or take 20 %.
+  backoff_base_seconds: 10
+  backoff_max_seconds: 3600
+  # How long the email service remembers an Idempotency-Key. The retry schedule must end before.
+  provider_key_retention_hours: 24
+
 # S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
 # default: local.yaml and docker.yaml carry development values, every other environment sets
 # them, or startup fails.
