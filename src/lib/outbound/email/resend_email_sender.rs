@@ -2,9 +2,11 @@ use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
+use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::outbox::values::{OutboxMessageId, SendError};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
@@ -120,6 +122,92 @@ impl ResendEmailSender {
         });
     }
 
+    /// The subject, HTML and text of a Confirmation Request.
+    fn confirmation_message(
+        &self,
+        subscriber: &Subscriber,
+        newsletter: &NewsletterName,
+        token: &ConfirmationToken,
+    ) -> (String, String, String) {
+        let link = confirmation_link(&self.app_base_url, token);
+        let html = format!(
+            "<p>Hello {name},</p>\
+             <p>Please confirm your subscription to {newsletter} by opening \
+             <a href=\"{link}\">this link</a>.</p>",
+            name = escape_html(subscriber.name().as_ref()),
+            newsletter = escape_html(newsletter.as_ref()),
+        );
+        let text = format!(
+            "Hello {name},\n\nPlease confirm your subscription to {newsletter} by opening {link}",
+            name = subscriber.name(),
+        );
+        (confirmation_subject(newsletter), html, text)
+    }
+
+    /// Maps a failed call onto the outbox's send outcomes. The text names the status, never the
+    /// body, the address or the token. The one thing read from a body is the `name` of a 409.
+    ///
+    /// Every `HttpError` variant: `Timeout`, `Connection`, `CircuitOpen` and `Decode` are retryable;
+    /// `Status` is retryable for 408, 429, 5xx and a 409 `concurrent_idempotent_requests`, and
+    /// rejected otherwise; `InvalidRequest` is rejected; `ResponseTooLarge` is a 2xx that the
+    /// caller accepts before classifying (retryable here, should it ever arrive).
+    fn classify(error: HttpError) -> SendError {
+        match error {
+            HttpError::Timeout => SendError::Retryable("Resend did not answer in time".to_string()),
+            HttpError::Connection => SendError::Retryable("failed to reach Resend".to_string()),
+            HttpError::CircuitOpen => {
+                SendError::Retryable("Resend circuit breaker is open".to_string())
+            }
+            HttpError::InvalidRequest { .. } => {
+                SendError::Rejected("the request could not be built (a local error)".to_string())
+            }
+            HttpError::Status { status, body } => match status {
+                409 => match Self::conflict_name(&body).as_deref() {
+                    Some("concurrent_idempotent_requests") => SendError::Retryable(
+                        "Resend is still processing this idempotency key (409)".to_string(),
+                    ),
+                    Some("invalid_idempotent_request") => SendError::Rejected(
+                        "idempotency conflict: Resend refused this key with a different body (409)"
+                            .to_string(),
+                    ),
+                    _ => SendError::Rejected("Resend answered 409".to_string()),
+                },
+                408 | 429 | 500..=599 => {
+                    SendError::Retryable(format!("Resend answered with status {status}"))
+                }
+                _ => SendError::Rejected(format!("Resend rejected the message ({status})")),
+            },
+            HttpError::Decode | HttpError::ResponseTooLarge => {
+                SendError::Retryable("unexpected answer from Resend".to_string())
+            }
+        }
+    }
+
+    /// The `name` field of a Resend error body, if the body is JSON that has one.
+    fn conflict_name(body: &str) -> Option<String> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        value.get("name")?.as_str().map(str::to_string)
+    }
+
+    /// Posts `body` and says how it went in the outbox's terms. A 2xx is accepted whatever its
+    /// body, an oversized one included.
+    async fn deliver(
+        &self,
+        body: &SendEmailRequest<'_>,
+        options: RequestOptions,
+    ) -> Result<(), SendError> {
+        match self.http_client.post("/emails", body, options).await {
+            Ok(_) => Ok(()),
+            Err(HttpError::ResponseTooLarge) => {
+                tracing::warn!(
+                    "Resend answered 2xx with an oversized body; treating the send as accepted"
+                );
+                Ok(())
+            }
+            Err(error) => Err(Self::classify(error)),
+        }
+    }
+
     /// Posts `body` to Resend under `options`, and says in the error what kind of failure it was.
     /// `what` names the message ("the confirmation request") in the error text.
     async fn post(
@@ -182,19 +270,7 @@ impl EmailSenderPort for ResendEmailSender {
             subscriber_id = %subscriber.id().as_uuid(),
             "sending the confirmation request through Resend"
         );
-        let link = confirmation_link(&self.app_base_url, token);
-        let html = format!(
-            "<p>Hello {name},</p>\
-             <p>Please confirm your subscription to {newsletter} by opening \
-             <a href=\"{link}\">this link</a>.</p>",
-            name = escape_html(subscriber.name().as_ref()),
-            newsletter = escape_html(newsletter.as_ref()),
-        );
-        let text = format!(
-            "Hello {name},\n\nPlease confirm your subscription to {newsletter} by opening {link}",
-            name = subscriber.name(),
-        );
-        let subject = confirmation_subject(newsletter);
+        let (subject, html, text) = self.confirmation_message(subscriber, newsletter, token);
         let body = SendEmailRequest {
             from: &self.sender,
             to: [subscriber.email().as_ref()],
@@ -208,6 +284,29 @@ impl EmailSenderPort for ResendEmailSender {
         // derived key would turn a legitimate re-send into a silent no-op.
         let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
         self.post(&body, options, "the confirmation request").await
+    }
+}
+
+impl ConfirmationMailerPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending the confirmation request through Resend", skip_all)]
+    async fn send_confirmation_request(
+        &self,
+        key: &OutboxMessageId,
+        subscriber: &Subscriber,
+        newsletter: &NewsletterName,
+        token: &ConfirmationToken,
+    ) -> Result<(), SendError> {
+        let (subject, html, text) = self.confirmation_message(subscriber, newsletter, token);
+        let body = SendEmailRequest {
+            from: &self.sender,
+            to: [subscriber.email().as_ref()],
+            subject: &subject,
+            html: &html,
+            text: &text,
+        };
+        // The message id is the key of every attempt, so Resend drops a repeat.
+        let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
+        self.deliver(&body, options).await
     }
 }
 
@@ -690,6 +789,176 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    mod mailer {
+        use super::*;
+        use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
+        use crate::domain::outbox::values::{OutboxMessageId, SendError};
+        use crate::infra::clients::http::error::HttpError;
+
+        fn one_attempt(server: &MockServer) -> ResendEmailSender {
+            sender_from(HttpClient::builder(server.uri()).retry(RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            }))
+        }
+
+        async fn mail(sender: &ResendEmailSender, key: &OutboxMessageId) -> Result<(), SendError> {
+            ConfirmationMailerPort::send_confirmation_request(
+                sender,
+                key,
+                &ursula(),
+                &weekly_rust(),
+                &ConfirmationToken::generate(),
+            )
+            .await
+        }
+
+        async fn answering(status: u16, body: &str) -> (MockServer, Result<(), SendError>) {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+            let result = mail(&one_attempt(&server), &OutboxMessageId::new()).await;
+            (server, result)
+        }
+
+        fn assert_text_is_clean(error: &SendError) {
+            let text = error.to_string();
+            for secret in [SECRET_BODY, "ursula@example.com", "le guin"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_idempotency_key_is_the_message_id() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/emails"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})),
+                )
+                .mount(&server)
+                .await;
+            let sender = sender(&server, Duration::from_secs(5));
+            let key = OutboxMessageId::new();
+
+            mail(&sender, &key).await.unwrap();
+            mail(&sender, &key).await.unwrap();
+
+            let keys = idempotency_keys(&server.received_requests().await.unwrap());
+            assert_eq!(keys, vec![key.as_uuid().to_string(); 2]);
+        }
+
+        #[tokio::test]
+        async fn a_503_is_retryable() {
+            let (_server, result) = answering(503, SECRET_BODY).await;
+            let error = result.unwrap_err();
+            assert!(matches!(error, SendError::Retryable(_)), "{error:?}");
+            assert!(error.to_string().contains("503"), "{error}");
+            assert_text_is_clean(&error);
+        }
+
+        #[tokio::test]
+        async fn a_429_is_retryable() {
+            let (_server, result) = answering(429, SECRET_BODY).await;
+            assert!(matches!(result, Err(SendError::Retryable(_))), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn a_408_is_retryable() {
+            let (_server, result) = answering(408, SECRET_BODY).await;
+            assert!(matches!(result, Err(SendError::Retryable(_))), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn a_422_is_rejected() {
+            let (_server, result) = answering(422, SECRET_BODY).await;
+            let error = result.unwrap_err();
+            assert!(matches!(error, SendError::Rejected(_)), "{error:?}");
+            assert!(error.to_string().contains("422"), "{error}");
+            assert_text_is_clean(&error);
+        }
+
+        #[tokio::test]
+        async fn a_409_concurrent_idempotent_requests_is_retryable() {
+            let (_server, result) = answering(
+                409,
+                r#"{"name":"concurrent_idempotent_requests","message":"ursula@example.com"}"#,
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(matches!(error, SendError::Retryable(_)), "{error:?}");
+            assert_text_is_clean(&error);
+        }
+
+        #[tokio::test]
+        async fn a_409_invalid_idempotent_request_is_rejected() {
+            let (_server, result) = answering(
+                409,
+                r#"{"name":"invalid_idempotent_request","message":"ursula@example.com"}"#,
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(matches!(error, SendError::Rejected(_)), "{error:?}");
+            assert!(
+                error.to_string().contains("idempotency conflict"),
+                "{error}"
+            );
+            assert_text_is_clean(&error);
+        }
+
+        #[tokio::test]
+        async fn a_409_with_an_unknown_or_unreadable_body_is_rejected_naming_the_status() {
+            for body in [r#"{"name":"something_else"}"#, SECRET_BODY, ""] {
+                let (_server, result) = answering(409, body).await;
+                let error = result.unwrap_err();
+                assert!(matches!(error, SendError::Rejected(_)), "{error:?}");
+                assert!(error.to_string().contains("409"), "{error}");
+                assert_text_is_clean(&error);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_oversized_2xx_is_accepted() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(SECRET_BODY))
+                .mount(&server)
+                .await;
+            let sender = sender_from(HttpClient::builder(server.uri()).max_response_bytes(1));
+
+            mail(&sender, &OutboxMessageId::new()).await.unwrap();
+        }
+
+        #[test]
+        fn transport_failures_are_retryable() {
+            for error in [
+                HttpError::Timeout,
+                HttpError::Connection,
+                HttpError::CircuitOpen,
+                HttpError::Decode,
+            ] {
+                let shown = format!("{error:?}");
+                assert!(
+                    matches!(ResendEmailSender::classify(error), SendError::Retryable(_)),
+                    "{shown}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_invalid_request_is_rejected() {
+            let error = HttpError::InvalidRequest {
+                reason: "bad".into(),
+            };
+            assert!(matches!(
+                ResendEmailSender::classify(error),
+                SendError::Rejected(_)
+            ));
+        }
     }
 
     #[tokio::test]

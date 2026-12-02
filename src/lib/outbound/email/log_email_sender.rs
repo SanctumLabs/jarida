@@ -2,9 +2,11 @@ use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
+use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
 use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::outbox::values::{OutboxMessageId, SendError};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::{confirmation_link, confirmation_subject};
 
@@ -40,6 +42,25 @@ impl EmailSenderPort for LogEmailSender {
         token: &ConfirmationToken,
     ) -> Result<(), anyhow::Error> {
         tracing::info!(
+            subscriber_id = %subscriber.id().as_uuid(),
+            subject = %confirmation_subject(newsletter),
+            link = %confirmation_link(&self.base_url, token),
+            "email.provider is log, so the confirmation request was logged instead of sent"
+        );
+        Ok(())
+    }
+}
+
+impl ConfirmationMailerPort for LogEmailSender {
+    async fn send_confirmation_request(
+        &self,
+        key: &OutboxMessageId,
+        subscriber: &Subscriber,
+        newsletter: &NewsletterName,
+        token: &ConfirmationToken,
+    ) -> Result<(), SendError> {
+        tracing::info!(
+            message_id = %key.as_uuid(),
             subscriber_id = %subscriber.id().as_uuid(),
             subject = %confirmation_subject(newsletter),
             link = %confirmation_link(&self.base_url, token),
@@ -215,5 +236,31 @@ mod tests {
             assert!(!output.contains(token.as_ref()), "{output}");
             assert!(!output.contains("token="), "{output}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_log_sender_accepts_a_confirmation_request_for_the_outbox() {
+        use crate::domain::newsletter::entities::subscriber::Subscriber;
+        use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
+        use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
+        use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+        use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+        use crate::domain::outbox::values::OutboxMessageId;
+
+        let subscriber = Subscriber::new(
+            SubscriberName::new("le guin").unwrap(),
+            crate::domain::newsletter::values::email::EmailAddress::new("ursula@example.com")
+                .unwrap(),
+        );
+
+        sender()
+            .send_confirmation_request(
+                &OutboxMessageId::new(),
+                &subscriber,
+                &NewsletterName::new("Weekly Rust").unwrap(),
+                &ConfirmationToken::generate(),
+            )
+            .await
+            .unwrap();
     }
 }
