@@ -2542,6 +2542,7 @@ async fn review_emails_follow_the_profile_lock() {
         // Record. Either holds the Profile's lock while paused.
         let mut holder = pool.begin().await.unwrap();
         let pause = if second_is_a_suspension {
+            // Blocks only Change Records: audit_events has no record_change() insert trigger.
             sqlx::query("LOCK TABLE change_records IN SHARE MODE")
                 .execute(&mut *holder)
                 .await

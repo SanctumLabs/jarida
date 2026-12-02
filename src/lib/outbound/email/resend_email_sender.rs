@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_timeout_says_the_delivery_outcome_is_unknown() {
+    async fn a_timeout_is_retryable_and_says_resend_did_not_answer() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
@@ -559,7 +559,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_circuit_says_the_request_was_not_sent() {
+    async fn an_open_circuit_is_retryable_and_sends_nothing() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(500).set_body_string(SECRET_BODY))

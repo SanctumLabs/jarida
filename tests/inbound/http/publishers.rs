@@ -966,6 +966,23 @@ async fn review_row(app: &TestApp, account_id: &str, kind: &str) -> (Uuid, Strin
     (row.get("id"), row.get("status"), row.get("outcome_reason"))
 }
 
+/// How many requests Resend got under the Idempotency-Key `key`.
+async fn requests_for(app: &TestApp, key: Uuid) -> usize {
+    let key = key.to_string();
+    app.email_server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .headers
+                .get("Idempotency-Key")
+                .is_some_and(|value| value.to_str().is_ok_and(|v| v == key))
+        })
+        .count()
+}
+
 /// An Admin verifies a Publisher, the verified email's first send fails, and the Admin then
 /// suspends them. Only the current decision reaches the Publisher: "suspended" is delivered, and
 /// "verified", retried after it, is abandoned as superseded without another request. Resend
@@ -1020,6 +1037,10 @@ async fn verify_then_suspend_with_the_first_send_failing() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    // The requests the failed first attempt made, HTTP retries included. No later one may follow.
+    let verified_id = review_row(&app, &id, "publisher_verified").await.0;
+    let first_attempt = requests_for(&app, verified_id).await;
+    assert!(first_attempt >= 1, "the first attempt reached Resend");
     review(&app, &admin, &id, "suspend", Some("Complaints")).await;
 
     let (verified, suspended) = loop {
@@ -1068,6 +1089,12 @@ async fn verify_then_suspend_with_the_first_send_failing() {
     let answered_2xx = |id: Uuid| sent.iter().filter(|(key, ok)| *key == id && *ok).count();
     assert_eq!(answered_2xx(suspended.0), 1, "{sent:?}");
     assert_eq!(answered_2xx(verified.0), 0, "{sent:?}");
+    // The retry found the newer email and was abandoned without another request.
+    assert_eq!(
+        requests_for(&app, verified.0).await,
+        first_attempt,
+        "{sent:?}"
+    );
     assert!(
         sent.iter()
             .all(|(key, _)| *key == suspended.0 || *key == verified.0),

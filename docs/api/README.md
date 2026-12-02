@@ -225,7 +225,8 @@ These routes take no bearer token.
 - The email itself is recorded in the outbox with the sign-up or resend, and the outbox relay
   sends it after the `202` (about a poll interval later), retrying while the email provider is
   down. Every branch that is under the limit records one: a verification email, or an
-  already-registered email for any other Account.
+  already-registered email for any other Account. The relay sends the already-registered email
+  only to a Publisher Account; for an Owner or Admin it is discarded, so staff are never warned.
 
 ### The Publisher API
 

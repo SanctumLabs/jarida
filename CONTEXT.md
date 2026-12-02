@@ -256,7 +256,7 @@ The secret mailed to an Unverified Publisher to prove they own their Email Addre
 _Avoid_: activation code, verification link (the link only carries the token), Confirmation Token (that is for Subscriptions)
 
 **Verification Request Limit**:
-How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email (no Outbox Message is recorded), and the caller is told nothing different. A new address still gets its Account, with a token no email carries. Below it, every sign-up records an Outbox Message: a verification email for a new or Unverified address, and an already-registered email for any other Account.
+How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email (no Outbox Message is recorded), and the caller is told nothing different. A new address still gets its Account, with a token no email carries. Below it, every sign-up records an Outbox Message: a verification email for a new or Unverified address, and an already-registered email for any other Account. That email is sent only to a Publisher Account: for an Owner or Admin it is Discarded, so staff are never warned.
 _Avoid_: resend limit
 
 **Review Reason**:
