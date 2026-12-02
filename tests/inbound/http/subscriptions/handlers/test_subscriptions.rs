@@ -349,17 +349,33 @@ async fn subscribe_succeeds_while_resend_answers_503() {
 
     assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
 
-    // Wait until the relay has claimed the row at least once.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Wait for the whole 503 round trip: Resend was asked, the attempt failed, and the relay
+    // released the row with its next attempt in the future.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let row = loop {
         let rows = confirmation_request_rows(&pool).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
-        if rows[0].3 >= 1 {
+        let posts = test_app
+            .email_server()
+            .received_requests()
+            .await
+            .expect("Request recording is disabled on the email server.")
+            .iter()
+            .filter(|request| request.url.path() == "/emails")
+            .count();
+        let retry_scheduled: bool = sqlx::query_scalar(
+            "SELECT claim_id IS NULL AND locked_until IS NULL AND available_at > now() \
+             AND last_error IS NOT NULL FROM outbox_messages WHERE kind = 'confirmation_request'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to read the outbox row.");
+        if posts >= 1 && rows[0].3 >= 1 && retry_scheduled {
             break rows[0].clone();
         }
         assert!(
             Instant::now() < deadline,
-            "the relay never tried the confirmation request"
+            "the 503 round trip never finished: {posts} posts, row {rows:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
