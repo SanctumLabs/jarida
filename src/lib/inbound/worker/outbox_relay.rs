@@ -215,6 +215,7 @@ mod tests {
             TimeDelta::seconds(10),
             TimeDelta::hours(1),
             10,
+            TimeDelta::seconds(120),
             TimeDelta::hours(24),
         )
         .unwrap();

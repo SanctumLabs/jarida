@@ -30,12 +30,15 @@ pub struct RetrySchedule {
 }
 
 impl RetrySchedule {
-    /// Refuses a schedule whose worst case (every jitter at +20 %) reaches `key_retention`, the
-    /// time the email service remembers an Idempotency-Key.
+    /// Refuses a schedule whose worst case reaches `key_retention`, the time the email service
+    /// remembers an Idempotency-Key. The worst case is every wait at +20 % jitter plus every
+    /// attempt lasting `attempt_budget`, the longest one attempt can hold a message (its lease)
+    /// before another relay may claim it again under the same key.
     pub fn new(
         base: TimeDelta,
         cap: TimeDelta,
         max_attempts: u32,
+        attempt_budget: TimeDelta,
         key_retention: TimeDelta,
     ) -> Result<Self, RetryScheduleError> {
         if base <= TimeDelta::zero() || cap < base {
@@ -49,7 +52,7 @@ impl RetrySchedule {
             cap,
             max_attempts,
         };
-        let worst_case = schedule.worst_case_span();
+        let worst_case = schedule.worst_case_span() + attempt_budget * max_attempts as i32;
         if worst_case >= key_retention {
             return Err(RetryScheduleError::ReachesKeyRetention {
                 worst_case_seconds: worst_case.num_seconds(),
@@ -106,6 +109,7 @@ mod tests {
             TimeDelta::seconds(10),
             TimeDelta::hours(1),
             10,
+            TimeDelta::seconds(120),
             TimeDelta::hours(24),
         )
         .unwrap()
@@ -144,10 +148,28 @@ mod tests {
                 TimeDelta::hours(1),
                 TimeDelta::hours(1),
                 30,
+                TimeDelta::zero(),
                 TimeDelta::hours(24)
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_time_attempts_take_counts_towards_the_key_retention() {
+        // 19 waits of at most 1.2 h fit in 24 h on their own…
+        let schedule = |budget| {
+            RetrySchedule::new(
+                TimeDelta::hours(1),
+                TimeDelta::hours(1),
+                20,
+                budget,
+                TimeDelta::hours(24),
+            )
+        };
+        assert!(schedule(TimeDelta::zero()).is_ok());
+        // …but not with 20 attempts that may each hold the message for 10 minutes.
+        assert!(schedule(TimeDelta::minutes(10)).is_err());
     }
 
     #[test]
