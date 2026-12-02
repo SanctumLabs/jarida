@@ -1,0 +1,447 @@
+//! The Postgres adapter for the outbox datastore port, run as the runtime role `jarida_app`.
+//! Rows are arranged and read back through the owner pool.
+
+use crate::conf::test_db::{TestDb, spawn_db};
+use chrono::TimeDelta;
+use claims::{assert_matches, assert_ok};
+use jarida_lib::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
+use jarida_lib::domain::outbox::values::{
+    ClaimId, Completion, EncodedPayload, OutboxKind, OutboxMessageId,
+};
+use jarida_lib::infra::database::postgres_client::PostgresClient;
+use jarida_lib::outbound::datastore::outbox_datastore::{OutboxDatastore, insert_outbox_message};
+use sqlx::Row;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+fn store(db: &TestDb) -> OutboxDatastore {
+    OutboxDatastore::new(PostgresClient::new(&db.db_settings()).expect("Failed to build a client"))
+}
+
+fn payload() -> EncodedPayload {
+    EncodedPayload {
+        version: 1,
+        json: r#"{"hello":"world"}"#.to_string(),
+    }
+}
+
+/// Records a due, pending message through the helper every context datastore calls.
+async fn record(db: &TestDb, kind: OutboxKind, subject_id: Uuid) -> OutboxMessageId {
+    let id = OutboxMessageId::new();
+    let mut tx = db.pool().begin().await.expect("Failed to begin.");
+    insert_outbox_message(&mut tx, &id, kind, subject_id, &payload())
+        .await
+        .expect("Failed to insert.");
+    tx.commit().await.expect("Failed to commit.");
+    id
+}
+
+async fn exec(db: &TestDb, sql: &str, id: OutboxMessageId) {
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id.as_uuid())
+        .execute(&db.pool())
+        .await
+        .expect("Failed to update.");
+}
+
+const LEASE: TimeDelta = TimeDelta::seconds(120);
+
+#[tokio::test]
+async fn inserting_stores_the_payload_and_the_kinds_priority() {
+    let db = spawn_db().await;
+    let subject = Uuid::new_v4();
+    let id = record(&db, OutboxKind::AdminInvite, subject).await;
+
+    let row = sqlx::query(
+        "SELECT kind, payload::text AS p, payload_version, subject_id, priority, status, attempts \
+         FROM outbox_messages WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("kind"), "admin_invite");
+    let stored: serde_json::Value = serde_json::from_str(&row.get::<String, _>("p")).unwrap();
+    assert_eq!(stored, serde_json::json!({"hello": "world"}));
+    assert_eq!(row.get::<i16, _>("payload_version"), 1);
+    assert_eq!(row.get::<Uuid, _>("subject_id"), subject);
+    assert_eq!(row.get::<i16, _>("priority"), 0);
+    assert_eq!(row.get::<String, _>("status"), "pending");
+    assert_eq!(row.get::<i32, _>("attempts"), 0);
+}
+
+#[tokio::test]
+async fn concurrent_claims_get_disjoint_rows() {
+    let db = spawn_db().await;
+    for _ in 0..20 {
+        record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    }
+    let store = store(&db);
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let store = store.clone();
+        handles.push(tokio::spawn(async move {
+            store.claim_due(5, LEASE, &OutboxKind::ALL).await.unwrap()
+        }));
+    }
+    let mut ids = HashSet::new();
+    let mut total = 0;
+    for handle in handles {
+        for message in handle.await.unwrap() {
+            assert_eq!(message.attempts, 1);
+            ids.insert(message.id);
+            total += 1;
+        }
+    }
+
+    assert_eq!(total, 20);
+    assert_eq!(ids.len(), 20);
+    let attempts: Vec<i32> = sqlx::query_scalar("SELECT attempts FROM outbox_messages")
+        .fetch_all(&db.pool())
+        .await
+        .unwrap();
+    assert!(attempts.iter().all(|a| *a == 1));
+}
+
+#[tokio::test]
+async fn a_claim_returns_the_row_as_recorded() {
+    let db = spawn_db().await;
+    let subject = Uuid::new_v4();
+    let id = record(&db, OutboxKind::PublisherVerified, subject).await;
+
+    let claimed = store(&db)
+        .claim_due(10, LEASE, &OutboxKind::ALL)
+        .await
+        .unwrap();
+
+    assert_eq!(claimed.len(), 1);
+    let message = &claimed[0];
+    assert_eq!(message.id, id);
+    assert_eq!(message.kind, OutboxKind::PublisherVerified);
+    assert_eq!(message.subject_id, subject);
+    assert_eq!(message.attempts, 1);
+    assert_eq!(message.payload.version, 1);
+    let json: serde_json::Value = serde_json::from_str(&message.payload.json).unwrap();
+    assert_eq!(json, serde_json::json!({"hello": "world"}));
+    let stored_claim: Uuid =
+        sqlx::query_scalar("SELECT claim_id FROM outbox_messages WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored_claim, message.claim_id.as_uuid());
+}
+
+#[tokio::test]
+async fn a_claim_skips_leased_future_and_unknown_kinds() {
+    let db = spawn_db().await;
+    let leased = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET locked_until = now() + interval '1 hour' WHERE id = $1",
+        leased,
+    )
+    .await;
+    let future = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET available_at = now() + interval '1 hour' WHERE id = $1",
+        future,
+    )
+    .await;
+    let other_kind = record(&db, OutboxKind::PublisherRejected, Uuid::new_v4()).await;
+    let done = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET status = 'delivered' WHERE id = $1",
+        done,
+    )
+    .await;
+    let due = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let expired = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET locked_until = now() - interval '1 second' WHERE id = $1",
+        expired,
+    )
+    .await;
+
+    let claimed = store(&db)
+        .claim_due(10, LEASE, &[OutboxKind::AdminInvite])
+        .await
+        .unwrap();
+
+    let ids: HashSet<_> = claimed.iter().map(|m| m.id).collect();
+    assert_eq!(ids, HashSet::from([due, expired]));
+    assert!(!ids.contains(&other_kind));
+}
+
+#[tokio::test]
+async fn claims_come_in_priority_then_due_order() {
+    let db = spawn_db().await;
+    let later = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let earlier = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let bulk = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET available_at = now() - interval '1 minute' WHERE id = $1",
+        earlier,
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET priority = 10, available_at = now() - interval '1 hour' WHERE id = $1",
+        bulk,
+    )
+    .await;
+
+    let store = store(&db);
+    let first = store.claim_due(2, LEASE, &OutboxKind::ALL).await.unwrap();
+    let mut first_ids: Vec<_> = first.iter().map(|m| m.id).collect();
+    first_ids.sort();
+    let mut expected = vec![later, earlier];
+    expected.sort();
+    assert_eq!(first_ids, expected);
+
+    let one = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].id, bulk);
+
+    // Order within a batch is not promised, so check the single-row pick of the two priority-0 rows.
+    let db2 = spawn_db().await;
+    let a = record(&db2, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let b = record(&db2, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db2,
+        "UPDATE outbox_messages SET available_at = now() - interval '1 minute' WHERE id = $1",
+        b,
+    )
+    .await;
+    let picked = self::store(&db2)
+        .claim_due(1, LEASE, &OutboxKind::ALL)
+        .await
+        .unwrap();
+    assert_eq!(picked[0].id, b);
+    assert_ne!(picked[0].id, a);
+}
+
+#[tokio::test]
+async fn a_stale_completion_is_claim_lost() {
+    let db = spawn_db().await;
+    let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let store = store(&db);
+
+    let first = store
+        .claim_due(1, TimeDelta::zero(), &OutboxKind::ALL)
+        .await
+        .unwrap();
+    let second = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+    assert_eq!(first[0].id, id);
+    assert_eq!(second[0].id, id);
+    assert_ne!(first[0].claim_id, second[0].claim_id);
+
+    let result = store
+        .complete(&id, &first[0].claim_id, &Completion::Delivered)
+        .await;
+
+    assert_matches!(result, Err(CompleteError::ClaimLost));
+    let row =
+        sqlx::query("SELECT status, claim_id, completed_at FROM outbox_messages WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&db.pool())
+            .await
+            .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "pending");
+    assert_eq!(
+        row.get::<Option<Uuid>, _>("claim_id"),
+        Some(second[0].claim_id.as_uuid())
+    );
+    assert!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("completed_at")
+            .is_none()
+    );
+
+    assert_ok!(
+        store
+            .complete(&id, &second[0].claim_id, &Completion::Delivered)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn completing_with_an_unknown_claim_is_claim_lost() {
+    let db = spawn_db().await;
+    let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+
+    let result = store(&db)
+        .complete(&id, &ClaimId::new(), &Completion::Delivered)
+        .await;
+
+    assert_matches!(result, Err(CompleteError::ClaimLost));
+}
+
+#[tokio::test]
+async fn completions_set_status_reason_and_clear_the_lease() {
+    let db = spawn_db().await;
+    let store = store(&db);
+
+    for (completion, status, reason) in [
+        (Completion::Delivered, "delivered", None),
+        (Completion::Discarded("x".into()), "discarded", Some("x")),
+        (Completion::Dead("y".into()), "dead", Some("y")),
+    ] {
+        let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+        let claimed = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+        assert_ok!(store.complete(&id, &claimed[0].claim_id, &completion).await);
+
+        let row = sqlx::query(
+            "SELECT status, outcome_reason, completed_at IS NOT NULL AS done, \
+             claim_id IS NULL AS no_claim, locked_until IS NULL AS no_lease \
+             FROM outbox_messages WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("status"), status);
+        assert_eq!(
+            row.get::<Option<String>, _>("outcome_reason").as_deref(),
+            reason
+        );
+        assert!(row.get::<bool, _>("done"));
+        assert!(row.get::<bool, _>("no_claim"));
+        assert!(row.get::<bool, _>("no_lease"));
+    }
+}
+
+#[tokio::test]
+async fn a_retry_stays_pending_and_is_due_after_the_delay() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let claimed = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+
+    assert_ok!(
+        store
+            .complete(
+                &id,
+                &claimed[0].claim_id,
+                &Completion::RetryIn {
+                    delay: TimeDelta::seconds(30),
+                    error: "e".into(),
+                },
+            )
+            .await
+    );
+
+    let row = sqlx::query(
+        "SELECT status, last_error, completed_at IS NULL AS open, claim_id IS NULL AS no_claim, \
+         locked_until IS NULL AS no_lease, \
+         extract(epoch FROM (available_at - now()))::float8 AS wait \
+         FROM outbox_messages WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "pending");
+    assert_eq!(
+        row.get::<Option<String>, _>("last_error").as_deref(),
+        Some("e")
+    );
+    assert!(row.get::<bool, _>("open"));
+    assert!(row.get::<bool, _>("no_claim"));
+    assert!(row.get::<bool, _>("no_lease"));
+    let wait = row.get::<f64, _>("wait");
+    assert!((25.0..=30.5).contains(&wait), "wait was {wait}");
+    assert!(
+        store
+            .claim_due(1, LEASE, &OutboxKind::ALL)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn find_newer_returns_the_newest_later_row_of_the_given_kinds() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let subject = Uuid::new_v4();
+    let first = record(&db, OutboxKind::PublisherSuspended, subject).await;
+    let _other_subject = record(&db, OutboxKind::PublisherReinstated, Uuid::new_v4()).await;
+    let _other_kind = record(&db, OutboxKind::AdminInvite, subject).await;
+    let second = record(&db, OutboxKind::PublisherReinstated, subject).await;
+    let third = record(&db, OutboxKind::PublisherRejected, subject).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET status = 'delivered' WHERE id = $1",
+        third,
+    )
+    .await;
+    let kinds = [
+        OutboxKind::PublisherSuspended,
+        OutboxKind::PublisherReinstated,
+        OutboxKind::PublisherRejected,
+    ];
+    let seq_of = |id: OutboxMessageId| {
+        let pool = db.pool();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM outbox_messages WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    let after_first = store
+        .find_newer(subject, &kinds, seq_of(first).await)
+        .await
+        .unwrap();
+    assert_eq!(after_first, Some((OutboxKind::PublisherRejected, third)));
+
+    let after_third = store
+        .find_newer(subject, &kinds, seq_of(third).await)
+        .await
+        .unwrap();
+    assert_eq!(after_third, None);
+
+    let narrowed = store
+        .find_newer(
+            subject,
+            &[OutboxKind::PublisherReinstated],
+            seq_of(first).await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(narrowed, Some((OutboxKind::PublisherReinstated, second)));
+}
+
+#[tokio::test]
+async fn the_app_role_can_use_the_table() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let id = OutboxMessageId::new();
+    let mut tx = db.runtime_pool().begin().await.unwrap();
+    insert_outbox_message(
+        &mut tx,
+        &id,
+        OutboxKind::ConfirmationRequest,
+        Uuid::new_v4(),
+        &payload(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let claimed = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+    assert_eq!(claimed[0].id, id);
+    assert_ok!(
+        store
+            .complete(&id, &claimed[0].claim_id, &Completion::Delivered)
+            .await
+    );
+    assert_ok!(store.find_newer(Uuid::new_v4(), &OutboxKind::ALL, 0).await);
+}

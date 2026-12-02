@@ -2,5 +2,6 @@
 //! caused it has committed. Every row leaves the application. This context knows nothing of
 //! Subscriptions, Accounts or Invites; payloads are opaque to it.
 
+pub mod ports;
 pub mod retry_schedule;
 pub mod values;
