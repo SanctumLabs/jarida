@@ -59,6 +59,94 @@ impl AccessMailerPort for EmailSender {
             }
         }
     }
+    async fn send_verification(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        token: &VerificationToken,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_verification(sender, key, email, token).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_verification(sender, key, email, token).await
+            }
+        }
+    }
+
+    async fn send_already_registered(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_already_registered(sender, key, email).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_already_registered(sender, key, email).await
+            }
+        }
+    }
+
+    async fn send_verified(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => AccessMailerPort::send_verified(sender, key, email).await,
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_verified(sender, key, email).await
+            }
+        }
+    }
+
+    async fn send_rejected(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_rejected(sender, key, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_rejected(sender, key, email, reason).await
+            }
+        }
+    }
+
+    async fn send_suspended(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_suspended(sender, key, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_suspended(sender, key, email, reason).await
+            }
+        }
+    }
+
+    async fn send_reinstated(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => AccessMailerPort::send_reinstated(sender, key, email).await,
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_reinstated(sender, key, email).await
+            }
+        }
+    }
 }
 
 impl PublisherNotifierPort for EmailSender {
@@ -68,22 +156,32 @@ impl PublisherNotifierPort for EmailSender {
         token: &VerificationToken,
     ) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_verification(email, token).await,
-            EmailSender::Resend(sender) => sender.send_verification(email, token).await,
+            EmailSender::Log(sender) => {
+                PublisherNotifierPort::send_verification(sender, email, token).await
+            }
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_verification(sender, email, token).await
+            }
         }
     }
 
     async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_already_registered(email).await,
-            EmailSender::Resend(sender) => sender.send_already_registered(email).await,
+            EmailSender::Log(sender) => {
+                PublisherNotifierPort::send_already_registered(sender, email).await
+            }
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_already_registered(sender, email).await
+            }
         }
     }
 
     async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_verified(email).await,
-            EmailSender::Resend(sender) => sender.send_verified(email).await,
+            EmailSender::Log(sender) => PublisherNotifierPort::send_verified(sender, email).await,
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_verified(sender, email).await
+            }
         }
     }
 
@@ -93,8 +191,12 @@ impl PublisherNotifierPort for EmailSender {
         reason: &Reason,
     ) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_rejected(email, reason).await,
-            EmailSender::Resend(sender) => sender.send_rejected(email, reason).await,
+            EmailSender::Log(sender) => {
+                PublisherNotifierPort::send_rejected(sender, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_rejected(sender, email, reason).await
+            }
         }
     }
 
@@ -104,15 +206,21 @@ impl PublisherNotifierPort for EmailSender {
         reason: &Reason,
     ) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_suspended(email, reason).await,
-            EmailSender::Resend(sender) => sender.send_suspended(email, reason).await,
+            EmailSender::Log(sender) => {
+                PublisherNotifierPort::send_suspended(sender, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_suspended(sender, email, reason).await
+            }
         }
     }
 
     async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_reinstated(email).await,
-            EmailSender::Resend(sender) => sender.send_reinstated(email).await,
+            EmailSender::Log(sender) => PublisherNotifierPort::send_reinstated(sender, email).await,
+            EmailSender::Resend(sender) => {
+                PublisherNotifierPort::send_reinstated(sender, email).await
+            }
         }
     }
 }

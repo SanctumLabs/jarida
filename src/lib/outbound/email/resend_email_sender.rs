@@ -11,9 +11,11 @@ use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
 use crate::outbound::email::{
-    ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_SUBJECT, REJECTED_SUBJECT,
-    SUSPENDED_SUBJECT, VERIFICATION_SUBJECT, VERIFIED_SUBJECT, confirmation_link,
-    confirmation_subject, escape_html, invite_link, verification_link,
+    ALREADY_REGISTERED_MESSAGE, ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_MESSAGE,
+    REINSTATED_SUBJECT, REJECTED_INTRO, REJECTED_SUBJECT, SUSPENDED_INTRO, SUSPENDED_SUBJECT,
+    VERIFICATION_SUBJECT, VERIFIED_MESSAGE, VERIFIED_SUBJECT, confirmation_link,
+    confirmation_subject, escape_html, invite_link, plain_parts, reason_parts, verification_link,
+    verification_parts,
 };
 use serde::Serialize;
 use std::num::NonZeroUsize;
@@ -317,6 +319,98 @@ impl AccessMailerPort for ResendEmailSender {
         let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
         self.deliver(&body, options).await
     }
+
+    #[tracing::instrument(name = "Sending the verification email through Resend", skip_all)]
+    async fn send_verification(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        token: &VerificationToken,
+    ) -> Result<(), SendError> {
+        let (html, text) = verification_parts(&verification_link(&self.verification_url, token));
+        self.deliver_publisher_email(key, email, VERIFICATION_SUBJECT, &html, &text)
+            .await
+    }
+
+    #[tracing::instrument(name = "Sending the already-registered email through Resend", skip_all)]
+    async fn send_already_registered(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        let (html, text) = plain_parts(ALREADY_REGISTERED_MESSAGE);
+        self.deliver_publisher_email(key, email, ALREADY_REGISTERED_SUBJECT, &html, &text)
+            .await
+    }
+
+    #[tracing::instrument(name = "Sending the verified email through Resend", skip_all)]
+    async fn send_verified(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        let (html, text) = plain_parts(VERIFIED_MESSAGE);
+        self.deliver_publisher_email(key, email, VERIFIED_SUBJECT, &html, &text)
+            .await
+    }
+
+    #[tracing::instrument(name = "Sending the rejection email through Resend", skip_all)]
+    async fn send_rejected(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), SendError> {
+        let (html, text) = reason_parts(REJECTED_INTRO, reason);
+        self.deliver_publisher_email(key, email, REJECTED_SUBJECT, &html, &text)
+            .await
+    }
+
+    #[tracing::instrument(name = "Sending the suspension email through Resend", skip_all)]
+    async fn send_suspended(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        reason: &Reason,
+    ) -> Result<(), SendError> {
+        let (html, text) = reason_parts(SUSPENDED_INTRO, reason);
+        self.deliver_publisher_email(key, email, SUSPENDED_SUBJECT, &html, &text)
+            .await
+    }
+
+    #[tracing::instrument(name = "Sending the reinstatement email through Resend", skip_all)]
+    async fn send_reinstated(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        let (html, text) = plain_parts(REINSTATED_MESSAGE);
+        self.deliver_publisher_email(key, email, REINSTATED_SUBJECT, &html, &text)
+            .await
+    }
+}
+
+impl ResendEmailSender {
+    /// Sends one Publisher email inline, with the message id as the idempotency key of every
+    /// attempt.
+    async fn deliver_publisher_email(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        subject: &str,
+        html: &str,
+        text: &str,
+    ) -> Result<(), SendError> {
+        let body = SendEmailRequest {
+            from: &self.sender,
+            to: [email.as_ref()],
+            subject,
+            html,
+            text,
+        };
+        let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
+        self.deliver(&body, options).await
+    }
 }
 
 impl PublisherNotifierPort for ResendEmailSender {
@@ -325,16 +419,7 @@ impl PublisherNotifierPort for ResendEmailSender {
         email: &EmailAddress,
         token: &VerificationToken,
     ) -> Result<(), anyhow::Error> {
-        let link = verification_link(&self.verification_url, token);
-        let html = format!(
-            "<p>Thank you for signing up to publish on Jarida.</p>\
-             <p>To verify your email address and choose a password, open \
-             <a href=\"{link}\">this link</a>.</p>"
-        );
-        let text = format!(
-            "Thank you for signing up to publish on Jarida.\n\n\
-             To verify your email address and choose a password, open {link}"
-        );
+        let (html, text) = verification_parts(&verification_link(&self.verification_url, token));
         self.dispatch(
             "the verification email",
             email,
@@ -346,28 +431,20 @@ impl PublisherNotifierPort for ResendEmailSender {
     }
 
     async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        // There is no self-service password reset yet, so this does not promise one.
-        let message = "Someone tried to sign up with your address; if it was you, log in; if you \
-                       can't, contact the service operator.";
+        let (html, text) = plain_parts(ALREADY_REGISTERED_MESSAGE);
         self.dispatch(
             "the already-registered email",
             email,
             ALREADY_REGISTERED_SUBJECT,
-            format!("<p>{message}</p>"),
-            message.to_string(),
+            html,
+            text,
         );
         Ok(())
     }
 
     async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        let message = "An admin verified your publisher profile. You can now publish newsletters.";
-        self.dispatch(
-            "the verified email",
-            email,
-            VERIFIED_SUBJECT,
-            format!("<p>{message}</p>"),
-            message.to_string(),
-        );
+        let (html, text) = plain_parts(VERIFIED_MESSAGE);
+        self.dispatch("the verified email", email, VERIFIED_SUBJECT, html, text);
         Ok(())
     }
 
@@ -376,14 +453,8 @@ impl PublisherNotifierPort for ResendEmailSender {
         email: &EmailAddress,
         reason: &Reason,
     ) -> Result<(), anyhow::Error> {
-        let intro = "An admin did not verify your publisher profile. Their reason:";
-        self.dispatch(
-            "the rejection email",
-            email,
-            REJECTED_SUBJECT,
-            format!("<p>{intro}</p><p>{}</p>", escape_html(reason.as_ref())),
-            format!("{intro}\n\n{}", reason.as_ref()),
-        );
+        let (html, text) = reason_parts(REJECTED_INTRO, reason);
+        self.dispatch("the rejection email", email, REJECTED_SUBJECT, html, text);
         Ok(())
     }
 
@@ -392,25 +463,19 @@ impl PublisherNotifierPort for ResendEmailSender {
         email: &EmailAddress,
         reason: &Reason,
     ) -> Result<(), anyhow::Error> {
-        let intro = "An admin suspended your publisher account. Their reason:";
-        self.dispatch(
-            "the suspension email",
-            email,
-            SUSPENDED_SUBJECT,
-            format!("<p>{intro}</p><p>{}</p>", escape_html(reason.as_ref())),
-            format!("{intro}\n\n{}", reason.as_ref()),
-        );
+        let (html, text) = reason_parts(SUSPENDED_INTRO, reason);
+        self.dispatch("the suspension email", email, SUSPENDED_SUBJECT, html, text);
         Ok(())
     }
 
     async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        let message = "An admin reinstated your publisher account.";
+        let (html, text) = plain_parts(REINSTATED_MESSAGE);
         self.dispatch(
             "the reinstatement email",
             email,
             REINSTATED_SUBJECT,
-            format!("<p>{message}</p>"),
-            message.to_string(),
+            html,
+            text,
         );
         Ok(())
     }
@@ -981,6 +1046,254 @@ mod tests {
                 );
                 assert!(!text.contains("sekrit-body"), "{text}");
                 assert!(!text.contains(token.as_ref()), "{text}");
+            }
+        }
+    }
+
+    mod publisher_emails {
+        use super::*;
+        use crate::domain::access::ports::access_mailer::AccessMailerPort;
+        use crate::domain::outbox::values::{OutboxMessageId, SendError};
+
+        /// One Publisher email, sent through `AccessMailerPort` under `key`.
+        #[derive(Clone, Copy, Debug)]
+        enum Which {
+            Verification,
+            AlreadyRegistered,
+            Verified,
+            Rejected,
+            Suspended,
+            Reinstated,
+        }
+
+        const ALL: [(Which, &str); 6] = [
+            (Which::Verification, "Verify your email address for Jarida"),
+            (
+                Which::AlreadyRegistered,
+                "Someone tried to sign up to Jarida with your address",
+            ),
+            (Which::Verified, "Your Jarida publisher profile is verified"),
+            (
+                Which::Rejected,
+                "Your Jarida publisher profile was not verified",
+            ),
+            (
+                Which::Suspended,
+                "Your Jarida publisher account is suspended",
+            ),
+            (
+                Which::Reinstated,
+                "Your Jarida publisher account is reinstated",
+            ),
+        ];
+
+        async fn send(
+            sender: &ResendEmailSender,
+            which: Which,
+            key: &OutboxMessageId,
+            token: &VerificationToken,
+            reason: &Reason,
+        ) -> Result<(), SendError> {
+            let to = ada();
+            match which {
+                Which::Verification => {
+                    AccessMailerPort::send_verification(sender, key, &to, token).await
+                }
+                Which::AlreadyRegistered => {
+                    AccessMailerPort::send_already_registered(sender, key, &to).await
+                }
+                Which::Verified => AccessMailerPort::send_verified(sender, key, &to).await,
+                Which::Rejected => AccessMailerPort::send_rejected(sender, key, &to, reason).await,
+                Which::Suspended => {
+                    AccessMailerPort::send_suspended(sender, key, &to, reason).await
+                }
+                Which::Reinstated => AccessMailerPort::send_reinstated(sender, key, &to).await,
+            }
+        }
+
+        async fn body_of_only_request(server: &MockServer) -> serde_json::Value {
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            requests[0].body_json().unwrap()
+        }
+
+        #[tokio::test]
+        async fn each_email_goes_to_the_address_with_its_subject_under_the_message_id() {
+            for (which, subject) in ALL {
+                let server = MockServer::start().await;
+                let key = OutboxMessageId::new();
+                Mock::given(method("POST"))
+                    .and(path("/emails"))
+                    .and(header(
+                        "Idempotency-Key",
+                        key.as_uuid().to_string().as_str(),
+                    ))
+                    .and(body_partial_json(serde_json::json!({
+                        "from": "Jarida <newsletter@example.com>",
+                        "to": ["ada@example.com"],
+                        "subject": subject,
+                    })))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let result = send(
+                    &sender(&server, Duration::from_secs(5)),
+                    which,
+                    &key,
+                    &VerificationToken::generate(),
+                    &Reason::new("because").unwrap(),
+                )
+                .await;
+
+                assert_ok!(result, "{which:?}");
+                // `expect(1)` is checked when the server drops.
+            }
+        }
+
+        #[tokio::test]
+        async fn the_verification_email_carries_the_link() {
+            let server = accepting_server().await;
+            let token = VerificationToken::generate();
+            let link = format!(
+                "https://publish.example.com/verify?token={}",
+                token.as_ref()
+            );
+
+            assert_ok!(
+                AccessMailerPort::send_verification(
+                    &sender(&server, Duration::from_secs(5)),
+                    &OutboxMessageId::new(),
+                    &ada(),
+                    &token
+                )
+                .await
+            );
+
+            let body = body_of_only_request(&server).await;
+            for part in ["html", "text"] {
+                let content = body[part].as_str().unwrap();
+                assert!(content.contains(&link), "{body}");
+                assert!(content.contains("choose a password"), "{body}");
+            }
+            assert!(!body["subject"].as_str().unwrap().contains(token.as_ref()));
+        }
+
+        #[tokio::test]
+        async fn the_already_registered_email_has_no_link_and_promises_no_reset() {
+            let server = accepting_server().await;
+
+            assert_ok!(
+                AccessMailerPort::send_already_registered(
+                    &sender(&server, Duration::from_secs(5)),
+                    &OutboxMessageId::new(),
+                    &ada()
+                )
+                .await
+            );
+
+            let body = body_of_only_request(&server).await;
+            for part in ["html", "text"] {
+                let content = body[part].as_str().unwrap();
+                assert!(!content.contains("http"), "{body}");
+                assert!(content.contains("if it was you, log in"), "{body}");
+                assert!(!content.to_lowercase().contains("reset"), "{body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn rejection_and_suspension_carry_the_reason_escaped_in_the_html() {
+            for which in [Which::Rejected, Which::Suspended] {
+                let server = accepting_server().await;
+                let reason = Reason::new("Name <b>unclear</b> & \"vague\"").unwrap();
+
+                assert_ok!(
+                    send(
+                        &sender(&server, Duration::from_secs(5)),
+                        which,
+                        &OutboxMessageId::new(),
+                        &VerificationToken::generate(),
+                        &reason
+                    )
+                    .await
+                );
+
+                let body = body_of_only_request(&server).await;
+                let html = body["html"].as_str().unwrap();
+                assert!(
+                    html.contains("Name &lt;b&gt;unclear&lt;/b&gt; &amp; &quot;vague&quot;"),
+                    "{which:?} {body}"
+                );
+                assert!(!html.contains("<b>"), "{which:?} {body}");
+                assert!(body["text"].as_str().unwrap().contains(reason.as_ref()));
+                assert!(!body["subject"].as_str().unwrap().contains("unclear"));
+            }
+        }
+
+        #[tokio::test]
+        async fn the_reinstated_email_stands_alone() {
+            let server = accepting_server().await;
+
+            assert_ok!(
+                AccessMailerPort::send_reinstated(
+                    &sender(&server, Duration::from_secs(5)),
+                    &OutboxMessageId::new(),
+                    &ada()
+                )
+                .await
+            );
+
+            let body = body_of_only_request(&server).await;
+            for part in ["html", "text"] {
+                let content = body[part].as_str().unwrap().to_lowercase();
+                assert!(content.contains("active again"), "{body}");
+                // It must not assume the reader saw a suspension email: a quick suspend and
+                // reinstate sends only this one.
+                for stale in ["suspend", "earlier", "previous", "before", "email"] {
+                    assert!(!content.contains(stale), "{stale}: {body}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_503_is_retryable_and_a_422_is_rejected_without_the_body_or_token() {
+            for (which, _) in ALL {
+                for (status, retryable) in [(503, true), (422, false)] {
+                    let server = MockServer::start().await;
+                    Mock::given(method("POST"))
+                        .respond_with(ResponseTemplate::new(status).set_body_string("sekrit-body"))
+                        .mount(&server)
+                        .await;
+                    let sender =
+                        sender_from(HttpClient::builder(server.uri()).retry(RetryPolicy {
+                            max_attempts: 1,
+                            ..RetryPolicy::default()
+                        }));
+                    let token = VerificationToken::generate();
+
+                    let error = send(
+                        &sender,
+                        which,
+                        &OutboxMessageId::new(),
+                        &token,
+                        &Reason::new("because").unwrap(),
+                    )
+                    .await
+                    .unwrap_err();
+
+                    let text = format!("{error}");
+                    assert_eq!(
+                        matches!(error, SendError::Retryable(_)),
+                        retryable,
+                        "{which:?} {text}"
+                    );
+                    assert!(!text.contains("sekrit-body"), "{text}");
+                    assert!(!text.contains("ada@"), "{text}");
+                    assert!(!text.contains(token.as_ref()), "{text}");
+                }
             }
         }
     }

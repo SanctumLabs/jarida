@@ -456,6 +456,57 @@ mod tests {
                 None => Ok(()),
             }
         }
+
+        async fn send_verification(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+            _: &crate::domain::access::values::VerificationToken,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
+
+        async fn send_already_registered(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
+
+        async fn send_verified(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
+
+        async fn send_rejected(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+            _: &crate::domain::access::values::Reason,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
+
+        async fn send_suspended(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+            _: &crate::domain::access::values::Reason,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
+
+        async fn send_reinstated(
+            &self,
+            _: &OutboxMessageId,
+            _: &EmailAddress,
+        ) -> Result<(), SendError> {
+            unimplemented!("the Publisher emails reach the handler in a later task")
+        }
     }
 
     /// Decodes to a fixed payload, or fails.
