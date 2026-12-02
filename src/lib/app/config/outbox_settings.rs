@@ -1,5 +1,7 @@
+use super::validation::validate_secret;
 use crate::domain::outbox::retry_schedule::RetrySchedule;
 use chrono::TimeDelta;
+use secrecy::SecretString;
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
 use std::time::Duration;
@@ -33,6 +35,12 @@ pub struct OutboxSettings {
     /// before it.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub provider_key_retention_hours: u64,
+    /// Derives the invite and verification tokens from outbox message ids, so they are never
+    /// stored. Has no default: local.yaml and docker.yaml carry development keys, and every other
+    /// environment sets `APP_OUTBOX__TOKEN_KEY`. Rotating it invalidates every invite and
+    /// verification link already sent.
+    #[serde(default)]
+    pub token_key: Option<SecretString>,
 }
 
 impl OutboxSettings {
@@ -71,6 +79,20 @@ impl OutboxSettings {
             anyhow::bail!("outbox.poll_interval_milliseconds must be at least 1");
         }
         Ok(Duration::from_millis(self.poll_interval_milliseconds))
+    }
+
+    /// The token derivation key, or an error when it is not set or is shorter than 32 bytes.
+    ///
+    /// # Errors
+    /// Returns an error naming `outbox.token_key` and `APP_OUTBOX__TOKEN_KEY` when it is missing,
+    /// and one naming `outbox.token_key` when it is shorter than 32 bytes.
+    pub fn validated_token_key(&self) -> anyhow::Result<SecretString> {
+        let key = self.token_key.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "outbox.token_key is not set; set APP_OUTBOX__TOKEN_KEY (at least 32 bytes)"
+            )
+        })?;
+        validate_secret("outbox.token_key", key)
     }
 
     /// The lease, once it is known to cover a whole batch of sends of at most `send_timeout`
@@ -120,6 +142,7 @@ mod tests {
             backoff_base_seconds: 10,
             backoff_max_seconds: 3600,
             provider_key_retention_hours: 24,
+            token_key: Some(SecretString::from("k".repeat(32))),
         }
     }
 
@@ -146,5 +169,29 @@ mod tests {
     fn the_default_schedule_is_valid() {
         let schedule = defaults().retry_schedule().unwrap();
         assert_eq!(schedule.max_attempts(), 10);
+    }
+
+    #[test]
+    fn production_requires_a_token_key() {
+        let mut settings = defaults();
+        settings.token_key = None;
+        let error = settings.validated_token_key().unwrap_err().to_string();
+        assert!(error.contains("outbox.token_key"), "{error}");
+        assert!(error.contains("APP_OUTBOX__TOKEN_KEY"), "{error}");
+    }
+
+    #[test]
+    fn a_short_token_key_is_refused() {
+        let mut settings = defaults();
+        settings.token_key = Some(SecretString::from("k".repeat(31)));
+        assert_eq!(
+            settings.validated_token_key().unwrap_err().to_string(),
+            "outbox.token_key must be at least 32 bytes"
+        );
+    }
+
+    #[test]
+    fn a_32_byte_token_key_is_accepted() {
+        assert!(defaults().validated_token_key().is_ok());
     }
 }

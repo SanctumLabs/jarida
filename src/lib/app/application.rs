@@ -158,8 +158,8 @@ fn announce_relay(outbox: &OutboxSettings) -> bool {
 ///
 /// # Errors
 /// Returns an error if the retry schedule is invalid, `outbox.poll_interval_milliseconds` or
-/// `outbox.batch_size` is 0, or `outbox.lease_seconds` is shorter than twice a batch of sends
-/// that each take the send timeout.
+/// `outbox.batch_size` is 0, `outbox.lease_seconds` is shorter than twice a batch of sends
+/// that each take the send timeout, or `outbox.token_key` is missing or shorter than 32 bytes.
 fn start_outbox_relay(
     configuration: &Settings,
     postgres: PostgresClient,
@@ -179,6 +179,7 @@ fn start_outbox_relay(
     let schedule = outbox.retry_schedule()?;
     let lease = outbox.validated_lease(send_timeout)?;
     let poll = outbox.poll_interval()?;
+    outbox.validated_token_key()?;
     if !announce_relay(outbox) {
         return Ok(None);
     }

@@ -112,8 +112,10 @@ newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.
   restore_window_days: 30
 
-# Delivery of the emails the application owes (the outbox). `token_key` is added with the
-# emails that carry derived tokens.
+# Delivery of the emails the application owes (the outbox). `token_key` has no default:
+# local.yaml and docker.yaml carry development keys, and every other environment sets
+# APP_OUTBOX__TOKEN_KEY (at least 32 bytes), or startup fails. Rotating it invalidates every
+# invite and verification link already sent.
 outbox:
   # Whether this instance runs the relay. If it is off on every instance, emails queue unsent.
   relay_enabled: true

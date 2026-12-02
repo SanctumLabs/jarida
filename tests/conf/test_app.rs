@@ -316,6 +316,7 @@ async fn spawn(with_storage: bool) -> TestApp {
         }
         // Poll fast, so tests that wait for the relay do not wait a second per hop.
         c.outbox.poll_interval_milliseconds = 20;
+        c.outbox.token_key = Some("a-test-outbox-token-key-of-32-bytes!".to_string().into());
         c.email.provider = EmailProvider::Resend;
         c.email.resend = Some(ResendSettings {
             base_url: email_server.uri(),

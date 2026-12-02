@@ -39,3 +39,7 @@ storage:
   secret_access_key: "minioadmin"
   # The address a browser reaches MinIO at, so it is 127.0.0.1 in docker too.
   cdn_base_url: "http://127.0.0.1:9000/jarida-media"
+
+# Development only; never reuse this key outside local development.
+outbox:
+  token_key: "development-only-outbox-token-key-not-for-production-0123456789"
