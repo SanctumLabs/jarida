@@ -183,8 +183,9 @@ impl TestApp {
     }
 
     /// Waits until no `pending` outbox message is due, so every email the relay can send has
-    /// been settled one way or another. Messages waiting for a retry are not due, and are not
-    /// waited for.
+    /// been settled one way or another. It waits on due rows of every kind, so a row of a kind
+    /// no handler claims never settles, and the call panics at the deadline.
+    /// Messages waiting for a retry are not due, and are not waited for.
     ///
     /// # Panics
     ///

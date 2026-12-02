@@ -9,6 +9,15 @@ use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
 use crate::domain::outbox::service::OutboxService;
 
+/// Aborts the task it holds when dropped, so a tick never outlives the relay that started it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Delivers due messages until `stop` says `true` (or its sender is dropped).
 ///
 /// Each tick runs [`OutboxService::deliver_due`] in its own task, so a panic in a delivery is
@@ -30,11 +39,11 @@ pub async fn run_outbox_relay<D, H>(
         if *stop.borrow() {
             return;
         }
-        let tick = {
+        let mut tick = {
             let service = Arc::clone(&service);
-            tokio::spawn(async move { service.deliver_due().await })
+            AbortOnDrop(tokio::spawn(async move { service.deliver_due().await }))
         };
-        let full_batch = match tick.await {
+        let full_batch = match (&mut tick.0).await {
             Ok(Ok(claimed)) => claimed > 0 && claimed >= batch_size,
             Ok(Err(error)) => {
                 tracing::error!(error = ?error, "the outbox relay's tick failed");
@@ -301,5 +310,25 @@ mod tests {
         assert_eq!(handler.finished.load(Ordering::SeqCst), 1);
         assert_eq!(datastore.completed(), 1, "the tick in hand was completed");
         assert_eq!(datastore.claim_calls(), 1, "no tick started after stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborting_the_relay_mid_tick_aborts_the_delivery() {
+        let datastore = FakeDatastore::answering(vec![Ok(1)]);
+        let handler = FakeHandler::new(Behaviour::Slow(Duration::from_secs(5)));
+        let (relay, _stop) = start(&datastore, &handler, 5);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+        relay.abort();
+        let _ = relay.await;
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            handler.finished.load(Ordering::SeqCst),
+            0,
+            "the delivery ran on"
+        );
+        assert_eq!(datastore.completed(), 0);
     }
 }
