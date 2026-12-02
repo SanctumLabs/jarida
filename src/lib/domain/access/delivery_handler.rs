@@ -558,6 +558,7 @@ mod tests {
             _: &VerificationToken,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), InsertPublisherError> {
             unimplemented!()
         }
@@ -602,6 +603,14 @@ mod tests {
             _: &VerificationToken,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: &OutboxMessage<AccessOutbox>,
+        ) -> Result<(), anyhow::Error> {
+            unimplemented!()
+        }
+
+        async fn enqueue_access_message(
+            &self,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), anyhow::Error> {
             unimplemented!()
         }
@@ -633,6 +642,7 @@ mod tests {
             _: &PublisherProfile,
             _: &AuditEvent,
             _: u64,
+            _: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), SaveProfileError> {
             unimplemented!()
         }
@@ -642,6 +652,7 @@ mod tests {
             _: &PublisherProfile,
             _: &AuditEvent,
             _: u64,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             unimplemented!()
         }

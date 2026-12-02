@@ -6,7 +6,6 @@ use crate::app::email_delivery::EmailDelivery;
 use crate::domain::access::delivery_handler::AccessDelivery;
 use crate::domain::access::ports::access_datastore::AccessDatastorePort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
-use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
@@ -15,6 +14,7 @@ use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::service::OutboxService;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
@@ -221,13 +221,13 @@ const FORGET_VERIFICATION_REQUESTS_EVERY: Duration = Duration::from_secs(15 * 60
 /// log stays bounded. It runs until the returned [`BackgroundTask`] is dropped, which
 /// [`Application::run`] does when the server stops; a failed run is logged and the next one tries
 /// again.
-fn forget_old_verification_requests<D, H, N>(
-    publishers: web::Data<PublisherService<D, H, N>>,
+fn forget_old_verification_requests<D, H, K>(
+    publishers: web::Data<PublisherService<D, H, K>>,
 ) -> BackgroundTask
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
-    N: PublisherNotifierPort,
+    K: MessageTokensPort,
 {
     BackgroundTask(tokio::spawn(async move {
         let mut every = tokio::time::interval(FORGET_VERIFICATION_REQUESTS_EVERY);
@@ -300,13 +300,8 @@ fn run(
             .map_err(std::io::Error::other)?,
     );
     let publisher_service = web::Data::new(
-        publisher_service(
-            configuration,
-            postgres_client.clone(),
-            hasher,
-            email_sender.clone(),
-        )
-        .map_err(std::io::Error::other)?,
+        publisher_service(configuration, postgres_client.clone(), hasher)
+            .map_err(std::io::Error::other)?,
     );
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client.clone())
@@ -474,24 +469,25 @@ fn access_service_with(
 }
 
 /// The Publisher service: Publisher Accounts and Profiles stored through `postgres`, passwords
-/// hashed with `hasher`, and verification and review emails sent by `notifier`, with the
-/// `publishers` verification rules.
+/// hashed with `hasher`, each Verification Token derived from its outbox message id with
+/// `outbox.token_key`, and the `publishers` verification rules. The relay sends the verification
+/// and review emails; this service only records them.
 ///
 /// # Errors
-/// Returns an error if `publishers.verification_expiry_hours` is 0 or over 720, or
+/// Returns an error if `outbox.token_key` is missing or shorter than 32 bytes,
+/// `publishers.verification_expiry_hours` is 0 or over 720, or
 /// `publishers.verification_requests_per_period` is 0, or
 /// `publishers.verification_request_period_minutes` is 0 or over 1440.
 pub fn publisher_service(
     configuration: &Settings,
     postgres: PostgresClient,
     hasher: Argon2PasswordHasher,
-    notifier: EmailSender,
-) -> anyhow::Result<PublisherService<AccessDatastore, Argon2PasswordHasher, EmailSender>> {
+) -> anyhow::Result<PublisherService<AccessDatastore, Argon2PasswordHasher, HmacMessageTokens>> {
     let publishers = &configuration.publishers;
     Ok(PublisherService::new(
         AccessDatastore::new(postgres),
         hasher,
-        notifier,
+        HmacMessageTokens::new(configuration.outbox.validated_token_key()?),
         publishers.verification_request_limit()?,
         publishers.verification_expiry()?,
     ))
@@ -547,7 +543,6 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
                 app_base_url,
                 invite_url,
                 verification_url,
-                settings.max_pending_sends()?,
             )))
         }
     }

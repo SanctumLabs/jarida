@@ -488,12 +488,17 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Option<Account>, anyhow::Error>> + Send;
 
     /// Store a new Unverified Publisher: its Account (with no Credential) and Publisher Profile,
-    /// and its first Verification Token, expiring at `expires_at`.
+    /// and its first Verification Token, expiring at `expires_at`, in one transaction.
+    ///
+    /// With a `message` (the email that carries the token is owed), the token is stored under
+    /// `message.id()` and `message` is recorded in the outbox in the same transaction, so the
+    /// relay finds the token by the message id. Without one (the address asked for too many
+    /// links), the token is stored under an id of its own and no email is recorded.
     ///
     /// # Errors
     ///
     /// - [InsertPublisherError::EmailTaken] if an Account has the Email Address. Nothing is
-    ///   stored.
+    ///   stored, the message included.
     fn insert_publisher(
         &self,
         account: &Account,
@@ -501,6 +506,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: Option<&OutboxMessage<AccessOutbox>>,
     ) -> impl Future<Output = Result<(), InsertPublisherError>> + Send;
 
     /// The Verification Token that `token` names, and its Account, if the token is neither used
@@ -557,7 +563,8 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<u64, anyhow::Error>> + Send;
 
     /// Replace the Unverified Account's usable Verification Tokens with `token`, expiring at
-    /// `expires_at`, and store `event`, in one transaction. MUST do nothing, and store no event,
+    /// `expires_at` and stored under `message.id()`, record `message` in the outbox, and store
+    /// `event`, in one transaction. MUST do nothing, and store neither the event nor the message,
     /// if the Account is no longer Unverified.
     fn replace_verification_token(
         &self,
@@ -565,6 +572,14 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
+    ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+
+    /// Record `message` in the outbox, on its own: the email of a change that stores nothing
+    /// else, such as telling an existing Account that someone tried to sign up with its address.
+    fn enqueue_access_message(
+        &self,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 
     /// The Publisher Profile of the Account, if it has one.
@@ -601,15 +616,21 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// column read under `FOR UPDATE`, then set to `profile.version`), so no write made from an
     /// out-of-date Profile is stored, whichever fields it or the concurrent write changed.
     ///
+    /// With a `message` (a review that owes the Publisher an email), `message` is recorded in the
+    /// outbox in the same transaction, and MUST be recorded after the Profile's row is locked:
+    /// the outbox orders review emails by when they were recorded, which is then the order the
+    /// reviews of one Profile committed in.
+    ///
     /// # Errors
     ///
     /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored, the
-    ///   event included.
+    ///   event and the message included.
     fn save_profile(
         &self,
         profile: &PublisherProfile,
         event: &AuditEvent,
         expected_version: u64,
+        message: Option<&OutboxMessage<AccessOutbox>>,
     ) -> impl Future<Output = Result<(), SaveProfileError>> + Send;
 
     /// Store the Suspended `profile` and `event`, and unpublish every Published Newsletter the
@@ -620,16 +641,18 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     /// MUST lock the Profile's row, then the Publisher's Newsletters, so a publish that
     /// re-checks the Review Status under the Profile's lock either finishes first, and its
     /// Newsletter is unpublished here, or sees the suspension. Guards `expected_version` under
-    /// that lock as [Self::save_profile] does.
+    /// that lock as [Self::save_profile] does, and records `message`, the suspension email, after
+    /// the lock, as [Self::save_profile] records its message.
     ///
     /// # Errors
     ///
     /// - [SaveProfileError::Changed] if the stored version differs. Nothing is stored or
-    ///   unpublished.
+    ///   unpublished, the message included.
     fn suspend_publisher(
         &self,
         profile: &PublisherProfile,
         event: &AuditEvent,
         expected_version: u64,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> impl Future<Output = Result<Vec<NewsletterId>, SaveProfileError>> + Send;
 }

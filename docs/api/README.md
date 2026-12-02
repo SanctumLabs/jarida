@@ -222,9 +222,10 @@ These routes take no bearer token.
   across all addresses. One that arrives while that many are still running is dropped: it
   answers the same `202`, does nothing (no Account, no email) and is logged as a warning without
   the address. The caller can try again later.
-- The email itself is sent after the `202`. At most `email.max_pending_sends` (64) Publisher
-  emails are in delivery at once; one past that is dropped and logged as a warning without the
-  address, and the answer is the same `202` at the same speed.
+- The email itself is recorded in the outbox with the sign-up or resend, and the outbox relay
+  sends it after the `202` (about a poll interval later), retrying while the email provider is
+  down. Every branch that is under the limit records one: a verification email, or an
+  already-registered email for any other Account.
 
 ### The Publisher API
 
@@ -314,7 +315,10 @@ unpublish and restore included; a publish answers them as above.
 | reinstate | `suspended` | the status before, or `awaiting_re_review` if the legal name or organisation changed while suspended | an Admin |
 
 The Publisher is emailed when an Admin verifies, rejects (with the reason), suspends (with the
-reason) or reinstates them. Requesting review and re-review send nothing.
+reason) or reinstates them. Requesting review and re-review send nothing. The email is recorded
+in the outbox with the review and sent by the relay after the answer. A review email still unsent
+when a newer one for the same Publisher is recorded is never sent, so after a quick suspend and
+reinstate the Publisher gets only the reinstatement email.
 
 ### A Publisher's Newsletters
 
@@ -622,7 +626,6 @@ The Publisher settings are:
 | `publishers.max_sign_up_clients` | `100000` | Clients (IPv4 addresses, IPv6 `/64`s) the per-IP limit tracks at once; at least 1. When all their windows are running, a new client gets `429`. |
 | `publishers.max_unreviewed_newsletters` | `3` | Newsletters an unreviewed Publisher may own; at least 1. Every Newsletter they own that is not Permanently Deleted counts: Drafts, Published, Unpublished and Deleted ones still in their Restore Window. |
 | `publishers.max_pending_sign_ups` | `32` | Sign-ups and resends carried out at once, across all addresses; at least 1. One that arrives while this many are running answers the same `202` and does nothing. |
-| `email.max_pending_sends` | `64` | Publisher emails (verification, already-registered, review outcome, suspension, reinstatement) in delivery at once with the `resend` provider, retries included; at least 1. They are sent after the request answers, so one made while this many are still in delivery is dropped and logged as a warning without the address, never waited for: the response time stays the same. |
 
 `local.yaml` and `docker.yaml` set `verification_url` to a development address. Production sets
 it, and startup fails if it is missing or is not `https`:

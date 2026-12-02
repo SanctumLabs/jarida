@@ -20,7 +20,7 @@ const INVITE_SUBJECT: &str = "You have been invited to administer Jarida";
 const VERIFICATION_SUBJECT: &str = "Verify your email address for Jarida";
 /// Invite and Verification Tokens are 64 lowercase hex characters.
 const TOKEN_LEN: usize = 64;
-/// How long a test waits for an email the application hands to a detached task.
+/// How long a test waits for an email the outbox relay sends after the response.
 const EMAIL_WAIT: Duration = Duration::from_secs(10);
 /// How long `settle_outbox` waits for the relay to deliver what is due.
 const OUTBOX_SETTLE_WAIT: Duration = Duration::from_secs(5);
@@ -172,8 +172,8 @@ impl TestApp {
     }
 
     /// Waits until at least `count` emails with subject `subject` have been sent to `email`, and
-    /// returns their text bodies, oldest first. Publisher emails are handed to a detached task
-    /// and may land after the response, so a test polls for them. Fails after [EMAIL_WAIT].
+    /// returns their text bodies, oldest first. Emails are recorded in the outbox and sent by its
+    /// relay after the response, so a test polls for them. Fails after [EMAIL_WAIT].
     pub async fn wait_for_emails(&self, email: &str, subject: &str, count: usize) -> Vec<String> {
         let deadline = Instant::now() + EMAIL_WAIT;
         loop {

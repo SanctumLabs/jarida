@@ -1,13 +1,20 @@
 //! End to end: people sign up as Publishers, verify their Email Address, are reviewed by an Admin
 //! and run their own Newsletters, against a real Postgres through the composed server.
 //! Verification Tokens are read from the verification emails the stand-in for Resend received;
-//! Publisher emails are sent from a detached task, so the tests wait for them. Status-code mapping
-//! and request validation are covered by the handlers' in-process tests.
+//! Publisher emails are recorded in the outbox and sent by its relay after the response, so the
+//! tests wait for them. Status-code mapping and request validation are covered by the handlers'
+//! in-process tests.
 
 use crate::conf::test_app::{TestApp, spawn_app};
 use jarida_lib::app::cli;
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
+use sqlx::Row;
+use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
 const UNMATCHED_CHANGES: &str =
@@ -888,4 +895,182 @@ async fn the_whole_flow_leaves_no_unmatched_changes() {
         .await
         .expect("Failed to run the detection query.");
     assert!(unmatched.is_empty(), "unmatched changes: {unmatched:?}");
+}
+
+/// The Verification Token is derived at send time and only emailed: neither the first link nor a
+/// resent one is in any column of the outbox, the Verification Tokens or the Change Records,
+/// however the rows are read.
+#[tokio::test]
+async fn no_verification_token_is_stored_anywhere() {
+    let app = spawn_app().await;
+    data(
+        &app,
+        Method::POST,
+        "/publishers/sign-up",
+        None,
+        Some(json!({"email": PUBLISHER_EMAIL, "display_name": "Ada"})),
+        202,
+    )
+    .await;
+    let first = app.verification_token(PUBLISHER_EMAIL, 1).await;
+    data(
+        &app,
+        Method::POST,
+        "/publishers/resend-verification",
+        None,
+        Some(json!({"email": PUBLISHER_EMAIL})),
+        202,
+    )
+    .await;
+    let resent = app.verification_token(PUBLISHER_EMAIL, 2).await;
+    assert_ne!(first, resent);
+    let pool = app.get_test_db().pool();
+
+    // Every column of a row, as text, which covers text and jsonb columns alike.
+    for (table, query) in [
+        ("outbox_messages", "SELECT t::text FROM outbox_messages t"),
+        (
+            "verification_tokens",
+            "SELECT t::text FROM verification_tokens t",
+        ),
+        ("change_records", "SELECT t::text FROM change_records t"),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(query).fetch_all(&pool).await.unwrap();
+        assert!(!rows.is_empty(), "{table} has no rows to check");
+        for row in rows {
+            for token in [&first, &resent] {
+                assert!(
+                    !row.contains(token.as_str()),
+                    "a verification token is in {table}: {row}"
+                );
+            }
+        }
+    }
+}
+
+/// How long the test below waits for both review emails to settle. The failed send is retried
+/// after the base backoff (10 s, +20 % jitter at most).
+const REVIEW_EMAILS_WAIT: Duration = Duration::from_secs(40);
+
+/// The `(id, status, outcome_reason)` of the outbox message of `kind` about `account_id`.
+async fn review_row(app: &TestApp, account_id: &str, kind: &str) -> (Uuid, String, Option<String>) {
+    let row = sqlx::query(
+        "SELECT id, status, outcome_reason FROM outbox_messages \
+         WHERE subject_id = $1 AND kind = $2",
+    )
+    .bind(Uuid::parse_str(account_id).unwrap())
+    .bind(kind)
+    .fetch_one(&app.get_test_db().pool())
+    .await
+    .unwrap_or_else(|e| panic!("no {kind} message: {e}"));
+    (row.get("id"), row.get("status"), row.get("outcome_reason"))
+}
+
+/// An Admin verifies a Publisher, the verified email's first send fails, and the Admin then
+/// suspends them. Only the current decision reaches the Publisher: "suspended" is delivered, and
+/// "verified", retried after it, is abandoned as superseded without another request. Resend
+/// answers 2xx exactly once per delivered row.
+///
+/// Resend answers 503 to the verified email whenever it is sent. Failing only the first request
+/// is not enough: the HTTP client retries a 503 within one send, so the verified email would be
+/// accepted on that retry before the suspension is recorded.
+#[tokio::test]
+async fn verify_then_suspend_with_the_first_send_failing() {
+    let app = spawn_app().await;
+    let Staff { admin, .. } = staff(&app).await;
+    let publisher = sign_up_and_verify(&app, PUBLISHER_EMAIL, "Ada").await;
+    request_review(&app, &publisher, "Augusta Ada King").await;
+    let id = queued_publisher(&app, &admin, "Ada").await;
+    // Every earlier email is settled, so Resend gets only the review emails from here.
+    app.settle_outbox().await;
+    app.email_server().reset().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_partial_json(json!({"subject": VERIFIED_SUBJECT})))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(app.email_server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "test"})))
+        .mount(app.email_server())
+        .await;
+    let pool = app.get_test_db().pool();
+
+    review(&app, &admin, &id, "verify", None).await;
+    // Wait for the first send to fail: the row is released with its next attempt in the future.
+    let deadline = Instant::now() + REVIEW_EMAILS_WAIT;
+    loop {
+        let failed: bool = sqlx::query_scalar(
+            "SELECT status = 'pending' AND attempts = 1 AND claim_id IS NULL \
+             AND available_at > now() AND last_error IS NOT NULL \
+             FROM outbox_messages WHERE subject_id = $1 AND kind = 'publisher_verified'",
+        )
+        .bind(Uuid::parse_str(&id).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if failed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the verified email's first send never failed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    review(&app, &admin, &id, "suspend", Some("Complaints")).await;
+
+    let (verified, suspended) = loop {
+        let verified = review_row(&app, &id, "publisher_verified").await;
+        let suspended = review_row(&app, &id, "publisher_suspended").await;
+        if verified.1 != "pending" && suspended.1 != "pending" {
+            break (verified, suspended);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the review emails did not settle within {REVIEW_EMAILS_WAIT:?}: \
+             verified {verified:?}, suspended {suspended:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(suspended.1, "delivered", "{suspended:?}");
+    assert_eq!(verified.1, "discarded", "{verified:?}");
+    let reason = verified.2.expect("a discarded row has a reason");
+    assert!(
+        reason.starts_with("superseded by publisher_suspended"),
+        "{reason}"
+    );
+
+    // Every request for the verified email was answered 503, and every other one 2xx.
+    let sent: Vec<(Uuid, bool)> = app
+        .email_server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/emails")
+        .map(|request| {
+            let key = request
+                .headers
+                .get("Idempotency-Key")
+                .expect("every send carries an Idempotency-Key")
+                .to_str()
+                .unwrap();
+            let body: Value = request.body_json().unwrap();
+            (
+                Uuid::parse_str(key).unwrap(),
+                body["subject"] != VERIFIED_SUBJECT,
+            )
+        })
+        .collect();
+    let answered_2xx = |id: Uuid| sent.iter().filter(|(key, ok)| *key == id && *ok).count();
+    assert_eq!(answered_2xx(suspended.0), 1, "{sent:?}");
+    assert_eq!(answered_2xx(verified.0), 0, "{sent:?}");
+    assert!(
+        sent.iter()
+            .all(|(key, _)| *key == suspended.0 || *key == verified.0),
+        "{sent:?}"
+    );
 }

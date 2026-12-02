@@ -59,8 +59,10 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 ///
 /// Every write to a Publisher records its event, then locks the Publisher Profile row
 /// `FOR UPDATE` (checking its version), then the Publisher's Newsletters `FOR NO KEY UPDATE` in
-/// id order. A Newsletter write by the Publisher locks the Profile `FOR SHARE` before any
-/// Newsletter row, so it and a suspension or removal wait for each other instead of deadlocking.
+/// id order. A review records the email it owes in `outbox_messages` only after the Profile's
+/// lock, so the outbox numbers the Review Emails of one Profile in the order they commit. A
+/// Newsletter write by the Publisher locks the Profile `FOR SHARE` before any Newsletter row, so
+/// it and a suspension or removal wait for each other instead of deadlocking.
 #[derive(Debug, Clone)]
 pub struct AccessDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
@@ -616,9 +618,11 @@ impl AccessDatastore {
         Ok(unpublished)
     }
 
-    /// Stores a Verification Token of the Account, as its digest.
+    /// Stores a Verification Token of the Account, as its digest, under `token_id`: the id of the
+    /// outbox message that owes its email, so the relay finds it by that id.
     async fn insert_verification_token(
         tx: &mut Transaction<'_, Postgres>,
+        token_id: Uuid,
         id: &AccountId,
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
@@ -626,7 +630,7 @@ impl AccessDatastore {
         sqlx::query!(
             r#"INSERT INTO verification_tokens (id, token_hash, account_id, expires_at)
             VALUES ($1, $2, $3, $4)"#,
-            Uuid::new_v4(),
+            token_id,
             tokens::digest(token.as_ref()),
             id.as_uuid(),
             expires_at,
@@ -1443,6 +1447,7 @@ impl AccessDatastorePort for AccessDatastore {
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: Option<&OutboxMessage<AccessOutbox>>,
     ) -> Result<(), InsertPublisherError> {
         let mut tx = self.begin().await?;
 
@@ -1464,7 +1469,14 @@ impl AccessDatastorePort for AccessDatastore {
         })?;
         audit::record(&mut tx, event).await?;
         Self::insert_profile(&mut tx, profile).await?;
-        Self::insert_verification_token(&mut tx, &account.id(), token, expires_at).await?;
+        // Without a message (over the limit) no email is owed, and the token gets an id of its
+        // own that no message will ever have.
+        let token_id = message.map_or_else(Uuid::new_v4, |m| m.id().as_uuid());
+        Self::insert_verification_token(&mut tx, token_id, &account.id(), token, expires_at)
+            .await?;
+        if let Some(message) = message {
+            Self::record_message(&mut tx, message).await?;
+        }
 
         tx.commit()
             .await
@@ -1668,6 +1680,7 @@ impl AccessDatastorePort for AccessDatastore {
         token: &VerificationToken,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> Result<(), anyhow::Error> {
         let mut tx = self.begin().await?;
 
@@ -1692,12 +1705,30 @@ impl AccessDatastorePort for AccessDatastore {
                 id.as_uuid()
             )
         })?;
-        Self::insert_verification_token(&mut tx, id, token, expires_at).await?;
+        Self::insert_verification_token(&mut tx, message.id().as_uuid(), id, token, expires_at)
+            .await?;
+        Self::record_message(&mut tx, message).await?;
 
         tx.commit()
             .await
             .context("failed to commit the verification token")?;
         Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Record an access outbox message in the database",
+        skip_all,
+        fields(message_id = %message.id().as_uuid())
+    )]
+    async fn enqueue_access_message(
+        &self,
+        message: &OutboxMessage<AccessOutbox>,
+    ) -> Result<(), anyhow::Error> {
+        let mut tx = self.begin().await?;
+        Self::record_message(&mut tx, message).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the outbox message")
     }
 
     #[tracing::instrument(
@@ -1853,11 +1884,17 @@ impl AccessDatastorePort for AccessDatastore {
         profile: &PublisherProfile,
         event: &AuditEvent,
         expected_version: u64,
+        message: Option<&OutboxMessage<AccessOutbox>>,
     ) -> Result<(), SaveProfileError> {
         let mut tx = self.begin().await?;
         audit::record(&mut tx, event).await?;
         Self::lock_profile_at(&mut tx, profile, expected_version).await?;
         Self::update_profile(&mut tx, profile).await?;
+        // Recorded under the Profile's lock, so the review emails of one Profile are numbered
+        // in the order the reviews commit.
+        if let Some(message) = message {
+            Self::record_message(&mut tx, message).await?;
+        }
         tx.commit()
             .await
             .context("failed to commit the publisher profile")?;
@@ -1874,6 +1911,7 @@ impl AccessDatastorePort for AccessDatastore {
         profile: &PublisherProfile,
         event: &AuditEvent,
         expected_version: u64,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> Result<Vec<NewsletterId>, SaveProfileError> {
         let mut tx = self.begin().await?;
         audit::record(&mut tx, event).await?;
@@ -1886,6 +1924,8 @@ impl AccessDatastorePort for AccessDatastore {
             event,
         )
         .await?;
+        // Under the Profile's lock, as in `save_profile`.
+        Self::record_message(&mut tx, message).await?;
         tx.commit()
             .await
             .context("failed to commit the suspension")?;
