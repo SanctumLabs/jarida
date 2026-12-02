@@ -17,7 +17,7 @@ use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
-use crate::inbound::worker::outbox_relay::run_outbox_relay;
+use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
@@ -179,7 +179,7 @@ fn start_outbox_relay(
     }
     let service = OutboxService::new(
         OutboxDatastore::new(postgres),
-        NoDelivery,
+        PanicIsolated::new(NoDelivery),
         schedule,
         outbox.batch_size,
         lease,
