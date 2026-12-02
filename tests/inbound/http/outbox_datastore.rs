@@ -44,6 +44,15 @@ async fn exec(db: &TestDb, sql: &str, id: OutboxMessageId) {
         .expect("Failed to update.");
 }
 
+/// Holds four connections open at once, so the pool has them ready.
+async fn hold_connections(pool: &sqlx::PgPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(pool.acquire().await.expect("Failed to acquire."));
+    }
+    held
+}
+
 const LEASE: TimeDelta = TimeDelta::seconds(120);
 
 #[tokio::test]
@@ -70,18 +79,25 @@ async fn inserting_stores_the_payload_and_the_kinds_priority() {
     assert_eq!(row.get::<i32, _>("attempts"), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_claims_get_disjoint_rows() {
     let db = spawn_db().await;
     for _ in 0..20 {
         record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
     }
-    let store = store(&db);
+    let client = PostgresClient::new(&db.db_settings()).expect("Failed to build a client");
+    // Warm four pool connections so the claims do not queue behind connecting.
+    let warm = hold_connections(client.pool()).await;
+    drop(warm);
+    let store = OutboxDatastore::new(client);
 
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let store = store.clone();
+        let barrier = barrier.clone();
         handles.push(tokio::spawn(async move {
+            barrier.wait().await;
             store.claim_due(5, LEASE, &OutboxKind::ALL).await.unwrap()
         }));
     }
@@ -374,6 +390,8 @@ async fn find_newer_returns_the_newest_later_row_of_the_given_kinds() {
     let _other_kind = record(&db, OutboxKind::AdminInvite, subject).await;
     let second = record(&db, OutboxKind::PublisherReinstated, subject).await;
     let third = record(&db, OutboxKind::PublisherRejected, subject).await;
+    // Newest of all, of a matching kind, but about another subject.
+    let _newest_other_subject = record(&db, OutboxKind::PublisherRejected, Uuid::new_v4()).await;
     exec(
         &db,
         "UPDATE outbox_messages SET status = 'delivered' WHERE id = $1",

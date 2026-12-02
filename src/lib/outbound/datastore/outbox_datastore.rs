@@ -58,7 +58,7 @@ pub async fn insert_outbox_message(
 }
 
 impl OutboxDatastorePort for OutboxDatastore {
-    #[tracing::instrument(name = "Claim due outbox messages", skip_all, fields(batch, kinds = kinds.len()))]
+    #[tracing::instrument(name = "Claim due outbox messages", skip_all, fields(batch = batch, kinds = kinds.len()))]
     async fn claim_due(
         &self,
         batch: u32,
@@ -173,7 +173,7 @@ impl OutboxDatastorePort for OutboxDatastore {
         Ok(())
     }
 
-    #[tracing::instrument(name = "Find a newer outbox message", skip_all, fields(%subject_id, after_seq))]
+    #[tracing::instrument(name = "Find a newer outbox message", skip_all, fields(%subject_id, after_seq = after_seq))]
     async fn find_newer(
         &self,
         subject_id: Uuid,
