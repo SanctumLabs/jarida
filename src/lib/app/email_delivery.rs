@@ -7,24 +7,30 @@ use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind};
 /// hands a message to the handler whose `kinds()` hold its kind. Each later context adds a
 /// handler here.
 #[derive(Debug, Clone)]
-pub struct EmailDelivery<N: DeliveryHandlerPort> {
+pub struct EmailDelivery<N: DeliveryHandlerPort, A: DeliveryHandlerPort> {
     newsletter: N,
+    access: A,
 }
 
-impl<N: DeliveryHandlerPort> EmailDelivery<N> {
-    pub fn new(newsletter: N) -> Self {
-        Self { newsletter }
+impl<N: DeliveryHandlerPort, A: DeliveryHandlerPort> EmailDelivery<N, A> {
+    pub fn new(newsletter: N, access: A) -> Self {
+        Self { newsletter, access }
     }
 }
 
-impl<N: DeliveryHandlerPort> DeliveryHandlerPort for EmailDelivery<N> {
+impl<N: DeliveryHandlerPort, A: DeliveryHandlerPort> DeliveryHandlerPort for EmailDelivery<N, A> {
     fn kinds(&self) -> Vec<OutboxKind> {
-        self.newsletter.kinds()
+        let mut kinds = self.newsletter.kinds();
+        kinds.extend(self.access.kinds());
+        kinds
     }
 
     async fn deliver(&self, message: &ClaimedMessage) -> DeliveryResult {
         if self.newsletter.kinds().contains(&message.kind) {
             return self.newsletter.deliver(message).await;
+        }
+        if self.access.kinds().contains(&message.kind) {
+            return self.access.deliver(message).await;
         }
         // Unreachable while only owned kinds are claimed.
         DeliveryResult::Dead(format!("no handler for {}", message.kind.as_str()))
@@ -40,17 +46,26 @@ mod tests {
     };
     use uuid::Uuid;
 
+    /// Owns `kinds` and answers every message `Discarded` with its own `name`, so a test sees
+    /// which handler a message went to.
     #[derive(Debug, Clone)]
-    struct Owns(Vec<OutboxKind>);
+    struct Owns(&'static str, Vec<OutboxKind>);
 
     impl DeliveryHandlerPort for Owns {
         fn kinds(&self) -> Vec<OutboxKind> {
-            self.0.clone()
+            self.1.clone()
         }
 
         async fn deliver(&self, _message: &ClaimedMessage) -> DeliveryResult {
-            DeliveryResult::Delivered
+            DeliveryResult::Discarded(self.0.to_string())
         }
+    }
+
+    fn delivery() -> EmailDelivery<Owns, Owns> {
+        EmailDelivery::new(
+            Owns("newsletter", vec![OutboxKind::ConfirmationRequest]),
+            Owns("access", vec![OutboxKind::AdminInvite]),
+        )
     }
 
     fn message(kind: OutboxKind) -> ClaimedMessage {
@@ -70,31 +85,33 @@ mod tests {
 
     #[tokio::test]
     async fn it_owns_the_kinds_its_handlers_own() {
-        let delivery = EmailDelivery::new(Owns(vec![OutboxKind::ConfirmationRequest]));
-
-        assert_eq!(delivery.kinds(), vec![OutboxKind::ConfirmationRequest]);
+        assert_eq!(
+            delivery().kinds(),
+            vec![OutboxKind::ConfirmationRequest, OutboxKind::AdminInvite]
+        );
     }
 
     #[tokio::test]
-    async fn an_owned_kind_goes_to_its_handler() {
-        let delivery = EmailDelivery::new(Owns(vec![OutboxKind::ConfirmationRequest]));
+    async fn each_owned_kind_goes_to_its_own_handler() {
+        for (kind, handler) in [
+            (OutboxKind::ConfirmationRequest, "newsletter"),
+            (OutboxKind::AdminInvite, "access"),
+        ] {
+            let result = delivery().deliver(&message(kind)).await;
 
-        let result = delivery
-            .deliver(&message(OutboxKind::ConfirmationRequest))
-            .await;
-
-        assert_eq!(result, DeliveryResult::Delivered);
+            assert_eq!(result, DeliveryResult::Discarded(handler.to_string()));
+        }
     }
 
     #[tokio::test]
     async fn a_kind_no_handler_owns_is_dead() {
-        let delivery = EmailDelivery::new(Owns(vec![OutboxKind::ConfirmationRequest]));
-
-        let result = delivery.deliver(&message(OutboxKind::AdminInvite)).await;
+        let result = delivery()
+            .deliver(&message(OutboxKind::PublisherVerified))
+            .await;
 
         assert_eq!(
             result,
-            DeliveryResult::Dead("no handler for admin_invite".to_string())
+            DeliveryResult::Dead("no handler for publisher_verified".to_string())
         );
     }
 }

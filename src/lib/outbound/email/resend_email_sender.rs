@@ -1,5 +1,4 @@
 use crate::domain::access::ports::access_mailer::AccessMailerPort;
-use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
@@ -11,7 +10,6 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
-use crate::outbound::datastore::tokens::digest;
 use crate::outbound::email::{
     ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_SUBJECT, REJECTED_SUBJECT,
     SUSPENDED_SUBJECT, VERIFICATION_SUBJECT, VERIFIED_SUBJECT, confirmation_link,
@@ -321,30 +319,6 @@ impl AccessMailerPort for ResendEmailSender {
     }
 }
 
-impl InviteSenderPort for ResendEmailSender {
-    #[tracing::instrument(name = "Sending the invite through Resend", skip_all)]
-    async fn send_invite(
-        &self,
-        email: &EmailAddress,
-        token: &InviteToken,
-    ) -> Result<(), anyhow::Error> {
-        let (html, text) = self.invite_parts(token);
-        let body = SendEmailRequest {
-            from: &self.sender,
-            to: [email.as_ref()],
-            subject: INVITE_SUBJECT,
-            html: &html,
-            text: &text,
-        };
-
-        // The same invite sent twice is one email, so the key is derived from the token. It is a
-        // digest: the raw token, which sets a password, never goes in a header.
-        let options = RequestOptions::new()
-            .with_idempotency_key(format!("invite-{}", digest(token.as_ref())));
-        self.post(&body, options, "the invite").await
-    }
-}
-
 impl PublisherNotifierPort for ResendEmailSender {
     async fn send_verification(
         &self,
@@ -444,8 +418,7 @@ impl PublisherNotifierPort for ResendEmailSender {
 
 #[cfg(test)]
 mod tests {
-    use super::ResendEmailSender;
-    use crate::domain::access::ports::invite_sender::InviteSenderPort;
+    use super::{ResendEmailSender, SendEmailRequest};
     use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
@@ -458,6 +431,7 @@ mod tests {
     use crate::infra::clients::http::auth::Auth;
     use crate::infra::clients::http::breaker::CircuitBreakerPolicy;
     use crate::infra::clients::http::http_client::{HttpClient, HttpClientBuilder};
+    use crate::infra::clients::http::request::RequestOptions;
     use crate::infra::clients::http::retry::RetryPolicy;
     use claims::assert_ok;
     use std::io::Write;
@@ -599,11 +573,23 @@ mod tests {
 
     const SECRET_BODY: &str = "ursula@example.com is on a suppression list";
 
-    async fn send_error(sender: &ResendEmailSender) -> anyhow::Error {
+    /// One email through `post`, the path every send shares, so a test sees its error mapping.
+    async fn post_email(sender: &ResendEmailSender) -> Result<(), anyhow::Error> {
+        let to = an_invitee();
+        let body = SendEmailRequest {
+            from: &sender.sender,
+            to: [to.as_ref()],
+            subject: "A test email",
+            html: "<p>test</p>",
+            text: "test",
+        };
         sender
-            .send_invite(&an_invitee(), &InviteToken::generate())
+            .post(&body, RequestOptions::new(), "the test email")
             .await
-            .unwrap_err()
+    }
+
+    async fn send_error(sender: &ResendEmailSender) -> anyhow::Error {
+        post_email(sender).await.unwrap_err()
     }
 
     /// The whole chain, which is what the logs show, and never the response body.
@@ -732,10 +718,7 @@ mod tests {
 
         // The sender ignores the body, and failing here would make the user subscribe again
         // and receive a second email under a fresh idempotency key.
-        sender
-            .send_invite(&an_invitee(), &InviteToken::generate())
-            .await
-            .unwrap();
+        post_email(&sender).await.unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -925,40 +908,6 @@ mod tests {
             error.to_string().contains("failed to reach Resend"),
             "{chain}"
         );
-    }
-
-    #[tokio::test]
-    async fn sends_the_invite_link_to_the_invitee() {
-        let server = MockServer::start().await;
-        let token = InviteToken::generate();
-        let link = format!("https://admin.example.com/invite?token={}", token.as_ref());
-        Mock::given(method("POST"))
-            .and(path("/emails"))
-            .and(body_partial_json(serde_json::json!({
-                "to": ["ada@example.com"],
-                "subject": "You have been invited to administer Jarida",
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
-            .expect(2)
-            .mount(&server)
-            .await;
-        let sender = sender(&server, Duration::from_secs(5));
-        let email = EmailAddress::new("ada@example.com").unwrap();
-
-        assert_ok!(sender.send_invite(&email, &token).await);
-        assert_ok!(sender.send_invite(&email, &token).await);
-
-        let requests = server.received_requests().await.unwrap();
-        let body: serde_json::Value = requests[0].body_json().unwrap();
-        for part in ["html", "text"] {
-            assert!(body[part].as_str().unwrap().contains(&link), "{body}");
-        }
-        // Derived from a digest of the token, so a repeat deduplicates and the token is not sent
-        // in a header.
-        let keys = idempotency_keys(&requests);
-        assert_eq!(keys[0], keys[1]);
-        assert!(keys[0].starts_with("invite-"), "{keys:?}");
-        assert!(!keys[0].contains(token.as_ref()), "{keys:?}");
     }
 
     mod access_mailer {

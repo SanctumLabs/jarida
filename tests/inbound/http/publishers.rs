@@ -116,7 +116,7 @@ async fn staff(app: &TestApp) -> Staff {
         201,
     )
     .await;
-    let invite = app.emails(ADMIN_EMAIL, INVITE_SUBJECT).await;
+    let invite = app.wait_for_emails(ADMIN_EMAIL, INVITE_SUBJECT, 1).await;
     let token = invite[0]
         .split_once("token=")
         .expect("The invite has no token.")

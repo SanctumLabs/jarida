@@ -264,7 +264,7 @@ How an Account proves who it is. Only the password kind exists now; OAuth is a l
 _Avoid_: login, auth
 
 **Invite**:
-The Owner's offer to make someone an Admin, delivered by email. It carries an Invite Token. The address of an Active or Removed Publisher Account cannot be invited: an Invite never turns a Publisher into an Admin. The one exception is an Abandoned Sign-up, which an Invite takes over.
+The Owner's offer to make someone an Admin, owed by email. Issuing one stores it and records its email as an Outbox Message in the same step, so inviting succeeds even while the email provider is down; the email follows. It carries an Invite Token. The address of an Active or Removed Publisher Account cannot be invited: an Invite never turns a Publisher into an Admin. The one exception is an Abandoned Sign-up, which an Invite takes over.
 
 **Abandoned Sign-up**:
 An Unverified Publisher Account with no live Verification Token: none is unused, unreplaced and unexpired. No one ever proved they hold its Email Address, so it blocks nothing: signing up again sends a fresh link, and an Owner's Invite takes it over, turning it into an Invited Admin and deleting its Publisher Profile. The takeover is recorded as `account.invited` with the detail `took_over: abandoned_publisher_sign_up`, not as an action of its own, since what happened is an Invite. While a link is live the Invite is refused.
@@ -272,7 +272,7 @@ _Avoid_: expired account, stale sign-up
 _Avoid_: signup link, registration
 
 **Invite Token**:
-The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded.
+The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded. It is derived from the id of the Invite's Outbox Message when the email is sent, so the only place it exists is that email.
 _Avoid_: activation code, invite link (the link only carries the token)
 
 **Session**:

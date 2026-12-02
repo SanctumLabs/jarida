@@ -2,6 +2,7 @@
 //! Rows are read back through the owner pool.
 
 use crate::conf::test_db::{TestDb, spawn_db};
+use crate::conf::test_invites::invite_message;
 use chrono::{SubsecRound, TimeDelta, Utc};
 use claims::{assert_matches, assert_ok};
 use jarida_lib::domain::access::entities::account::Account;
@@ -14,6 +15,7 @@ use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use jarida_lib::domain::outbox::values::OutboxMessageId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::access_datastore::AccessDatastore;
@@ -67,8 +69,19 @@ async fn invite(
     owner: &Account,
     raw_email: &str,
 ) -> (Account, InviteToken) {
+    let (admin, token, _) = invite_with_message_id(store, owner, raw_email).await;
+    (admin, token)
+}
+
+/// [`invite`], also returning the id of the outbox message the Invite was stored with, which is
+/// the Invite's row id.
+async fn invite_with_message_id(
+    store: &AccessDatastore,
+    owner: &Account,
+    raw_email: &str,
+) -> (Account, InviteToken, OutboxMessageId) {
     let admin = Account::invited_admin(email(raw_email));
-    let token = InviteToken::generate();
+    let (message, token) = invite_message(admin.id());
     store
         .save_invite(
             &admin,
@@ -81,10 +94,11 @@ async fn invite(
                 AuditAction::AccountInvited,
                 &admin,
             ),
+            &message,
         )
         .await
         .expect("Failed to save an invite");
-    (admin, token)
+    (admin, token, message.id())
 }
 
 /// Accepts the Invite named by `token`, returning the now Active Account.
@@ -817,7 +831,7 @@ async fn a_new_invite_revokes_the_previous_one() {
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, first) = invite(&store, &owner, "ada@example.com").await;
 
-    let second = InviteToken::generate();
+    let (message, second) = invite_message(admin.id());
     store
         .save_invite(
             &admin,
@@ -830,6 +844,7 @@ async fn a_new_invite_revokes_the_previous_one() {
                 AuditAction::InviteResent,
                 &admin,
             ),
+            &message,
         )
         .await
         .unwrap();
@@ -861,11 +876,12 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
     let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
     let invites = count(&db.pool(), "SELECT count(*) FROM invites").await;
 
+    let (message, token) = invite_message(stale.id());
     let result = store
         .save_invite(
             &stale,
             Some(AccountStatus::Invited),
-            &InviteToken::generate(),
+            &token,
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),
             &event(
@@ -873,6 +889,7 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
                 AuditAction::InviteResent,
                 &stale,
             ),
+            &message,
         )
         .await;
 
@@ -911,7 +928,7 @@ async fn a_stale_resend_does_not_undo_a_removal() {
         .unwrap();
     let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
     let invites = count(&db.pool(), "SELECT count(*) FROM invites").await;
-    let token = InviteToken::generate();
+    let (message, token) = invite_message(stale.id());
 
     let result = store
         .save_invite(
@@ -925,6 +942,7 @@ async fn a_stale_resend_does_not_undo_a_removal() {
                 AuditAction::InviteResent,
                 &stale,
             ),
+            &message,
         )
         .await;
 
@@ -1148,14 +1166,16 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
     let owner = insert_owner(&store, "ursula@example.com").await;
     invite(&store, &owner, "ada@example.com").await;
     let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
+    let messages = count(&db.pool(), "SELECT count(*) FROM outbox_messages").await;
 
     // A concurrent first Invite of the same email, with its own new Account, saves second.
     let second = Account::invited_admin(email("Ada@Example.com"));
+    let (message, token) = invite_message(second.id());
     let result = store
         .save_invite(
             &second,
             None,
-            &InviteToken::generate(),
+            &token,
             &owner.id(),
             Utc::now() + TimeDelta::hours(72),
             &event(
@@ -1163,10 +1183,15 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
                 AuditAction::AccountInvited,
                 &second,
             ),
+            &message,
         )
         .await;
 
     assert_matches!(result, Err(SaveInviteError::EmailTaken));
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM outbox_messages").await,
+        messages
+    );
     assert_eq!(count(&db.pool(), "SELECT count(*) FROM accounts").await, 2);
     assert_eq!(count(&db.pool(), "SELECT count(*) FROM invites").await, 1);
     assert_eq!(
@@ -1175,19 +1200,30 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
     );
 }
 
-/// Gives the Invite stored for `token` the row id `id`, as the outbox does with its message id.
-/// The row is picked by the SHA-256 digest of the token, which is unique.
-async fn give_invite_id(pool: &PgPool, token: &InviteToken, id: Uuid) {
-    let updated = sqlx::query(
-        "UPDATE invites SET id = $1
-        WHERE token_hash = encode(sha256(convert_to($2, 'UTF8')), 'hex')",
-    )
-    .bind(id)
-    .bind(token.as_ref())
-    .execute(pool)
-    .await
-    .unwrap();
-    assert_eq!(updated.rows_affected(), 1);
+/// An Invite is stored under the id of the outbox message that owes its email, in the same
+/// transaction, and the message names the Account it is about.
+#[tokio::test]
+async fn an_invite_is_stored_under_its_outbox_message_id() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+
+    let (admin, _, message_id) = invite_with_message_id(&store, &owner, "ada@example.com").await;
+
+    let invite_id: Uuid = sqlx::query_scalar("SELECT id FROM invites WHERE account_id = $1")
+        .bind(admin.id().as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .unwrap();
+    assert_eq!(invite_id, message_id.as_uuid());
+    let row = sqlx::query("SELECT kind, subject_id, status FROM outbox_messages WHERE id = $1")
+        .bind(message_id.as_uuid())
+        .fetch_one(&db.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("kind"), "admin_invite");
+    assert_eq!(row.get::<Uuid, _>("subject_id"), admin.id().as_uuid());
+    assert_eq!(row.get::<String, _>("status"), "pending");
 }
 
 #[tokio::test]
@@ -1195,9 +1231,9 @@ async fn an_invite_for_delivery_reports_its_email_state_and_digest_match() {
     let db = spawn_db().await;
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
-    let (admin, token) = invite(&store, &owner, "ada@example.com").await;
-    let id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &token, id).await;
+    let (admin, token, message_id) =
+        invite_with_message_id(&store, &owner, "ada@example.com").await;
+    let id = message_id.as_uuid();
 
     let found = store
         .find_invite_for_delivery(id, &token)
@@ -1235,7 +1271,8 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
 
-    let (expired, expired_token) = invite(&store, &owner, "expired@example.com").await;
+    let (expired, expired_token, expired_id) =
+        invite_with_message_id(&store, &owner, "expired@example.com").await;
     sqlx::query(
         "UPDATE invites SET expires_at = now() - interval '1 second' WHERE account_id = $1",
     )
@@ -1244,7 +1281,8 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
     .await
     .unwrap();
 
-    let (revoked, revoked_token) = invite(&store, &owner, "revoked@example.com").await;
+    let (revoked, revoked_token, revoked_id) =
+        invite_with_message_id(&store, &owner, "revoked@example.com").await;
     store
         .revoke_invites(
             &revoked.id(),
@@ -1257,19 +1295,17 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
         .await
         .unwrap();
 
-    let (accepted, accepted_token) = invite(&store, &owner, "accepted@example.com").await;
+    let (accepted, accepted_token, accepted_id) =
+        invite_with_message_id(&store, &owner, "accepted@example.com").await;
     accept(&store, &accepted_token).await;
 
-    for (account, token, state) in [
-        (expired, expired_token, InviteState::Expired),
-        (revoked, revoked_token, InviteState::Revoked),
-        (accepted, accepted_token, InviteState::Accepted),
+    for (account, token, id, state) in [
+        (expired, expired_token, expired_id, InviteState::Expired),
+        (revoked, revoked_token, revoked_id, InviteState::Revoked),
+        (accepted, accepted_token, accepted_id, InviteState::Accepted),
     ] {
-        let id = Uuid::new_v4();
-        give_invite_id(&db.pool(), &token, id).await;
-
         let found = store
-            .find_invite_for_delivery(id, &token)
+            .find_invite_for_delivery(id.as_uuid(), &token)
             .await
             .unwrap()
             .unwrap();
@@ -1283,10 +1319,11 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
     let db = spawn_db().await;
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
-    let (admin, first) = invite(&store, &owner, "ada@example.com").await;
-    let first_id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &first, first_id).await;
-    let second = InviteToken::generate();
+    let (admin, first, first_message) =
+        invite_with_message_id(&store, &owner, "ada@example.com").await;
+    let first_id = first_message.as_uuid();
+    let (message, second) = invite_message(admin.id());
+    let second_id = message.id().as_uuid();
     store
         .save_invite(
             &admin,
@@ -1299,11 +1336,10 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
                 AuditAction::InviteResent,
                 &admin,
             ),
+            &message,
         )
         .await
         .unwrap();
-    let second_id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &second, second_id).await;
 
     let replaced = store
         .find_invite_for_delivery(first_id, &first)

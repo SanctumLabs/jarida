@@ -4,6 +4,7 @@
 //! owner pool.
 
 use crate::conf::test_db::{TestDb, spawn_db};
+use crate::conf::test_invites::invite_message;
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use claims::{assert_matches, assert_none, assert_ok, assert_some};
 use jarida_lib::domain::access::entities::account::Account;
@@ -16,8 +17,8 @@ use jarida_lib::domain::access::ports::access_datastore::{
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
-    AccountStatus, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
-    PublisherDescription, ReviewStatus, Role, VerificationToken,
+    AccountStatus, DisplayName, LegalName, Organisation, PasswordHash, PublisherDescription,
+    ReviewStatus, Role, VerificationToken,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
@@ -644,10 +645,11 @@ async fn take_over(
 ) -> Result<(), TakeOverSignUpError> {
     let mut account = signed_up.account.clone();
     account.take_over_abandoned_sign_up().unwrap();
+    let (message, token) = invite_message(account.id());
     store
         .take_over_abandoned_sign_up(
             &account,
-            &InviteToken::generate(),
+            &token,
             &owner.id(),
             Utc::now() + TimeDelta::days(7),
             now,
@@ -657,6 +659,7 @@ async fn take_over(
                 &account.id(),
             )
             .with_detail("took_over", "abandoned_publisher_sign_up"),
+            &message,
         )
         .await
 }
@@ -1790,11 +1793,12 @@ async fn an_account_that_is_no_longer_a_publisher_is_no_longer_reviewed() {
         Role::Admin,
         AccountStatus::Invited,
     );
+    let (message, token) = invite_message(account.id());
     store
         .save_invite(
             &account,
             Some(AccountStatus::Removed),
-            &InviteToken::generate(),
+            &token,
             &admin.id(),
             Utc::now() + TimeDelta::hours(72),
             &account_event(
@@ -1802,6 +1806,7 @@ async fn an_account_that_is_no_longer_a_publisher_is_no_longer_reviewed() {
                 AuditAction::AccountInvited,
                 &account.id(),
             ),
+            &message,
         )
         .await
         .unwrap();

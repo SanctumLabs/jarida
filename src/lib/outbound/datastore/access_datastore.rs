@@ -1,6 +1,7 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::outbox::AccessOutbox;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
     InsertPublisherError, InviteDelivery, InviteState, RemoveAccountStoreError, RequestOutcome,
@@ -8,6 +9,7 @@ use crate::domain::access::ports::access_datastore::{
     StoredVerification, TakeOverSignUpError, UnpublishCause,
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
+use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
 use crate::domain::access::values::{
     AccountStatus, Country, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
     PublisherDescription, RefreshToken, ReviewStatus, Role, VerificationToken, Website,
@@ -17,10 +19,13 @@ use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::outbound::datastore::outbox_datastore::insert_outbox_message;
 use crate::outbound::datastore::{audit, tokens};
+use crate::outbound::outbox::access_codec::JsonAccessCodec;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -169,6 +174,46 @@ fn profile_version(stored: i64) -> Result<u64, anyhow::Error> {
 }
 
 impl AccessDatastore {
+    /// Records the outbox `message` on `tx`, so it commits with the writes it describes.
+    async fn record_message(
+        tx: &mut Transaction<'_, Postgres>,
+        message: &OutboxMessage<AccessOutbox>,
+    ) -> Result<(), anyhow::Error> {
+        let payload = JsonAccessCodec.encode(message.payload());
+        insert_outbox_message(
+            &mut *tx,
+            &message.id(),
+            message.payload().kind(),
+            message.payload().subject_id(),
+            &payload,
+        )
+        .await
+    }
+
+    /// Stores the Invite `message` owes, under the message's id, with only the digest of `token`.
+    async fn insert_invite(
+        tx: &mut Transaction<'_, Postgres>,
+        account: &AccountId,
+        message: &OutboxMessage<AccessOutbox>,
+        token: &InviteToken,
+        invited_by: &AccountId,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)
+            VALUES ($1, $2, $3, $4, $5)"#,
+            message.id().as_uuid(),
+            account.as_uuid(),
+            tokens::digest(token.as_ref()),
+            invited_by.as_uuid(),
+            expires_at,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to store an invite of account {}", account.as_uuid()))?;
+        Self::record_message(tx, message).await
+    }
+
     /// Creates a new instance of [`AccessDatastore`].
     ///
     /// # Arguments
@@ -714,6 +759,7 @@ impl AccessDatastorePort for AccessDatastore {
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> Result<(), SaveInviteError> {
         let mut tx = self.begin().await?;
 
@@ -738,23 +784,15 @@ impl AccessDatastorePort for AccessDatastore {
             }
         })?;
         Self::revoke_usable_invites(&mut tx, &account.id()).await?;
-        sqlx::query!(
-            r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)
-            VALUES ($1, $2, $3, $4, $5)"#,
-            InviteId::new().as_uuid(),
-            account.id().as_uuid(),
-            tokens::digest(token.as_ref()),
-            invited_by.as_uuid(),
+        Self::insert_invite(
+            &mut tx,
+            &account.id(),
+            message,
+            token,
+            invited_by,
             expires_at,
         )
-        .execute(&mut *tx)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to store an invite of account {}",
-                account.id().as_uuid()
-            )
-        })?;
+        .await?;
 
         tx.commit().await.context("failed to commit the invite")?;
         Ok(())
@@ -773,6 +811,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> Result<(), TakeOverSignUpError> {
         let id = account.id();
         let mut tx = self.begin().await?;
@@ -850,18 +889,7 @@ impl AccessDatastorePort for AccessDatastore {
             .await
             .with_context(|| format!("failed to save account {}", id.as_uuid()))?;
         Self::revoke_usable_invites(&mut tx, &id).await?;
-        sqlx::query!(
-            r#"INSERT INTO invites (id, account_id, token_hash, invited_by, expires_at)
-            VALUES ($1, $2, $3, $4, $5)"#,
-            InviteId::new().as_uuid(),
-            id.as_uuid(),
-            tokens::digest(token.as_ref()),
-            invited_by.as_uuid(),
-            expires_at,
-        )
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("failed to store an invite of account {}", id.as_uuid()))?;
+        Self::insert_invite(&mut tx, &id, message, token, invited_by, expires_at).await?;
 
         tx.commit().await.context("failed to commit the takeover")?;
         Ok(())

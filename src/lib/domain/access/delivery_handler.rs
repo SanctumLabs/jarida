@@ -142,7 +142,7 @@ mod tests {
     use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
     use crate::domain::outbox::values::{
         ClaimId, ClaimedMessage, Completion, DeliveryResult, EncodedPayload, OutboxKind,
-        OutboxMessageId, SendError,
+        OutboxMessage, OutboxMessageId, SendError,
     };
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
@@ -214,6 +214,7 @@ mod tests {
             _: &AccountId,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), SaveInviteError> {
             unimplemented!()
         }
@@ -226,6 +227,7 @@ mod tests {
             _: DateTime<Utc>,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), TakeOverSignUpError> {
             unimplemented!()
         }

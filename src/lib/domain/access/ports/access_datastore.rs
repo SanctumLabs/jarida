@@ -1,12 +1,14 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
+use crate::domain::access::outbox::AccessOutbox;
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
 };
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::outbox::values::OutboxMessage;
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
@@ -247,7 +249,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<(), InsertOwnerError>> + Send;
 
     /// Store `account` (Invited) if new or update it, revoke its usable Invites and store a new
-    /// one that expires at `expires_at`.
+    /// one that expires at `expires_at`, and record `message`, the outbox message that owes the
+    /// Invite's email, in the same transaction.
+    ///
+    /// The new Invite's id MUST be `message.id()`, and `token`, the token derived from that id,
+    /// is stored only as a digest.
     ///
     /// `read_status` is the Account Status the caller read before deciding to invite: `None` for
     /// an Account it found no row for. The caller read it outside this write, so the write MUST
@@ -259,6 +265,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
     ///   Address. Nothing is stored.
     /// - [SaveInviteError::StatusChanged] if the stored Account Status is not `read_status` (for
     ///   example a resend raced by a removal). Nothing is stored.
+    #[allow(clippy::too_many_arguments)]
     fn save_invite(
         &self,
         account: &Account,
@@ -267,12 +274,14 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         invited_by: &AccountId,
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> impl Future<Output = Result<(), SaveInviteError>> + Send;
 
     /// Take over the abandoned sign-up of `account`, which the caller read as an Unverified
     /// Publisher and turned into an Invited Admin, in one transaction: store `account`, delete
     /// its Publisher Profile, mark its remaining Verification Tokens replaced, store a new Invite
-    /// that expires at `expires_at`, and store `event`.
+    /// that expires at `expires_at` (its id `message.id()`, as in [`Self::save_invite`]), record
+    /// `message` in the outbox, and store `event`.
     ///
     /// The Account's row MUST be locked first, as a resend and a verification lock it, so neither
     /// can commit a live token or an activation between the check and the takeover. An
@@ -294,6 +303,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
         event: &AuditEvent,
+        message: &OutboxMessage<AccessOutbox>,
     ) -> impl Future<Output = Result<(), TakeOverSignUpError>> + Send;
 
     /// Revoke the usable Invites of the Account.

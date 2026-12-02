@@ -3,6 +3,7 @@ use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
 use crate::app::email_delivery::EmailDelivery;
+use crate::domain::access::delivery_handler::AccessDelivery;
 use crate::domain::access::ports::access_datastore::AccessDatastorePort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
@@ -31,10 +32,12 @@ use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
+use crate::outbound::outbox::access_codec::JsonAccessCodec;
 use crate::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
+use crate::outbound::tokens::hmac_message_tokens::HmacMessageTokens;
 use crate::outbound::tokens::hmac_unsubscribe_tokens::HmacUnsubscribeTokens;
 use actix_web::{App, HttpServer, dev::Server, web};
 use chrono::TimeDelta;
@@ -179,16 +182,24 @@ fn start_outbox_relay(
     let schedule = outbox.retry_schedule()?;
     let lease = outbox.validated_lease(send_timeout)?;
     let poll = outbox.poll_interval()?;
-    outbox.validated_token_key()?;
+    let token_key = outbox.validated_token_key()?;
     if !announce_relay(outbox) {
         return Ok(None);
     }
-    let handler = EmailDelivery::new(NewsletterDelivery::new(
-        SubscriptionDatastore::new(postgres.clone()),
-        email_sender,
-        JsonNewsletterCodec,
-        confirmation_window,
-    ));
+    let handler = EmailDelivery::new(
+        NewsletterDelivery::new(
+            SubscriptionDatastore::new(postgres.clone()),
+            email_sender.clone(),
+            JsonNewsletterCodec,
+            confirmation_window,
+        ),
+        AccessDelivery::<_, _, _, _, OutboxDatastore>::new(
+            AccessDatastore::new(postgres.clone()),
+            email_sender,
+            JsonAccessCodec,
+            HmacMessageTokens::new(token_key),
+        ),
+    );
     let service = OutboxService::new(
         OutboxDatastore::new(postgres),
         handler,
@@ -422,18 +433,18 @@ pub fn newsletter_service(
 
 /// The access service the server and the command line share: Accounts, Sessions and Invites
 /// stored through `postgres`, passwords hashed with argon2id, Access Tokens signed with
-/// `auth.secret_key`, and Invites sent by the configured `email.provider`.
+/// `auth.secret_key`, and each Invite's token derived from its outbox message id with
+/// `outbox.token_key`. The relay sends the Invite emails; this service only records them.
 ///
 /// # Errors
-/// Returns an error if `auth.secret_key` is shorter than 32 bytes,
-/// `auth.expiration_in_minutes` is 0, `auth.invite_url` or `publishers.verification_url` is not
-/// an absolute `http` or `https` URL without a fragment, or any other `auth`,
-/// `password_hashing` or `email` setting is out of range.
+/// Returns an error if `auth.secret_key` is shorter than 32 bytes, `outbox.token_key` is missing
+/// or shorter than 32 bytes, `auth.expiration_in_minutes` is 0, or any other `auth` or
+/// `password_hashing` setting is out of range.
 pub fn access_service(
     configuration: &Settings,
     postgres: PostgresClient,
 ) -> anyhow::Result<
-    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, EmailSender>,
+    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, HmacMessageTokens>,
 > {
     access_service_with(configuration, postgres, password_hasher(configuration)?)
 }
@@ -444,14 +455,14 @@ fn access_service_with(
     postgres: PostgresClient,
     hasher: Argon2PasswordHasher,
 ) -> anyhow::Result<
-    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, EmailSender>,
+    AccessService<AccessDatastore, Argon2PasswordHasher, JwtAccessTokens, HmacMessageTokens>,
 > {
     let auth = &configuration.auth;
     Ok(AccessService::new(
         AccessDatastore::new(postgres),
         hasher,
         JwtAccessTokens::new(auth.validated_secret()?, auth.access_token_lifetime()?),
-        email_sender(configuration)?,
+        HmacMessageTokens::new(configuration.outbox.validated_token_key()?),
         LoginRateLimit::new(
             auth.login_failures_per_period,
             auth.login_failure_period_minutes,
