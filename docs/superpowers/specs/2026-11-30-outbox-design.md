@@ -292,7 +292,7 @@ Then reword **Subscribe**, **Invite** and the Publisher email terms to say their
   - with Resend answering 503, Subscribe and invite are 2xx, and the row is `pending` with `attempts ≥ 1`;
   - with Resend healthy, every kind ends `delivered`, and the request's `Idempotency-Key` equals the row id;
   - `409 concurrent_idempotent_requests` leaves the row `pending` for a retry, and `409 invalid_idempotent_request` ends it `dead` with reason "idempotency conflict";
-  - verify then suspend with the first send failing: "suspended" is delivered, "verified" ends `discarded` with a "superseded by" reason, and only one request reaches the email service per row;
+  - verify then suspend with the first send failing: "suspended" is delivered, "verified" ends `discarded` with a "superseded by" reason, every request for the "verified" email is answered 503 (HttpClient retries a 503 within one send, so its first attempt can make several requests), none of them gets a 2xx, and no request for it follows once it is superseded; "suspended" gets exactly one 2xx;
   - the existing Publisher end-to-end flow still passes with emails delivered by the relay;
   - Postgres unreachable during a tick stops neither the relay nor the HTTP server.
 
