@@ -13,7 +13,7 @@ use jarida_lib::domain::access::entities::publisher_profile::{
 };
 use jarida_lib::domain::access::ports::access_datastore::{
     AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
-    SaveProfileError, TakeOverSignUpError,
+    SaveProfileError, TakeOverSignUpError, VerificationState,
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
@@ -2164,4 +2164,139 @@ async fn a_removal_waiting_on_a_publish_unpublishes_it() {
         ]
     );
     assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// Gives the token the message id it will have once the services record one (a later task makes
+/// the inserts use it): test-only, selected by the token's digest.
+async fn adopt_message_id(db: &TestDb, token: &VerificationToken) -> Uuid {
+    let message_id = Uuid::new_v4();
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('jarida.actor', 'test:adopt_message_id', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let updated = sqlx::query("UPDATE verification_tokens SET id = $1 WHERE token_hash = $2")
+        .bind(message_id)
+        .bind(sha256(token.as_ref()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    message_id
+}
+
+#[tokio::test]
+async fn a_verification_for_delivery_reports_its_account_state_and_digest_match() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = adopt_message_id(&db, &signed_up.token).await;
+
+    let found = store
+        .find_verification_for_delivery(id, &signed_up.token)
+        .await
+        .unwrap()
+        .expect("the token row should be found by its id");
+    assert_eq!(found.account, signed_up.account);
+    assert_eq!(found.state, VerificationState::Usable);
+    assert!(found.token_matches);
+
+    // Another token is the key having changed: found, and the digest differs.
+    let other = store
+        .find_verification_for_delivery(id, &VerificationToken::generate())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.state, VerificationState::Usable);
+    assert!(!other.token_matches);
+
+    // The account id is not a token id, and neither is an unknown one.
+    for unknown in [signed_up.account.id().as_uuid(), Uuid::new_v4()] {
+        assert_none!(
+            store
+                .find_verification_for_delivery(unknown, &signed_up.token)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_verification_for_delivery_reports_used_replaced_and_expired() {
+    let db = spawn_db().await;
+    let store = store(&db);
+
+    let used = sign_up(&store, "used@example.com").await;
+    let used_id = adopt_message_id(&db, &used.token).await;
+    try_consume(&store, &used).await.unwrap();
+
+    let replaced = sign_up(&store, "replaced@example.com").await;
+    let replaced_id = adopt_message_id(&db, &replaced.token).await;
+    let account_id = replaced.account.id();
+    let fresh = VerificationToken::generate();
+    store
+        .replace_verification_token(
+            &account_id,
+            &fresh,
+            Utc::now() + TimeDelta::hours(24),
+            &account_event(
+                Actor::Account(account_id),
+                AuditAction::PublisherVerificationResent,
+                &account_id,
+            ),
+        )
+        .await
+        .unwrap();
+    let fresh_id = adopt_message_id(&db, &fresh).await;
+
+    let expired = sign_up(&store, "expired@example.com").await;
+    let expired_id = adopt_message_id(&db, &expired.token).await;
+    let mut tx = begin_audited(&db, expired.account.id(), "publisher.signed_up").await;
+    sqlx::query(
+        "UPDATE verification_tokens SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    for (id, token, state, account) in [
+        (used_id, &used.token, VerificationState::Used, &used.account),
+        (
+            replaced_id,
+            &replaced.token,
+            VerificationState::Replaced,
+            &replaced.account,
+        ),
+        (
+            fresh_id,
+            &fresh,
+            VerificationState::Usable,
+            &replaced.account,
+        ),
+        (
+            expired_id,
+            &expired.token,
+            VerificationState::Expired,
+            &expired.account,
+        ),
+    ] {
+        let found = store
+            .find_verification_for_delivery(id, token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.state, state, "{}", account.email().as_ref());
+        assert!(found.token_matches);
+    }
+
+    // A used token's account has moved on: the lookup reports the Account as it is now.
+    let found = store
+        .find_verification_for_delivery(used_id, &used.token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.account.status(), AccountStatus::Active);
 }

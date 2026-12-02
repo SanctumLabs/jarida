@@ -6,7 +6,8 @@ use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
     InsertPublisherError, InviteDelivery, InviteState, RemoveAccountStoreError, RequestOutcome,
     RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-    StoredVerification, TakeOverSignUpError, UnpublishCause,
+    StoredVerification, TakeOverSignUpError, UnpublishCause, VerificationDelivery,
+    VerificationState,
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
@@ -955,6 +956,57 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(Some(InviteDelivery {
             email: EmailAddress::new(&row.email)
                 .context("the stored email address of an invited account is invalid")?,
+            state,
+            token_matches: row.token_matches,
+        }))
+    }
+
+    #[tracing::instrument(
+        name = "Find a verification token for delivery in the database",
+        skip_all,
+        fields(verification_token_id = %id)
+    )]
+    async fn find_verification_for_delivery(
+        &self,
+        id: Uuid,
+        token: &VerificationToken,
+    ) -> Result<Option<VerificationDelivery>, anyhow::Error> {
+        let row = sqlx::query!(
+            r#"SELECT a.id, a.email, a.role, a.status,
+                (t.used_at IS NOT NULL) AS "used!",
+                (t.replaced_at IS NOT NULL) AS "replaced!",
+                (t.expires_at <= now()) AS "expired!",
+                (t.token_hash = $2) AS "token_matches!"
+            FROM verification_tokens t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.id = $1"#,
+            id,
+            tokens::digest(token.as_ref()),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up a verification token for delivery")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let state = if row.used {
+            VerificationState::Used
+        } else if row.replaced {
+            VerificationState::Replaced
+        } else if row.expired {
+            VerificationState::Expired
+        } else {
+            VerificationState::Usable
+        };
+        let account = Account::try_from(AccountRow {
+            id: row.id,
+            email: row.email,
+            role: row.role,
+            status: row.status,
+        })?;
+        Ok(Some(VerificationDelivery {
+            account,
             state,
             token_matches: row.token_matches,
         }))

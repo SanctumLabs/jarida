@@ -72,6 +72,28 @@ pub struct InviteDelivery {
     pub token_matches: bool,
 }
 
+/// Where a Verification Token stands at send time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationState {
+    /// Neither used, replaced nor expired.
+    Usable,
+    /// Used: the Publisher verified their Email Address with it.
+    Used,
+    /// A newer Verification Token exists for the Account (a resend replaced this one).
+    Replaced,
+    Expired,
+}
+
+/// What the outbox needs to know about a Verification Token before it sends the email.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationDelivery {
+    /// The Account the token belongs to; its Email Address is where the email goes.
+    pub account: Account,
+    pub state: VerificationState,
+    /// The stored digest is the digest of the token the caller derived.
+    pub token_matches: bool,
+}
+
 #[derive(Debug, Error)]
 pub enum InsertPublisherError {
     /// Another Account has the Email Address: a concurrent sign-up stored its own Account first.
@@ -323,6 +345,18 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: Uuid,
         token: &InviteToken,
     ) -> impl Future<Output = Result<Option<InviteDelivery>, anyhow::Error>> + Send;
+
+    /// The Verification Token whose row id is `id`, which is the id of the outbox message that
+    /// carries it, with its Account, if there is one. `token_matches` says whether the stored
+    /// digest is the digest of `token`; when it is not, the token key changed while the message
+    /// waited.
+    ///
+    /// A token that a resend replaced, or that was used, is found and reported as such.
+    fn find_verification_for_delivery(
+        &self,
+        id: Uuid,
+        token: &VerificationToken,
+    ) -> impl Future<Output = Result<Option<VerificationDelivery>, anyhow::Error>> + Send;
 
     /// The Invite that `token` names, and its Account, if it is neither used, revoked nor
     /// expired as of `now`.

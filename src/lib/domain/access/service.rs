@@ -637,7 +637,7 @@ mod tests {
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
         RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-        StoredVerification, TakeOverSignUpError, UnpublishCause,
+        StoredVerification, TakeOverSignUpError, UnpublishCause, VerificationDelivery,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -941,6 +941,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_verification_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &VerificationToken,
+        ) -> Result<Option<VerificationDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Verification Tokens for delivery")
+        }
+
         async fn find_invite_for_delivery(
             &self,
             _: uuid::Uuid,

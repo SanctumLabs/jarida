@@ -193,11 +193,12 @@ fn start_outbox_relay(
             JsonNewsletterCodec,
             confirmation_window,
         ),
-        AccessDelivery::<_, _, _, _, OutboxDatastore>::new(
+        AccessDelivery::new(
             AccessDatastore::new(postgres.clone()),
             email_sender,
             JsonAccessCodec,
             HmacMessageTokens::new(token_key),
+            OutboxDatastore::new(postgres.clone()),
         ),
     );
     let service = OutboxService::new(
