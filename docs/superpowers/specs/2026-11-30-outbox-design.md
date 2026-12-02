@@ -220,7 +220,7 @@ The handler loads current state and decides. "Dead" below means the row ends `de
 | `confirmation_request` | the Subscription is no longer Pending (Confirmed, Expired, or Ended: Unsubscribed, Removed or Closed), or its Newsletter is Deleted (*user decision*). An Unpublished Newsletter still gets the email: Confirm works while it is Unpublished, and Issues resume on republish | the Subscription doesn't exist |
 | `admin_invite` | the Invite is revoked, accepted or expired, or a resend replaced it | the Invite doesn't exist; the derived token's digest doesn't match |
 | `publisher_verification` | the token is used, replaced or expired, or the Account is no longer Unverified | the token row doesn't exist; the digest doesn't match |
-| `publisher_already_registered` | the Account is Removed, or no longer has the Publisher role (*user decision*) | the Account doesn't exist |
+| `publisher_already_registered` | the Account is Removed. Its role is not checked: a Publisher, an Admin or the Owner gets it, as before the outbox (*ruling R9, open to the user's reversal*) | the Account doesn't exist |
 | `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` (the review emails) | the Account is Removed, or no longer has the Publisher role, for example after an Admin invite took an Abandoned Sign-up over (*user decision*); or a newer review email for the same Account has been recorded (*user decision*, see below) | the Account doesn't exist |
 
 Nothing in the codebase deletes Subscriptions, Invites, Accounts or token rows today, so the "doesn't exist" cases are defensive.

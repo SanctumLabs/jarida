@@ -1549,10 +1549,10 @@ mod tests {
         assert_eq!(hash.as_ref(), format!("hash:{PASSWORD}"));
     }
 
-    /// The service records the already-registered email for any existing Account; the relay
-    /// discards it for one that is not a Publisher, so an Owner is never warned.
+    /// The service records the already-registered email for any existing Account, staff
+    /// included; the relay sends it to any Account that is not Removed, so the Owner is warned.
     #[tokio::test]
-    async fn signing_up_an_admin_email_creates_nothing_and_records_a_discardable_message() {
+    async fn signing_up_an_owner_email_creates_nothing_and_records_an_already_registered_message() {
         let f = fixture();
         f.datastore
             .with_account(&Account::owner(email()), "another password!");

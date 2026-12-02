@@ -169,7 +169,14 @@ where
     }
 
     /// The Account an "already registered" or review email is about, if it should still get one.
-    async fn publisher_account(&self, id: AccountId) -> Result<Account, DeliveryResult> {
+    /// A review email needs the Account to still be a Publisher; "already registered" goes to any
+    /// Account that is not Removed, staff included, so an Admin or the Owner learns that someone
+    /// tried to sign up with their address.
+    async fn account_for(
+        &self,
+        id: AccountId,
+        must_be_publisher: bool,
+    ) -> Result<Account, DeliveryResult> {
         let account = match self.datastore.find_account(&id).await {
             Ok(Some(account)) => account,
             Ok(None) => return Err(DeliveryResult::Dead("account not found".to_string())),
@@ -183,7 +190,7 @@ where
         if account.status() == AccountStatus::Removed {
             return Err(DeliveryResult::Discarded("account removed".to_string()));
         }
-        if account.role() != Role::Publisher {
+        if must_be_publisher && account.role() != Role::Publisher {
             return Err(DeliveryResult::Discarded(
                 "account no longer a publisher".to_string(),
             ));
@@ -223,20 +230,19 @@ where
         }
     }
 
-    /// "Already registered" and the review emails: Account exists, is not Removed and is a
-    /// Publisher; then, for review emails only, nothing newer; then send.
+    /// "Already registered" and the review emails: Account exists and is not Removed; for review
+    /// emails only, it is still a Publisher and nothing newer is recorded; then send.
     async fn deliver_to_publisher(
         &self,
         message: &ClaimedMessage,
         payload: &AccessOutbox,
     ) -> DeliveryResult {
-        let account = match self.publisher_account(payload.account_id()).await {
+        let is_review = REVIEW_KINDS.contains(&payload.kind());
+        let account = match self.account_for(payload.account_id(), is_review).await {
             Ok(account) => account,
             Err(result) => return result,
         };
-        if REVIEW_KINDS.contains(&payload.kind())
-            && let Some(result) = self.superseded(message).await
-        {
+        if is_review && let Some(result) = self.superseded(message).await {
             return result;
         }
         let sent = match payload {
@@ -1333,8 +1339,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_account_that_is_no_longer_a_publisher_gets_no_account_email() {
-        for (kind, payload, method, _) in account_kinds() {
+    async fn an_account_that_is_no_longer_a_publisher_gets_no_review_email() {
+        for (kind, payload, method, is_review) in account_kinds() {
+            if !is_review {
+                continue;
+            }
             let admin = Account::restore(
                 AccountId::new(),
                 EmailAddress::new("pat@example.com").unwrap(),
@@ -1349,6 +1358,31 @@ mod tests {
                 "{method}"
             );
             assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn already_registered_warns_staff_too() {
+        for role in [Role::Admin, Role::Owner] {
+            let (kind, payload, method, _) = account_kinds().remove(0);
+            assert_eq!(method, "already_registered");
+            let staff = Account::restore(
+                AccountId::new(),
+                EmailAddress::new("pat@example.com").unwrap(),
+                role,
+                AccountStatus::Active,
+            );
+            let f = publisher_fixture(kind, payload, Some(staff), None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Delivered,
+                "{role:?}"
+            );
+            let sent = f.mailer.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{role:?}");
+            assert_eq!(sent[0].0, "already_registered");
+            assert_eq!(sent[0].2, "pat@example.com");
         }
     }
 
