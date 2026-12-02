@@ -66,7 +66,7 @@ impl AccessTokensPort for JwtAccessTokens {
         let token = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(self.secret.expose_secret().as_bytes()),
+            &EncodingKey::from_secret(self.secret.expose_secret().as_bytes())?,
         )?;
         Ok(IssuedAccessToken {
             token: AccessToken::new(token),
@@ -86,7 +86,8 @@ impl AccessTokensPort for JwtAccessTokens {
 
         let data = jsonwebtoken::decode::<Claims>(
             token,
-            &DecodingKey::from_secret(self.secret.expose_secret().as_bytes()),
+            &DecodingKey::from_secret(self.secret.expose_secret().as_bytes())
+                .map_err(|_| InvalidAccessToken)?,
             &validation,
         )
         .map_err(|_| InvalidAccessToken)?;
@@ -200,7 +201,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -222,7 +223,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         assert_eq!(
