@@ -1175,13 +1175,27 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
     );
 }
 
+/// Gives the newest Invite of `account` the row id `id`, as the outbox does with its message id.
+async fn give_invite_id(pool: &PgPool, account: &Account, id: Uuid) {
+    sqlx::query(
+        "UPDATE invites SET id = $1
+        WHERE id = (SELECT id FROM invites WHERE account_id = $2 ORDER BY created_at DESC LIMIT 1)",
+    )
+    .bind(id)
+    .bind(account.id().as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn an_invite_for_delivery_reports_its_email_state_and_digest_match() {
     let db = spawn_db().await;
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, token) = invite(&store, &owner, "ada@example.com").await;
-    let id = admin.id().as_uuid();
+    let id = Uuid::new_v4();
+    give_invite_id(&db.pool(), &admin, id).await;
 
     let found = store
         .find_invite_for_delivery(id, &token)
@@ -1201,14 +1215,16 @@ async fn an_invite_for_delivery_reports_its_email_state_and_digest_match() {
     assert_eq!(other.state, InviteState::Usable);
     assert!(!other.token_matches);
 
-    // No invite of this account.
-    assert!(
-        store
-            .find_invite_for_delivery(Uuid::new_v4(), &token)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // The account id is not an invite id, and neither is an unknown one.
+    for unknown in [admin.id().as_uuid(), Uuid::new_v4()] {
+        assert!(
+            store
+                .find_invite_for_delivery(unknown, &token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1247,8 +1263,11 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
         (revoked, revoked_token, InviteState::Revoked),
         (accepted, accepted_token, InviteState::Accepted),
     ] {
+        let id = Uuid::new_v4();
+        give_invite_id(&db.pool(), &account, id).await;
+
         let found = store
-            .find_invite_for_delivery(account.id().as_uuid(), &token)
+            .find_invite_for_delivery(id, &token)
             .await
             .unwrap()
             .unwrap();
@@ -1258,11 +1277,13 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
 }
 
 #[tokio::test]
-async fn a_resent_invite_makes_the_first_one_revoked_not_a_changed_key() {
+async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
     let db = spawn_db().await;
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, first) = invite(&store, &owner, "ada@example.com").await;
+    let first_id = Uuid::new_v4();
+    give_invite_id(&db.pool(), &admin, first_id).await;
     let second = InviteToken::generate();
     store
         .save_invite(
@@ -1279,10 +1300,11 @@ async fn a_resent_invite_makes_the_first_one_revoked_not_a_changed_key() {
         )
         .await
         .unwrap();
-    let id = admin.id().as_uuid();
+    let second_id = Uuid::new_v4();
+    give_invite_id(&db.pool(), &admin, second_id).await;
 
     let replaced = store
-        .find_invite_for_delivery(id, &first)
+        .find_invite_for_delivery(first_id, &first)
         .await
         .unwrap()
         .unwrap();
@@ -1290,19 +1312,18 @@ async fn a_resent_invite_makes_the_first_one_revoked_not_a_changed_key() {
     assert!(replaced.token_matches);
 
     let current = store
-        .find_invite_for_delivery(id, &second)
+        .find_invite_for_delivery(second_id, &second)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(current.state, InviteState::Usable);
     assert!(current.token_matches);
 
-    // A token that matches neither names the newest invite, which is usable.
-    let unknown = store
-        .find_invite_for_delivery(id, &InviteToken::generate())
+    // Each row is judged by its own digest: the first message's token is not the second row's.
+    let crossed = store
+        .find_invite_for_delivery(second_id, &first)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(unknown.state, InviteState::Usable);
-    assert!(!unknown.token_matches);
+    assert!(!crossed.token_matches);
 }

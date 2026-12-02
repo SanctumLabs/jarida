@@ -889,15 +889,13 @@ impl AccessDatastorePort for AccessDatastore {
     #[tracing::instrument(
         name = "Find an invite for delivery in the database",
         skip_all,
-        fields(account_id = %id)
+        fields(invite_id = %id)
     )]
     async fn find_invite_for_delivery(
         &self,
         id: Uuid,
         token: &InviteToken,
     ) -> Result<Option<InviteDelivery>, anyhow::Error> {
-        // The Invite whose digest is the token's comes first, so a replaced Invite is found and
-        // reported revoked; with no match, the newest one is, and `token_matches` is false.
         let row = sqlx::query!(
             r#"SELECT a.email,
                 (i.used_at IS NOT NULL) AS "accepted!",
@@ -906,9 +904,7 @@ impl AccessDatastorePort for AccessDatastore {
                 (i.token_hash = $2) AS "token_matches!"
             FROM invites i
             JOIN accounts a ON a.id = i.account_id
-            WHERE i.account_id = $1
-            ORDER BY (i.token_hash = $2) DESC, i.created_at DESC
-            LIMIT 1"#,
+            WHERE i.id = $1"#,
             id,
             tokens::digest(token.as_ref()),
         )

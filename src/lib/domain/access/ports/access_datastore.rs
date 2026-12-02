@@ -303,12 +303,11 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
 
-    /// The Invite of Account `id` that the delivery of `token` is about, if the Account has one.
+    /// The Invite whose row id is `id`, which is the id of the outbox message that carries it,
+    /// if there is one. `token_matches` says whether the stored digest is the digest of `token`;
+    /// when it is not, the token key changed while the message waited.
     ///
-    /// An Account can have several Invites over time, a resend replacing the last. The Invite
-    /// whose digest is `token`'s is the one, so a replaced Invite is found and reported
-    /// [InviteState::Revoked]. When none matches, the newest Invite is reported with
-    /// `token_matches` false: the token key changed while the message waited.
+    /// An Invite that a resend replaced is found and reported [InviteState::Revoked].
     fn find_invite_for_delivery(
         &self,
         id: Uuid,

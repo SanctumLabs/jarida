@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT a.email,\n                (i.used_at IS NOT NULL) AS \"accepted!\",\n                (i.revoked_at IS NOT NULL) AS \"revoked!\",\n                (i.expires_at <= now()) AS \"expired!\",\n                (i.token_hash = $2) AS \"token_matches!\"\n            FROM invites i\n            JOIN accounts a ON a.id = i.account_id\n            WHERE i.account_id = $1\n            ORDER BY (i.token_hash = $2) DESC, i.created_at DESC\n            LIMIT 1",
+  "query": "SELECT a.email,\n                (i.used_at IS NOT NULL) AS \"accepted!\",\n                (i.revoked_at IS NOT NULL) AS \"revoked!\",\n                (i.expires_at <= now()) AS \"expired!\",\n                (i.token_hash = $2) AS \"token_matches!\"\n            FROM invites i\n            JOIN accounts a ON a.id = i.account_id\n            WHERE i.id = $1",
   "describe": {
     "columns": [
       {
@@ -53,5 +53,5 @@
       null
     ]
   },
-  "hash": "c6848dc7fd216d8756dc7bb1eed6462455fc9f4532bb2a9d3de55fcb5f5225b7"
+  "hash": "5a6abae5576e88afeeb45a82cbf7ad039f2d0cff4fd95030ae35878add8e921c"
 }

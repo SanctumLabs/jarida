@@ -11,7 +11,6 @@ use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
 use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind, OutboxPayload};
-use crate::domain::shared::ids::AccountId;
 
 /// Delivers the access context's outbox messages. In this version it handles Admin Invites: one
 /// goes out only while its Invite is usable and the token derived from the message id is the one
@@ -46,11 +45,7 @@ where
         }
     }
 
-    async fn deliver_admin_invite(
-        &self,
-        message: &ClaimedMessage,
-        account_id: &AccountId,
-    ) -> DeliveryResult {
+    async fn deliver_admin_invite(&self, message: &ClaimedMessage) -> DeliveryResult {
         // The token is derived, never stored. A derived token that is not well formed means the
         // deriving port is broken, which a retry cannot fix.
         let derived = self.tokens.derive(&message.id);
@@ -59,7 +54,7 @@ where
         };
         let invite = match self
             .datastore
-            .find_invite_for_delivery(account_id.as_uuid(), &token)
+            .find_invite_for_delivery(message.id.as_uuid(), &token)
             .await
         {
             Ok(Some(invite)) => invite,
@@ -113,9 +108,8 @@ where
             }
         };
         match payload {
-            AccessOutbox::AdminInvite { account_id } => {
-                self.deliver_admin_invite(message, &account_id).await
-            }
+            // The Invite's row id is the message id, so the payload's account is not needed.
+            AccessOutbox::AdminInvite { .. } => self.deliver_admin_invite(message).await,
             other => DeliveryResult::Dead(format!("no handler yet for {}", other.kind().as_str())),
         }
     }
@@ -160,7 +154,7 @@ mod tests {
     struct FakeDatastore {
         invite: Arc<Mutex<Option<InviteDelivery>>>,
         lookup_fails: Arc<Mutex<bool>>,
-        /// The account id and token of every lookup.
+        /// The id and token of every lookup.
         lookups: Arc<Mutex<Vec<(Uuid, String)>>>,
     }
 
@@ -591,8 +585,20 @@ mod tests {
         );
         assert_eq!(
             *f.datastore.lookups.lock().unwrap(),
-            vec![(f.account_id.as_uuid(), f.token)]
+            vec![(f.message.id.as_uuid(), f.token.clone())]
         );
+    }
+
+    #[tokio::test]
+    async fn the_lookup_is_by_the_message_id_not_the_account_id() {
+        let f = fixture(InviteState::Usable);
+
+        f.handler.deliver(&f.message).await;
+
+        let lookups = f.datastore.lookups.lock().unwrap();
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(lookups[0].0, f.message.id.as_uuid());
+        assert_ne!(lookups[0].0, f.account_id.as_uuid());
     }
 
     #[tokio::test]
