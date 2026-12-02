@@ -14,6 +14,7 @@ use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::service::OutboxService;
 use crate::inbound::http::api;
@@ -186,7 +187,27 @@ fn start_outbox_relay(
     if !announce_relay(outbox) {
         return Ok(None);
     }
-    let handler = EmailDelivery::new(
+    let handler = email_delivery(&postgres, email_sender, confirmation_window, token_key);
+    let service = OutboxService::new(
+        OutboxDatastore::new(postgres),
+        PanicIsolated::new(handler),
+        schedule,
+        outbox.batch_size,
+        lease,
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = BackgroundTask(tokio::spawn(run_outbox_relay(service, poll, stopped)));
+    Ok(Some(Relay { stop, task }))
+}
+
+/// The relay's delivery handler, with every context handler wired to its real adapters.
+fn email_delivery(
+    postgres: &PostgresClient,
+    email_sender: EmailSender,
+    confirmation_window: ConfirmationWindow,
+    token_key: secrecy::SecretString,
+) -> impl DeliveryHandlerPort {
+    EmailDelivery::new(
         NewsletterDelivery::new(
             SubscriptionDatastore::new(postgres.clone()),
             email_sender.clone(),
@@ -200,17 +221,7 @@ fn start_outbox_relay(
             HmacMessageTokens::new(token_key),
             OutboxDatastore::new(postgres.clone()),
         ),
-    );
-    let service = OutboxService::new(
-        OutboxDatastore::new(postgres),
-        PanicIsolated::new(handler),
-        schedule,
-        outbox.batch_size,
-        lease,
-    );
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let task = BackgroundTask(tokio::spawn(run_outbox_relay(service, poll, stopped)));
-    Ok(Some(Relay { stop, task }))
+    )
 }
 
 /// How often the verification requests that no longer count towards any limit are deleted.
@@ -509,8 +520,8 @@ fn password_hasher(configuration: &Settings) -> anyhow::Result<Argon2PasswordHas
 ///
 /// # Errors
 /// Returns an error if `auth.invite_url` or `publishers.verification_url` is not valid for the
-/// environment, if the provider is `resend` but `email.resend` is missing, or if its HTTP client
-/// cannot be built.
+/// environment, if the provider is `log` in production, if the provider is `resend` but
+/// `email.resend` is missing, or if its HTTP client cannot be built.
 fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> {
     let settings = &configuration.email;
     let app_base_url = configuration.application.base_url.clone();
@@ -520,7 +531,7 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
     let verification_url = configuration
         .publishers
         .validated_verification_url(configuration.environment)?;
-    match settings.provider {
+    match settings.validated_provider(configuration.environment)? {
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
             app_base_url,
             invite_url,
@@ -674,6 +685,31 @@ mod tests {
     #[tokio::test]
     async fn without_a_relay_run_just_awaits_the_server() {
         assert!(run_with_relay(async { Ok(()) }, None).await.is_ok());
+    }
+
+    /// Each kind has exactly one handler: a kind owned twice would always go to the first, and a
+    /// kind owned by none would never be claimed and would queue forever.
+    #[tokio::test]
+    async fn the_real_handlers_own_every_kind_exactly_once() {
+        use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+        use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+        use crate::domain::outbox::values::OutboxKind;
+
+        let configuration = get_configuration().expect("the committed configuration loads");
+        let postgres = PostgresClient::new(&configuration.database).unwrap();
+        let handler = super::email_delivery(
+            &postgres,
+            super::email_sender(&configuration).unwrap(),
+            ConfirmationWindow::from_hours(24).unwrap(),
+            secrecy::SecretString::from("k".repeat(32)),
+        );
+
+        let owned = handler.kinds();
+        for kind in OutboxKind::ALL {
+            let owners = owned.iter().filter(|k| **k == kind).count();
+            assert_eq!(owners, 1, "{} is owned {owners} times", kind.as_str());
+        }
+        assert_eq!(owned.len(), OutboxKind::ALL.len(), "{owned:?}");
     }
 
     type Change = fn(&mut Settings);
