@@ -1175,17 +1175,19 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
     );
 }
 
-/// Gives the newest Invite of `account` the row id `id`, as the outbox does with its message id.
-async fn give_invite_id(pool: &PgPool, account: &Account, id: Uuid) {
-    sqlx::query(
+/// Gives the Invite stored for `token` the row id `id`, as the outbox does with its message id.
+/// The row is picked by the SHA-256 digest of the token, which is unique.
+async fn give_invite_id(pool: &PgPool, token: &InviteToken, id: Uuid) {
+    let updated = sqlx::query(
         "UPDATE invites SET id = $1
-        WHERE id = (SELECT id FROM invites WHERE account_id = $2 ORDER BY created_at DESC LIMIT 1)",
+        WHERE token_hash = encode(sha256(convert_to($2, 'UTF8')), 'hex')",
     )
     .bind(id)
-    .bind(account.id().as_uuid())
+    .bind(token.as_ref())
     .execute(pool)
     .await
     .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
 }
 
 #[tokio::test]
@@ -1195,7 +1197,7 @@ async fn an_invite_for_delivery_reports_its_email_state_and_digest_match() {
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, token) = invite(&store, &owner, "ada@example.com").await;
     let id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &admin, id).await;
+    give_invite_id(&db.pool(), &token, id).await;
 
     let found = store
         .find_invite_for_delivery(id, &token)
@@ -1264,7 +1266,7 @@ async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
         (accepted, accepted_token, InviteState::Accepted),
     ] {
         let id = Uuid::new_v4();
-        give_invite_id(&db.pool(), &account, id).await;
+        give_invite_id(&db.pool(), &token, id).await;
 
         let found = store
             .find_invite_for_delivery(id, &token)
@@ -1283,7 +1285,7 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, first) = invite(&store, &owner, "ada@example.com").await;
     let first_id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &admin, first_id).await;
+    give_invite_id(&db.pool(), &first, first_id).await;
     let second = InviteToken::generate();
     store
         .save_invite(
@@ -1301,7 +1303,7 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
         .await
         .unwrap();
     let second_id = Uuid::new_v4();
-    give_invite_id(&db.pool(), &admin, second_id).await;
+    give_invite_id(&db.pool(), &second, second_id).await;
 
     let replaced = store
         .find_invite_for_delivery(first_id, &first)

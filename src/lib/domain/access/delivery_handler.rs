@@ -64,7 +64,8 @@ where
                 return DeliveryResult::Retryable("invite lookup failed".to_string());
             }
         };
-        // An Invite that no longer stands is dropped whatever its token, so a replaced Invite is
+        // The row is the one this message made, so a resend that replaced it left it Revoked. An
+        // Invite that no longer stands is dropped whatever its token, so a replaced one is
         // "revoked" and not a changed key.
         match invite.state {
             InviteState::Usable => {}
@@ -619,7 +620,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replaced_invite_is_discarded_even_when_the_key_changed() {
+    async fn a_revoked_invite_is_discarded_even_when_the_key_changed() {
         let f = fixture_with(Some((InviteState::Revoked, false)));
 
         assert_eq!(
