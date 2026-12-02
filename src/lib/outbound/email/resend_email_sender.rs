@@ -3,7 +3,6 @@ use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
-use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::{OutboxMessageId, SendError};
@@ -23,7 +22,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-/// An [`EmailSenderPort`] that delivers email through the [Resend](https://resend.com) HTTP API.
+/// Delivers email through the [Resend](https://resend.com) HTTP API.
 ///
 /// The `HttpClient` knows the Resend base URL and API key, and owns the timeout, retries and
 /// circuit breaker.
@@ -258,35 +257,6 @@ impl ResendEmailSender {
     }
 }
 
-impl EmailSenderPort for ResendEmailSender {
-    #[tracing::instrument(name = "Sending the confirmation request through Resend", skip_all)]
-    async fn send_confirmation_request(
-        &self,
-        subscriber: &Subscriber,
-        newsletter: &NewsletterName,
-        token: &ConfirmationToken,
-    ) -> Result<(), anyhow::Error> {
-        tracing::debug!(
-            subscriber_id = %subscriber.id().as_uuid(),
-            "sending the confirmation request through Resend"
-        );
-        let (subject, html, text) = self.confirmation_message(subscriber, newsletter, token);
-        let body = SendEmailRequest {
-            from: &self.sender,
-            to: [subscriber.email().as_ref()],
-            subject: &subject,
-            html: &html,
-            text: &text,
-        };
-
-        // One fresh key per send, shared by this call's retries so Resend deduplicates them. It is
-        // not derived from the subscriber or token: Resend remembers keys for 24 hours, and a
-        // derived key would turn a legitimate re-send into a silent no-op.
-        let options = RequestOptions::new().with_idempotency_key(Uuid::new_v4().to_string());
-        self.post(&body, options, "the confirmation request").await
-    }
-}
-
 impl ConfirmationMailerPort for ResendEmailSender {
     #[tracing::instrument(name = "Sending the confirmation request through Resend", skip_all)]
     async fn send_confirmation_request(
@@ -447,16 +417,17 @@ mod tests {
     use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
-    use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
+    use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
     use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
+    use crate::domain::outbox::values::OutboxMessageId;
     use crate::infra::clients::http::auth::Auth;
     use crate::infra::clients::http::breaker::CircuitBreakerPolicy;
     use crate::infra::clients::http::http_client::{HttpClient, HttpClientBuilder};
     use crate::infra::clients::http::retry::RetryPolicy;
-    use claims::{assert_err, assert_ok};
+    use claims::assert_ok;
     use std::io::Write;
     use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
@@ -517,6 +488,10 @@ mod tests {
         NewsletterName::new("Weekly Rust & Friends").unwrap()
     }
 
+    fn an_invitee() -> EmailAddress {
+        EmailAddress::new("ada@example.com").unwrap()
+    }
+
     #[tokio::test]
     async fn sends_the_confirmation_link_to_the_subscriber_naming_the_newsletter() {
         let server = MockServer::start().await;
@@ -536,9 +511,14 @@ mod tests {
             .await;
 
         assert_ok!(
-            sender(&server, Duration::from_secs(5))
-                .send_confirmation_request(&ursula(), &weekly_rust(), &token)
-                .await
+            ConfirmationMailerPort::send_confirmation_request(
+                &sender(&server, Duration::from_secs(5)),
+                &OutboxMessageId::new(),
+                &ursula(),
+                &weekly_rust(),
+                &token,
+            )
+            .await
         );
 
         let requests = server.received_requests().await.unwrap();
@@ -551,71 +531,6 @@ mod tests {
         // The HTML part escapes the name, so an `&` in it stays text.
         let html = body["html"].as_str().unwrap();
         assert!(html.contains("Weekly Rust &amp; Friends"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn fails_when_resend_refuses_the_message() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(422))
-            .mount(&server)
-            .await;
-
-        assert_err!(
-            sender(&server, Duration::from_secs(5))
-                .send_confirmation_request(
-                    &ursula(),
-                    &weekly_rust(),
-                    &ConfirmationToken::generate()
-                )
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn fails_when_resend_takes_longer_than_the_timeout() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
-            .mount(&server)
-            .await;
-
-        assert_err!(
-            sender(&server, Duration::from_millis(100))
-                .send_confirmation_request(
-                    &ursula(),
-                    &weekly_rust(),
-                    &ConfirmationToken::generate()
-                )
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn sends_a_fresh_idempotency_key_on_each_send() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/emails"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
-            .mount(&server)
-            .await;
-        let sender = sender(&server, Duration::from_secs(5));
-        // The same subscriber and token twice, so a key derived from either would repeat.
-        let subscriber = ursula();
-        let token = ConfirmationToken::generate();
-
-        for _ in 0..2 {
-            assert_ok!(
-                sender
-                    .send_confirmation_request(&subscriber, &weekly_rust(), &token)
-                    .await
-            );
-        }
-
-        let keys = idempotency_keys(&server.received_requests().await.unwrap());
-        assert_eq!(keys.len(), 2);
-        assert!(keys.iter().all(|key| !key.is_empty()), "{keys:?}");
-        assert_ne!(keys[0], keys[1]);
     }
 
     #[tokio::test]
@@ -633,27 +548,28 @@ mod tests {
             .mount(&server)
             .await;
 
+        let key = OutboxMessageId::new();
+
         assert_ok!(
-            sender(&server, Duration::from_millis(100))
-                .send_confirmation_request(
-                    &ursula(),
-                    &weekly_rust(),
-                    &ConfirmationToken::generate()
-                )
-                .await
+            ConfirmationMailerPort::send_confirmation_request(
+                &sender(&server, Duration::from_millis(100)),
+                &key,
+                &ursula(),
+                &weekly_rust(),
+                &ConfirmationToken::generate(),
+            )
+            .await
         );
 
         let keys = idempotency_keys(&server.received_requests().await.unwrap());
-        assert_eq!(keys.len(), 2, "{keys:?}");
-        assert!(!keys[0].is_empty());
-        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys, vec![key.as_uuid().to_string(); 2]);
     }
 
     const SECRET_BODY: &str = "ursula@example.com is on a suppression list";
 
     async fn send_error(sender: &ResendEmailSender) -> anyhow::Error {
         sender
-            .send_confirmation_request(&ursula(), &weekly_rust(), &ConfirmationToken::generate())
+            .send_invite(&an_invitee(), &InviteToken::generate())
             .await
             .unwrap_err()
     }
@@ -785,7 +701,7 @@ mod tests {
         // The sender ignores the body, and failing here would make the user subscribe again
         // and receive a second email under a fresh idempotency key.
         sender
-            .send_confirmation_request(&ursula(), &weekly_rust(), &ConfirmationToken::generate())
+            .send_invite(&an_invitee(), &InviteToken::generate())
             .await
             .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 1);

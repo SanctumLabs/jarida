@@ -146,8 +146,8 @@ mod tests {
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
     use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
     use crate::domain::outbox::values::{
-        ClaimId, ClaimedMessage, DeliveryResult, EncodedPayload, OutboxKind, OutboxMessageId,
-        SendError,
+        ClaimId, ClaimedMessage, DeliveryResult, EncodedPayload, OutboxKind, OutboxMessage,
+        OutboxMessageId, SendError,
     };
     use chrono::{DateTime, TimeDelta, Utc};
     use std::sync::{Arc, Mutex};
@@ -219,6 +219,7 @@ mod tests {
             _: Option<&SubscriptionId>,
             _: usize,
             _: &AuditEvent,
+            _: &OutboxMessage<NewsletterOutbox>,
         ) -> Result<(), SubscribeError> {
             unimplemented!()
         }
@@ -228,6 +229,7 @@ mod tests {
             _: &ConfirmationToken,
             _: usize,
             _: &AuditEvent,
+            _: &OutboxMessage<NewsletterOutbox>,
         ) -> Result<(), SubscribeError> {
             unimplemented!()
         }

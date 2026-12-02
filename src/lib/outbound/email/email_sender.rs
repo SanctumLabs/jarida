@@ -3,7 +3,6 @@ use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
-use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::{OutboxMessageId, SendError};
@@ -11,32 +10,12 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
 
-/// The [`EmailSenderPort`] adapter chosen by `email.provider`, so the composition root can pick a
+/// The email adapter chosen by `email.provider`, so the composition root can pick a
 /// provider at startup while the service keeps one concrete type.
 #[derive(Debug, Clone)]
 pub enum EmailSender {
     Log(LogEmailSender),
     Resend(ResendEmailSender),
-}
-
-impl EmailSenderPort for EmailSender {
-    async fn send_confirmation_request(
-        &self,
-        subscriber: &Subscriber,
-        newsletter: &NewsletterName,
-        token: &ConfirmationToken,
-    ) -> Result<(), anyhow::Error> {
-        match self {
-            EmailSender::Log(sender) => {
-                EmailSenderPort::send_confirmation_request(sender, subscriber, newsletter, token)
-                    .await
-            }
-            EmailSender::Resend(sender) => {
-                EmailSenderPort::send_confirmation_request(sender, subscriber, newsletter, token)
-                    .await
-            }
-        }
-    }
 }
 
 impl ConfirmationMailerPort for EmailSender {

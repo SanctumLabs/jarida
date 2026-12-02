@@ -2,7 +2,7 @@
 //! `jarida_app`. Rows are read back through the owner pool.
 
 use crate::conf::test_db::{TestDb, spawn_db};
-use crate::conf::test_newsletters::{TestNewsletters, published_newsletter};
+use crate::conf::test_newsletters::{TestNewsletters, confirmation_request, published_newsletter};
 use claims::{assert_err, assert_matches, assert_ok};
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
@@ -71,7 +71,8 @@ async fn subscribe(
                 &ConfirmationToken::generate(),
                 None,
                 sent,
-                &requested(&subscription)
+                &requested(&subscription),
+                &confirmation_request(&subscription, &ConfirmationToken::generate())
             )
             .await
     );
@@ -176,7 +177,8 @@ async fn a_resend_is_requested_with_resend_true() {
                 &subscription,
                 &ConfirmationToken::generate(),
                 1,
-                &resent(&subscription)
+                &resent(&subscription),
+                &confirmation_request(&subscription, &ConfirmationToken::generate())
             )
             .await
     );
@@ -261,7 +263,8 @@ async fn subscribe_and_confirm_leave_no_unmatched_changes() {
                 &subscription,
                 &ConfirmationToken::generate(),
                 1,
-                &resent(&subscription)
+                &resent(&subscription),
+                &confirmation_request(&subscription, &ConfirmationToken::generate())
             )
             .await
     );
@@ -323,7 +326,8 @@ async fn an_insert_that_saw_a_stale_latest_subscription_is_refused() {
                 &ConfirmationToken::generate(),
                 Some(expired.id()),
                 1,
-                &requested(&winner)
+                &requested(&winner),
+                &confirmation_request(&winner, &ConfirmationToken::generate())
             )
             .await
     );
@@ -336,6 +340,7 @@ async fn an_insert_that_saw_a_stale_latest_subscription_is_refused() {
             Some(expired.id()),
             2,
             &requested(&loser),
+            &confirmation_request(&loser, &ConfirmationToken::generate()),
         )
         .await;
 
@@ -362,7 +367,8 @@ async fn an_insert_that_saw_the_current_latest_subscription_is_stored() {
                 &ConfirmationToken::generate(),
                 Some(expired.id()),
                 1,
-                &requested(&next)
+                &requested(&next),
+                &confirmation_request(&next, &ConfirmationToken::generate())
             )
             .await
     );
@@ -390,6 +396,7 @@ async fn the_expected_latest_subscription_is_per_newsletter() {
             Some(to_rust.id()),
             1,
             &requested(&to_haskell),
+            &confirmation_request(&to_haskell, &ConfirmationToken::generate()),
         )
         .await;
     assert_matches!(stale, Err(SubscribeError::ChangedConcurrently { .. }));
@@ -402,7 +409,8 @@ async fn the_expected_latest_subscription_is_per_newsletter() {
                 &ConfirmationToken::generate(),
                 None,
                 1,
-                &requested(&to_haskell)
+                &requested(&to_haskell),
+                &confirmation_request(&to_haskell, &ConfirmationToken::generate())
             )
             .await
     );
@@ -427,7 +435,8 @@ async fn the_confirmed_index_is_per_newsletter() {
                 &ConfirmationToken::generate(),
                 Some(to_rust.id()),
                 2,
-                &requested(&rust_again)
+                &requested(&rust_again),
+                &confirmation_request(&rust_again, &ConfirmationToken::generate())
             )
             .await
     );
@@ -474,7 +483,8 @@ async fn a_subscribe_after_a_committed_delete_is_unavailable() {
                 &ConfirmationToken::generate(),
                 None,
                 0,
-                &requested(&new)
+                &requested(&new),
+                &confirmation_request(&new, &ConfirmationToken::generate())
             )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
@@ -486,7 +496,8 @@ async fn a_subscribe_after_a_committed_delete_is_unavailable() {
                 &pending,
                 &ConfirmationToken::generate(),
                 1,
-                &resent(&pending)
+                &resent(&pending),
+                &confirmation_request(&pending, &ConfirmationToken::generate())
             )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
@@ -515,7 +526,8 @@ async fn subscribing_to_a_draft_or_unknown_newsletter_is_unavailable() {
                     &ConfirmationToken::generate(),
                     None,
                     0,
-                    &requested(&subscription)
+                    &requested(&subscription),
+                    &confirmation_request(&subscription, &ConfirmationToken::generate())
                 )
                 .await,
             Err(SubscribeError::NewsletterUnavailable)
@@ -626,6 +638,7 @@ async fn a_subscribe_waits_for_an_in_flight_delete_and_is_then_unavailable() {
                     None,
                     0,
                     &requested(&subscription),
+                    &confirmation_request(&subscription, &ConfirmationToken::generate()),
                 )
                 .await
         }
@@ -886,7 +899,14 @@ async fn subscriptions_and_newsletters_are_found_with_their_newsletter() {
     let token = ConfirmationToken::generate();
     assert_ok!(
         store
-            .insert_subscription(&subscription, &token, None, 0, &requested(&subscription))
+            .insert_subscription(
+                &subscription,
+                &token,
+                None,
+                0,
+                &requested(&subscription),
+                &confirmation_request(&subscription, &token)
+            )
             .await
     );
 
@@ -1374,7 +1394,8 @@ async fn latest_by_email_picks_the_newest_subscription() {
                 &ConfirmationToken::generate(),
                 Some(first.id()),
                 1,
-                &requested(&second)
+                &requested(&second),
+                &confirmation_request(&second, &ConfirmationToken::generate())
             )
             .await
     );
@@ -1439,7 +1460,8 @@ async fn subscribing_to_an_unpublished_newsletter_is_unavailable() {
                 &ConfirmationToken::generate(),
                 None,
                 0,
-                &requested(&new)
+                &requested(&new),
+                &confirmation_request(&new, &ConfirmationToken::generate())
             )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
@@ -1451,7 +1473,8 @@ async fn subscribing_to_an_unpublished_newsletter_is_unavailable() {
                 &pending,
                 &ConfirmationToken::generate(),
                 1,
-                &resent(&pending)
+                &resent(&pending),
+                &confirmation_request(&pending, &ConfirmationToken::generate())
             )
             .await,
         Err(SubscribeError::NewsletterUnavailable)
@@ -1563,4 +1586,88 @@ async fn an_unpublish_waits_for_an_in_flight_subscribe() {
         1
     );
     assert_no_unmatched_changes(&db).await;
+}
+
+/// The outbox rows of every kind, as `(id, subject_id)`.
+async fn outbox_rows(db: &TestDb) -> Vec<(uuid::Uuid, uuid::Uuid)> {
+    sqlx::query_as("SELECT id, subject_id FROM outbox_messages ORDER BY seq")
+        .fetch_all(&db.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_insert_and_a_renewal_each_record_their_outbox_message_with_the_token() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let mut subscription = Subscription::pending(ursula(), *newsletter.id());
+    let first = ConfirmationToken::generate();
+    let first_message = confirmation_request(&subscription, &first);
+    assert_ok!(
+        store
+            .insert_subscription(
+                &subscription,
+                &first,
+                None,
+                0,
+                &requested(&subscription),
+                &first_message
+            )
+            .await
+    );
+    subscription.request_confirmation_again();
+    let second = ConfirmationToken::generate();
+    let second_message = confirmation_request(&subscription, &second);
+    assert_ok!(
+        store
+            .renew_confirmation_request(
+                &subscription,
+                &second,
+                1,
+                &resent(&subscription),
+                &second_message
+            )
+            .await
+    );
+
+    let subject = subscription.id().as_uuid();
+    assert_eq!(
+        outbox_rows(&db).await,
+        vec![
+            (first_message.id().as_uuid(), subject),
+            (second_message.id().as_uuid(), subject)
+        ]
+    );
+    let tokens: Vec<String> =
+        sqlx::query_scalar("SELECT payload ->> 'token' FROM outbox_messages ORDER BY seq")
+            .fetch_all(&db.pool())
+            .await
+            .unwrap();
+    assert_eq!(tokens, vec![first.to_string(), second.to_string()]);
+}
+
+#[tokio::test]
+async fn a_refused_write_records_no_outbox_message() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let expired = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let before = outbox_rows(&db).await;
+    assert_eq!(before.len(), 1);
+
+    let stale = Subscription::pending(expired.subscriber().clone(), *newsletter.id());
+    let refused = store
+        .insert_subscription(
+            &stale,
+            &ConfirmationToken::generate(),
+            None,
+            1,
+            &requested(&stale),
+            &confirmation_request(&stale, &ConfirmationToken::generate()),
+        )
+        .await;
+
+    assert_matches!(refused, Err(SubscribeError::ChangedConcurrently { .. }));
+    assert_eq!(outbox_rows(&db).await, before);
 }

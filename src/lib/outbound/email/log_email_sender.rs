@@ -3,14 +3,13 @@ use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
-use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::{OutboxMessageId, SendError};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::{confirmation_link, confirmation_subject};
 
-/// An [`EmailSenderPort`] that logs each message instead of delivering it.
+/// An email adapter that logs each message instead of delivering it.
 ///
 /// Selected with `email.provider: log`, for local development and tests. The logged
 /// confirmation link can be opened by hand to Confirm a Subscription.
@@ -31,23 +30,6 @@ impl LogEmailSender {
     /// the links they would build carry tokens, which are never logged.
     pub fn new(base_url: String, _invite_url: String, _verification_url: String) -> Self {
         Self { base_url }
-    }
-}
-
-impl EmailSenderPort for LogEmailSender {
-    async fn send_confirmation_request(
-        &self,
-        subscriber: &Subscriber,
-        newsletter: &NewsletterName,
-        token: &ConfirmationToken,
-    ) -> Result<(), anyhow::Error> {
-        tracing::info!(
-            subscriber_id = %subscriber.id().as_uuid(),
-            subject = %confirmation_subject(newsletter),
-            link = %confirmation_link(&self.base_url, token),
-            "email.provider is log, so the confirmation request was logged instead of sent"
-        );
-        Ok(())
     }
 }
 

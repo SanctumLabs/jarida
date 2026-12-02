@@ -1,6 +1,5 @@
 pub mod confirmation_mailer;
 pub mod dto;
-pub mod email_sender;
 pub mod newsletter_datastore;
 pub mod newsletter_images;
 pub mod newsletter_service;
