@@ -158,7 +158,8 @@ mod tests {
     struct FakeDatastore {
         subscription: Arc<Mutex<Option<Subscription>>>,
         newsletter: Arc<Mutex<Option<NewsletterSummary>>>,
-        fails: Arc<Mutex<bool>>,
+        subscription_lookup_fails: Arc<Mutex<bool>>,
+        newsletter_lookup_fails: Arc<Mutex<bool>>,
     }
 
     impl SubscriptionDatastorePort for FakeDatastore {
@@ -166,7 +167,7 @@ mod tests {
             &self,
             id: &SubscriptionId,
         ) -> Result<Option<Subscription>, anyhow::Error> {
-            if *self.fails.lock().unwrap() {
+            if *self.subscription_lookup_fails.lock().unwrap() {
                 return Err(anyhow::anyhow!("connection reset by peer"));
             }
             Ok(self
@@ -181,7 +182,7 @@ mod tests {
             &self,
             id: &NewsletterId,
         ) -> Result<Option<NewsletterSummary>, anyhow::Error> {
-            if *self.fails.lock().unwrap() {
+            if *self.newsletter_lookup_fails.lock().unwrap() {
                 return Err(anyhow::anyhow!("connection reset by peer"));
             }
             Ok(self
@@ -499,11 +500,23 @@ mod tests {
     #[tokio::test]
     async fn a_datastore_error_is_retryable_without_the_error_text() {
         let f = fixture(SubscriptionStatus::Pending, NewsletterStatus::Published);
-        *f.datastore.fails.lock().unwrap() = true;
+        *f.datastore.subscription_lookup_fails.lock().unwrap() = true;
 
         assert_eq!(
             f.handler.deliver(&f.message).await,
             DeliveryResult::Retryable("subscription lookup failed".to_string())
+        );
+        assert!(f.mailer.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_newsletter_lookup_error_is_retryable_and_sends_nothing() {
+        let f = fixture(SubscriptionStatus::Pending, NewsletterStatus::Published);
+        *f.datastore.newsletter_lookup_fails.lock().unwrap() = true;
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Retryable("newsletter lookup failed".to_string())
         );
         assert!(f.mailer.sent.lock().unwrap().is_empty());
     }
