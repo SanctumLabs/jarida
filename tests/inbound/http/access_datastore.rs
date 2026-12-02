@@ -875,6 +875,7 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
     accept(&store, &token).await;
     let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
     let invites = count(&db.pool(), "SELECT count(*) FROM invites").await;
+    let messages = count(&db.pool(), "SELECT count(*) FROM outbox_messages").await;
 
     let (message, token) = invite_message(stale.id());
     let result = store
@@ -903,6 +904,10 @@ async fn a_stale_invite_does_not_move_an_active_account_back_to_invited() {
         count(&db.pool(), "SELECT count(*) FROM invites").await,
         invites
     );
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM outbox_messages").await,
+        messages
+    );
 }
 
 /// A resend that read the Account as Invited, raced by a removal that committed first: storing
@@ -928,6 +933,7 @@ async fn a_stale_resend_does_not_undo_a_removal() {
         .unwrap();
     let events = count(&db.pool(), "SELECT count(*) FROM audit_events").await;
     let invites = count(&db.pool(), "SELECT count(*) FROM invites").await;
+    let messages = count(&db.pool(), "SELECT count(*) FROM outbox_messages").await;
     let (message, token) = invite_message(stale.id());
 
     let result = store
@@ -962,6 +968,10 @@ async fn a_stale_resend_does_not_undo_a_removal() {
     assert_eq!(
         count(&db.pool(), "SELECT count(*) FROM invites").await,
         invites
+    );
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM outbox_messages").await,
+        messages
     );
 }
 

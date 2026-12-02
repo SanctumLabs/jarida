@@ -746,6 +746,13 @@ async fn an_invite_takes_over_an_abandoned_sign_up() {
     assert_no_unmatched_changes(&pool).await;
 }
 
+async fn outbox_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM outbox_messages")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn an_invite_does_not_take_over_a_sign_up_whose_link_is_live() {
     let db = spawn_db().await;
@@ -753,6 +760,7 @@ async fn an_invite_does_not_take_over_a_sign_up_whose_link_is_live() {
     let admin = owner(&store).await;
     let signed_up = sign_up(&store, "ada@example.com").await;
     let id = signed_up.account.id();
+    let messages = outbox_count(&db.pool()).await;
 
     assert_matches!(
         take_over(&store, &admin, &signed_up, Utc::now()).await,
@@ -760,6 +768,7 @@ async fn an_invite_does_not_take_over_a_sign_up_whose_link_is_live() {
     );
 
     let pool = db.pool();
+    assert_eq!(outbox_count(&pool).await, messages);
     assert_eq!(
         role_and_status(&pool, &id).await,
         ("publisher".to_string(), "unverified".to_string())
@@ -812,6 +821,7 @@ async fn a_takeover_waiting_on_a_resend_is_refused() {
     .await
     .unwrap();
 
+    let messages = outbox_count(&db.pool()).await;
     let takeover = {
         let store = store.clone();
         let admin = admin.clone();
@@ -832,6 +842,7 @@ async fn a_takeover_waiting_on_a_resend_is_refused() {
         takeover.await.unwrap(),
         Err(TakeOverSignUpError::SignUpPending)
     );
+    assert_eq!(outbox_count(&db.pool()).await, messages);
     assert_eq!(
         role_and_status(&db.pool(), &id).await,
         ("publisher".to_string(), "unverified".to_string())

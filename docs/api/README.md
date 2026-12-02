@@ -701,6 +701,8 @@ configuration as the server (`APP_ENVIRONMENT` and `APP_` variables), connects a
 database role, and records an Audit Event with the command line and `$USER` as Actor. With no
 command, it serves the API.
 
+In production the command line needs `APP_OUTBOX__TOKEN_KEY` set, as the server does, because Invite Tokens are derived with it.
+
 ```sh
 # Create an Active Owner. Refused if an Account has the email.
 jarida_server admin create-owner --email owner@example.com

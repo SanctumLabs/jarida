@@ -272,7 +272,7 @@ _Avoid_: expired account, stale sign-up
 _Avoid_: signup link, registration
 
 **Invite Token**:
-The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded. It is derived from the id of the Invite's Outbox Message when the email is sent, so the only place it exists is that email.
+The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded. It is derived from the id of the Invite's Outbox Message when the Invite is issued (only its digest is stored), and derived again when the email is sent, so the only place it exists is that email.
 _Avoid_: activation code, invite link (the link only carries the token)
 
 **Session**:
