@@ -1,3 +1,4 @@
+use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
@@ -59,6 +60,23 @@ impl InviteSenderPort for LogEmailSender {
         _token: &InviteToken,
     ) -> Result<(), anyhow::Error> {
         tracing::info!(
+            recipient_domain = %domain_of(email),
+            "email.provider is log, so the invite was not sent; the invite link is withheld \
+             because it carries a credential"
+        );
+        Ok(())
+    }
+}
+
+impl AccessMailerPort for LogEmailSender {
+    async fn send_invite(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        _token: &InviteToken,
+    ) -> Result<(), SendError> {
+        tracing::info!(
+            message_id = %key.as_uuid(),
             recipient_domain = %domain_of(email),
             "email.provider is log, so the invite was not sent; the invite link is withheld \
              because it carries a credential"
@@ -165,6 +183,37 @@ mod tests {
             "https://admin.example.com/invite".to_string(),
             "https://publish.example.com/verify".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn the_access_mailer_logs_the_message_and_domain_but_not_the_token() {
+        use crate::domain::access::ports::access_mailer::AccessMailerPort;
+        use crate::domain::outbox::values::OutboxMessageId;
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let token = InviteToken::generate();
+        let key = OutboxMessageId::new();
+
+        AccessMailerPort::send_invite(
+            &sender(),
+            &key,
+            &EmailAddress::new("ada@example.com").unwrap(),
+            &token,
+        )
+        .await
+        .unwrap();
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains(&key.as_uuid().to_string()), "{logged}");
+        assert!(logged.contains("example.com"), "{logged}");
+        assert!(!logged.contains("ada@"), "{logged}");
+        assert!(!logged.contains(token.as_ref()), "{logged}");
+        assert!(!logged.contains("token="), "{logged}");
     }
 
     #[tokio::test]

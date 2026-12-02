@@ -1,3 +1,4 @@
+use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
@@ -280,13 +281,10 @@ impl ConfirmationMailerPort for ResendEmailSender {
     }
 }
 
-impl InviteSenderPort for ResendEmailSender {
-    #[tracing::instrument(name = "Sending the invite through Resend", skip_all)]
-    async fn send_invite(
-        &self,
-        email: &EmailAddress,
-        token: &InviteToken,
-    ) -> Result<(), anyhow::Error> {
+impl ResendEmailSender {
+    /// The HTML and text parts of an Invite email. The link carries the token, a credential, so
+    /// it is built only to be placed in the message.
+    fn invite_parts(&self, token: &InviteToken) -> (String, String) {
         let link = invite_link(&self.invite_url, token);
         let html = format!(
             "<p>You have been invited to administer Jarida.</p>\
@@ -297,6 +295,40 @@ impl InviteSenderPort for ResendEmailSender {
             "You have been invited to administer Jarida.\n\n\
              To set your password and activate your account, open {link}"
         );
+        (html, text)
+    }
+}
+
+impl AccessMailerPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending the invite through Resend", skip_all)]
+    async fn send_invite(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        token: &InviteToken,
+    ) -> Result<(), SendError> {
+        let (html, text) = self.invite_parts(token);
+        let body = SendEmailRequest {
+            from: &self.sender,
+            to: [email.as_ref()],
+            subject: INVITE_SUBJECT,
+            html: &html,
+            text: &text,
+        };
+        // The message id is the key of every attempt, so Resend drops a repeat.
+        let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
+        self.deliver(&body, options).await
+    }
+}
+
+impl InviteSenderPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending the invite through Resend", skip_all)]
+    async fn send_invite(
+        &self,
+        email: &EmailAddress,
+        token: &InviteToken,
+    ) -> Result<(), anyhow::Error> {
+        let (html, text) = self.invite_parts(token);
         let body = SendEmailRequest {
             from: &self.sender,
             to: [email.as_ref()],
@@ -927,6 +959,81 @@ mod tests {
         assert_eq!(keys[0], keys[1]);
         assert!(keys[0].starts_with("invite-"), "{keys:?}");
         assert!(!keys[0].contains(token.as_ref()), "{keys:?}");
+    }
+
+    mod access_mailer {
+        use super::*;
+        use crate::domain::access::ports::access_mailer::AccessMailerPort;
+        use crate::domain::outbox::values::{OutboxMessageId, SendError};
+
+        async fn invite(
+            sender: &ResendEmailSender,
+            key: &OutboxMessageId,
+            token: &InviteToken,
+        ) -> Result<(), SendError> {
+            AccessMailerPort::send_invite(sender, key, &an_invitee(), token).await
+        }
+
+        #[tokio::test]
+        async fn the_invite_carries_the_link_and_the_message_id_is_the_idempotency_key() {
+            let server = MockServer::start().await;
+            let token = InviteToken::generate();
+            let key = OutboxMessageId::new();
+            let link = format!("https://admin.example.com/invite?token={}", token.as_ref());
+            Mock::given(method("POST"))
+                .and(path("/emails"))
+                .and(header(
+                    "Idempotency-Key",
+                    key.as_uuid().to_string().as_str(),
+                ))
+                .and(body_partial_json(serde_json::json!({
+                    "to": ["ada@example.com"],
+                    "subject": "You have been invited to administer Jarida",
+                })))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            assert_ok!(invite(&sender(&server, Duration::from_secs(5)), &key, &token).await);
+
+            let requests = server.received_requests().await.unwrap();
+            let body: serde_json::Value = requests[0].body_json().unwrap();
+            for part in ["html", "text"] {
+                assert!(body[part].as_str().unwrap().contains(&link), "{body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_503_is_retryable_and_a_422_is_rejected_without_the_body_or_token() {
+            for (status, retryable) in [(503, true), (422, false)] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(status).set_body_string("sekrit-body"))
+                    .mount(&server)
+                    .await;
+                let sender = sender_from(HttpClient::builder(server.uri()).retry(RetryPolicy {
+                    max_attempts: 1,
+                    ..RetryPolicy::default()
+                }));
+                let token = InviteToken::generate();
+
+                let error = invite(&sender, &OutboxMessageId::new(), &token)
+                    .await
+                    .unwrap_err();
+
+                let text = format!("{error}");
+                assert_eq!(
+                    matches!(error, SendError::Retryable(_)),
+                    retryable,
+                    "{text}"
+                );
+                assert!(!text.contains("sekrit-body"), "{text}");
+                assert!(!text.contains(token.as_ref()), "{text}");
+            }
+        }
     }
 
     /// Waits for the detached send to reach the mock, then returns the body of the first request.

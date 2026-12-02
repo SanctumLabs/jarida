@@ -573,8 +573,8 @@ mod tests {
     };
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
-        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
+        RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
         StoredVerification, TakeOverSignUpError, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
@@ -810,6 +810,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_invite_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &InviteToken,
+        ) -> Result<Option<InviteDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Invites for delivery yet")
+        }
+
         async fn find_account_by_email(
             &self,
             email: &EmailAddress,

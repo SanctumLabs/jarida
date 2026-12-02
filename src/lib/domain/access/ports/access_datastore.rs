@@ -11,6 +11,7 @@ use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// A Refresh Token as stored, found by the token itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,28 @@ pub enum RequestOutcome {
     Allowed,
     /// The address is over the limit; nothing was recorded.
     Limited,
+}
+
+/// Where an Invite stands at send time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteState {
+    /// Neither used, revoked nor expired.
+    Usable,
+    /// Revoked, for example by a resend, a removal or a takeover.
+    Revoked,
+    /// Used: the invited person accepted it.
+    Accepted,
+    Expired,
+}
+
+/// What the outbox needs to know about an Invite before it sends the email.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteDelivery {
+    /// Where the Invite goes: the Email Address of its Account.
+    pub email: EmailAddress,
+    pub state: InviteState,
+    /// The stored digest is the digest of the token the caller derived.
+    pub token_matches: bool,
 }
 
 #[derive(Debug, Error)]
@@ -279,6 +302,18 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: &AccountId,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), anyhow::Error>> + Send;
+
+    /// The Invite of Account `id` that the delivery of `token` is about, if the Account has one.
+    ///
+    /// An Account can have several Invites over time, a resend replacing the last. The Invite
+    /// whose digest is `token`'s is the one, so a replaced Invite is found and reported
+    /// [InviteState::Revoked]. When none matches, the newest Invite is reported with
+    /// `token_matches` false: the token key changed while the message waited.
+    fn find_invite_for_delivery(
+        &self,
+        id: Uuid,
+        token: &InviteToken,
+    ) -> impl Future<Output = Result<Option<InviteDelivery>, anyhow::Error>> + Send;
 
     /// The Invite that `token` names, and its Account, if it is neither used, revoked nor
     /// expired as of `now`.

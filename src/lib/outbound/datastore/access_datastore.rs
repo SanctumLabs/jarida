@@ -3,9 +3,9 @@ use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-    InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome, SaveInviteError,
-    SaveProfileError, StartSessionError, StoredRefreshToken, StoredVerification,
-    TakeOverSignUpError, UnpublishCause,
+    InsertPublisherError, InviteDelivery, InviteState, RemoveAccountStoreError, RequestOutcome,
+    RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+    StoredVerification, TakeOverSignUpError, UnpublishCause,
 };
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
@@ -884,6 +884,56 @@ impl AccessDatastorePort for AccessDatastore {
             .await
             .context("failed to commit the invite revocation")?;
         Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "Find an invite for delivery in the database",
+        skip_all,
+        fields(account_id = %id)
+    )]
+    async fn find_invite_for_delivery(
+        &self,
+        id: Uuid,
+        token: &InviteToken,
+    ) -> Result<Option<InviteDelivery>, anyhow::Error> {
+        // The Invite whose digest is the token's comes first, so a replaced Invite is found and
+        // reported revoked; with no match, the newest one is, and `token_matches` is false.
+        let row = sqlx::query!(
+            r#"SELECT a.email,
+                (i.used_at IS NOT NULL) AS "accepted!",
+                (i.revoked_at IS NOT NULL) AS "revoked!",
+                (i.expires_at <= now()) AS "expired!",
+                (i.token_hash = $2) AS "token_matches!"
+            FROM invites i
+            JOIN accounts a ON a.id = i.account_id
+            WHERE i.account_id = $1
+            ORDER BY (i.token_hash = $2) DESC, i.created_at DESC
+            LIMIT 1"#,
+            id,
+            tokens::digest(token.as_ref()),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .context("failed to look up an invite for delivery")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let state = if row.accepted {
+            InviteState::Accepted
+        } else if row.revoked {
+            InviteState::Revoked
+        } else if row.expired {
+            InviteState::Expired
+        } else {
+            InviteState::Usable
+        };
+        Ok(Some(InviteDelivery {
+            email: EmailAddress::new(&row.email)
+                .context("the stored email address of an invited account is invalid")?,
+            state,
+            token_matches: row.token_matches,
+        }))
     }
 
     #[tracing::instrument(name = "Find a usable invite in the database", skip_all)]

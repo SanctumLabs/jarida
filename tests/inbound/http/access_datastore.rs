@@ -7,8 +7,8 @@ use claims::{assert_matches, assert_ok};
 use jarida_lib::domain::access::entities::account::Account;
 use jarida_lib::domain::access::entities::id::SessionId;
 use jarida_lib::domain::access::ports::access_datastore::{
-    AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
-    RotateOutcome, SaveInviteError, StartSessionError,
+    AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, InviteState,
+    RemoveAccountStoreError, RotateOutcome, SaveInviteError, StartSessionError,
 };
 use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
@@ -1173,4 +1173,136 @@ async fn a_second_first_invite_of_the_same_email_is_email_taken() {
         count(&db.pool(), "SELECT count(*) FROM audit_events").await,
         events
     );
+}
+
+#[tokio::test]
+async fn an_invite_for_delivery_reports_its_email_state_and_digest_match() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (admin, token) = invite(&store, &owner, "ada@example.com").await;
+    let id = admin.id().as_uuid();
+
+    let found = store
+        .find_invite_for_delivery(id, &token)
+        .await
+        .unwrap()
+        .expect("the invite should be found");
+    assert_eq!(found.email, email("ada@example.com"));
+    assert_eq!(found.state, InviteState::Usable);
+    assert!(found.token_matches);
+
+    // Another token is the key having changed: the invite is found, and the digest differs.
+    let other = store
+        .find_invite_for_delivery(id, &InviteToken::generate())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.state, InviteState::Usable);
+    assert!(!other.token_matches);
+
+    // No invite of this account.
+    assert!(
+        store
+            .find_invite_for_delivery(Uuid::new_v4(), &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_invite_for_delivery_reports_expired_revoked_and_accepted() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+
+    let (expired, expired_token) = invite(&store, &owner, "expired@example.com").await;
+    sqlx::query(
+        "UPDATE invites SET expires_at = now() - interval '1 second' WHERE account_id = $1",
+    )
+    .bind(expired.id().as_uuid())
+    .execute(&db.pool())
+    .await
+    .unwrap();
+
+    let (revoked, revoked_token) = invite(&store, &owner, "revoked@example.com").await;
+    store
+        .revoke_invites(
+            &revoked.id(),
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::InviteRevoked,
+                &revoked,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let (accepted, accepted_token) = invite(&store, &owner, "accepted@example.com").await;
+    accept(&store, &accepted_token).await;
+
+    for (account, token, state) in [
+        (expired, expired_token, InviteState::Expired),
+        (revoked, revoked_token, InviteState::Revoked),
+        (accepted, accepted_token, InviteState::Accepted),
+    ] {
+        let found = store
+            .find_invite_for_delivery(account.id().as_uuid(), &token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.state, state, "{}", account.email().as_ref());
+        assert!(found.token_matches);
+    }
+}
+
+#[tokio::test]
+async fn a_resent_invite_makes_the_first_one_revoked_not_a_changed_key() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (admin, first) = invite(&store, &owner, "ada@example.com").await;
+    let second = InviteToken::generate();
+    store
+        .save_invite(
+            &admin,
+            Some(AccountStatus::Invited),
+            &second,
+            &owner.id(),
+            Utc::now() + TimeDelta::hours(72),
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::InviteResent,
+                &admin,
+            ),
+        )
+        .await
+        .unwrap();
+    let id = admin.id().as_uuid();
+
+    let replaced = store
+        .find_invite_for_delivery(id, &first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.state, InviteState::Revoked);
+    assert!(replaced.token_matches);
+
+    let current = store
+        .find_invite_for_delivery(id, &second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, InviteState::Usable);
+    assert!(current.token_matches);
+
+    // A token that matches neither names the newest invite, which is usable.
+    let unknown = store
+        .find_invite_for_delivery(id, &InviteToken::generate())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unknown.state, InviteState::Usable);
+    assert!(!unknown.token_matches);
 }

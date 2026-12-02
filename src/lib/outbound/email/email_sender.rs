@@ -1,3 +1,4 @@
+use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
@@ -43,6 +44,24 @@ impl ConfirmationMailerPort for EmailSender {
     }
 }
 
+impl AccessMailerPort for EmailSender {
+    async fn send_invite(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        token: &InviteToken,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_invite(sender, key, email, token).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_invite(sender, key, email, token).await
+            }
+        }
+    }
+}
+
 impl InviteSenderPort for EmailSender {
     async fn send_invite(
         &self,
@@ -50,8 +69,10 @@ impl InviteSenderPort for EmailSender {
         token: &InviteToken,
     ) -> Result<(), anyhow::Error> {
         match self {
-            EmailSender::Log(sender) => sender.send_invite(email, token).await,
-            EmailSender::Resend(sender) => sender.send_invite(email, token).await,
+            EmailSender::Log(sender) => InviteSenderPort::send_invite(sender, email, token).await,
+            EmailSender::Resend(sender) => {
+                InviteSenderPort::send_invite(sender, email, token).await
+            }
         }
     }
 }
