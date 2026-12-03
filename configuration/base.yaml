@@ -128,6 +128,10 @@ outbox:
   backoff_max_seconds: 3600
   # How long the email service remembers an Idempotency-Key. The retry schedule must end before.
   provider_key_retention_hours: 24
+  # Finished messages hold addresses, so they are deleted after these many days. Dead ones are
+  # kept longer, to be looked into or sent again.
+  settled_retention_days: 7
+  dead_retention_days: 30
 
 # S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
 # default: local.yaml and docker.yaml carry development values, every other environment sets

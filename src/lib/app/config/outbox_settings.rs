@@ -33,6 +33,13 @@ pub struct OutboxSettings {
     /// before it.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub provider_key_retention_hours: u64,
+    /// How long a Delivered or Discarded message is kept before it is deleted. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub settled_retention_days: u64,
+    /// How long a Dead message is kept before it is deleted, so it can be looked into or sent
+    /// again. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub dead_retention_days: u64,
 }
 
 impl OutboxSettings {
@@ -60,6 +67,26 @@ impl OutboxSettings {
             retention,
         )
         .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
+    }
+
+    /// How long finished messages are kept: Delivered and Discarded ones, then Dead ones.
+    ///
+    /// # Errors
+    /// Returns an error if either retention is 0 or too long to count.
+    pub fn retention(&self) -> anyhow::Result<(TimeDelta, TimeDelta)> {
+        let days = |name: &str, value: u64| {
+            if value == 0 {
+                anyhow::bail!("outbox.{name} must be at least 1");
+            }
+            i64::try_from(value)
+                .ok()
+                .and_then(TimeDelta::try_days)
+                .ok_or_else(|| anyhow::anyhow!("outbox.{name} is too long"))
+        };
+        Ok((
+            days("settled_retention_days", self.settled_retention_days)?,
+            days("dead_retention_days", self.dead_retention_days)?,
+        ))
     }
 
     /// How long the relay waits between ticks that did not fill a batch.
@@ -120,7 +147,25 @@ mod tests {
             backoff_base_seconds: 10,
             backoff_max_seconds: 3600,
             provider_key_retention_hours: 24,
+            settled_retention_days: 7,
+            dead_retention_days: 30,
         }
+    }
+
+    #[test]
+    fn retention_is_read_in_days() {
+        assert_eq!(
+            defaults().retention().unwrap(),
+            (TimeDelta::days(7), TimeDelta::days(30))
+        );
+    }
+
+    #[test]
+    fn a_zero_retention_is_refused_naming_the_setting() {
+        let mut settings = defaults();
+        settings.dead_retention_days = 0;
+        let error = settings.retention().unwrap_err().to_string();
+        assert!(error.contains("outbox.dead_retention_days"), "{error}");
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub struct Application {
     port: u16,
     server: Server,
     /// Background work that lives as long as the server; aborted once it is dropped.
-    background: BackgroundTask,
+    background: Vec<BackgroundTask>,
     /// The outbox relay, when this instance runs one.
     relay: Option<Relay>,
 }
@@ -208,6 +208,36 @@ fn start_outbox_relay(
     Ok(Some(Relay { stop, task }))
 }
 
+/// How often finished outbox messages past their retention are deleted.
+const FORGET_FINISHED_OUTBOX_MESSAGES_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Starts the background task that deletes, every [`FORGET_FINISHED_OUTBOX_MESSAGES_EVERY`] and
+/// once at startup, the finished outbox messages past `outbox.settled_retention_days` (Delivered
+/// and Discarded) or `outbox.dead_retention_days` (Dead). It runs on every instance, whether or
+/// not it runs the relay; concurrent deletes are harmless. A failed run is logged and the next
+/// one tries again.
+///
+/// # Errors
+/// Returns an error if either retention is invalid.
+fn forget_finished_outbox_messages(
+    outbox: &OutboxSettings,
+    postgres: PostgresClient,
+) -> anyhow::Result<BackgroundTask> {
+    let (settled_for, dead_for) = outbox.retention()?;
+    let store = OutboxDatastore::new(postgres);
+    Ok(BackgroundTask(tokio::spawn(async move {
+        let mut every = tokio::time::interval(FORGET_FINISHED_OUTBOX_MESSAGES_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            every.tick().await;
+            match store.forget_finished(settled_for, dead_for).await {
+                Ok(forgotten) => tracing::debug!(forgotten, "forgot finished outbox messages"),
+                Err(e) => tracing::warn!(error = ?e, "could not forget finished outbox messages"),
+            }
+        }
+    })))
+}
+
 /// How often the verification requests that no longer count towards any limit are deleted.
 const FORGET_VERIFICATION_REQUESTS_EVERY: Duration = Duration::from_secs(15 * 60);
 
@@ -253,7 +283,7 @@ where
 fn run(
     listener: TcpListener,
     configuration: &Settings,
-) -> Result<(Server, BackgroundTask, Option<Relay>), std::io::Error> {
+) -> Result<(Server, Vec<BackgroundTask>, Option<Relay>), std::io::Error> {
     let postgres_client =
         PostgresClient::new(&configuration.database).map_err(std::io::Error::other)?;
     let health_check = web::Data::new(postgres_client.clone());
@@ -317,7 +347,13 @@ fn run(
 
     // The verification request log only matters over the limit's period; forget the rest.
     // Dropped (and so stopped) with the server, or here if the setup below fails.
-    let background = forget_old_verification_requests(publisher_service.clone());
+    let mut background = vec![forget_old_verification_requests(publisher_service.clone())];
+
+    // Finished outbox messages hold addresses; delete them once their retention passes.
+    background.push(
+        forget_finished_outbox_messages(&configuration.outbox, postgres_client.clone())
+            .map_err(std::io::Error::other)?,
+    );
 
     // The outbox relay stops the same way, after finishing its tick in hand.
     let relay = start_outbox_relay(
