@@ -402,6 +402,65 @@ async fn an_expired_lease_on_the_last_attempt_is_claimed_past_the_limit() {
     assert_eq!(claimed[0].attempts, 11);
 }
 
+/// Finished rows are deleted once their retention passes: Delivered and Discarded after the
+/// settled retention, Dead after the longer dead retention. Pending rows are never deleted.
+#[tokio::test]
+async fn forget_finished_deletes_only_rows_past_their_retention() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let finished = |status: &'static str, days: i32| {
+        let db = &db;
+        async move {
+            let id = record(db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+            sqlx::query(
+                "UPDATE outbox_messages SET status = $2, \
+                 completed_at = now() - make_interval(days => $3) WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(status)
+            .bind(days)
+            .execute(&db.pool())
+            .await
+            .expect("Failed to update.");
+            id
+        }
+    };
+    let _old_delivered = finished("delivered", 8).await;
+    let new_delivered = finished("delivered", 6).await;
+    let _old_discarded = finished("discarded", 8).await;
+    let new_dead = finished("dead", 8).await;
+    let _old_dead = finished("dead", 31).await;
+    let pending = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET created_at = now() - interval '90 days', \
+         available_at = now() + interval '1 day' WHERE id = $1",
+        pending,
+    )
+    .await;
+
+    let forgotten = store
+        .forget_finished(TimeDelta::days(7), TimeDelta::days(30))
+        .await
+        .unwrap();
+
+    assert_eq!(forgotten, 3);
+    let left: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM outbox_messages")
+        .fetch_all(&db.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let expected: HashSet<Uuid> = [new_delivered, new_dead, pending]
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    assert_eq!(
+        left, expected,
+        "only the rows still within their retention, and pending ones, are left"
+    );
+}
+
 #[tokio::test]
 async fn find_newer_returns_the_newest_later_row_of_the_given_kinds() {
     let db = spawn_db().await;
