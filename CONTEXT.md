@@ -168,6 +168,15 @@ _Avoid_: search, find subscriber
 An attempt to Subscribe to a Newsletter with an Email Address whose Subscriber already has a Confirmed Subscription to that Newsletter. It is refused, never merged.
 _Avoid_: conflict, already exists
 
+### Delivery
+
+**Outbox Message**:
+An email the application owes someone, such as a Confirmation Request or an Invite. It is recorded in the same step as the change that made it owed, and delivered after. Every Outbox Message leaves the application.
+_Avoid_: event, job, task, notification
+
+**Delivered / Discarded / Dead**:
+An Outbox Message's end. Delivered means the email provider accepted it. Discarded means that by the time it was due, the rules said not to send it. Dead means it could not be delivered and will not be tried again.
+
 ### Access
 
 **Account**:

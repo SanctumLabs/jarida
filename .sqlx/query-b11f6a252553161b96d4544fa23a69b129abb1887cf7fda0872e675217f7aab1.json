@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE outbox_messages\n            SET claim_id = $1,\n                locked_until = now() + make_interval(secs => $2::float8 / 1000.0),\n                attempts = attempts + 1\n            WHERE id IN (\n                SELECT id FROM outbox_messages\n                WHERE status = 'pending'\n                  AND available_at <= now()\n                  AND (locked_until IS NULL OR locked_until <= now())\n                  AND kind = ANY($3)\n                ORDER BY priority, available_at\n                LIMIT $4\n                FOR UPDATE SKIP LOCKED\n            )\n            RETURNING id, seq, kind, subject_id, attempts, payload_version,\n                      payload::text AS \"payload!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "subject_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "subject_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "payload_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "payload_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "payload!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "b11f6a252553161b96d4544fa23a69b129abb1887cf7fda0872e675217f7aab1"
+}
