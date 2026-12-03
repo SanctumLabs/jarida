@@ -17,9 +17,55 @@ pub struct OutboxDatastore {
     client: PostgresClient,
 }
 
+/// The most rows [`OutboxDatastore::forget_finished`] deletes in one statement, so a large backlog
+/// is deleted in short statements rather than one long one.
+const FORGET_BATCH: i64 = 1000;
+
 impl OutboxDatastore {
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
+    }
+
+    /// Deletes the Delivered and Discarded messages finished more than `settled_for` ago, and the
+    /// Dead ones finished more than `dead_for` ago, by the database clock. Returns how many it
+    /// deleted. Pending messages are never deleted.
+    ///
+    /// This is housekeeping with no domain rule in it, so it is not on the port.
+    #[tracing::instrument(name = "Forget finished outbox messages", skip_all)]
+    pub async fn forget_finished(
+        &self,
+        settled_for: TimeDelta,
+        dead_for: TimeDelta,
+    ) -> Result<u64, anyhow::Error> {
+        let settled_secs = settled_for.num_seconds() as f64;
+        let dead_secs = dead_for.num_seconds() as f64;
+        let mut forgotten = 0;
+        loop {
+            let deleted = sqlx::query!(
+                r#"
+                DELETE FROM outbox_messages
+                WHERE id IN (
+                    SELECT id FROM outbox_messages
+                    WHERE (status IN ('delivered', 'discarded')
+                           AND completed_at < now() - make_interval(secs => $1::float8))
+                       OR (status = 'dead'
+                           AND completed_at < now() - make_interval(secs => $2::float8))
+                    LIMIT $3
+                )
+                "#,
+                settled_secs,
+                dead_secs,
+                FORGET_BATCH,
+            )
+            .execute(self.client.pool())
+            .await
+            .context("failed to delete finished outbox messages")?
+            .rows_affected();
+            forgotten += deleted;
+            if deleted < FORGET_BATCH as u64 {
+                return Ok(forgotten);
+            }
+        }
     }
 }
 

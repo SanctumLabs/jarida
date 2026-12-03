@@ -4,7 +4,8 @@ Status: approved 2026-12-02 (revised after review: email service contract, super
 
 Related issues:
 - SanctumLabs/jarida#10: the epic.
-- SanctumLabs/jarida#12: retention, re-drive and visibility. Out of scope here.
+- SanctumLabs/jarida#12: re-drive and visibility. Out of scope here.
+- Retention is in scope (*user decision*, 2026-12-03): payloads hold addresses, so finished rows are deleted once `outbox.settled_retention_days` (Delivered, Discarded) or `outbox.dead_retention_days` (Dead) passes. A background task on every instance deletes them hourly, at most 1,000 rows per statement. A Dead row can be re-driven only while it is kept.
 - SanctumLabs/jarida#13: Newsletter Issues through the outbox. Next.
 - The comment on SanctumLabs/jarida#11 asking for a restore-window reminder email. Out of scope here; this design leaves room for it.
 
@@ -35,7 +36,7 @@ The fix is a transactional outbox. A domain write that owes an email records it 
 - A message broker (Kafka, SQS, RabbitMQ). The outbox is the queue.
 - Internal, in-process events in the outbox. Every row is one email to one person outside the application.
 - LISTEN/NOTIFY wake-ups. Polling at 1 s is enough.
-- Retention, metrics, alerting and re-driving `dead` rows (SanctumLabs/jarida#12).
+- Metrics, alerting and re-driving `dead` rows (SanctumLabs/jarida#12).
 - Newsletter Issues, Posts and scheduling (SanctumLabs/jarida#13).
 - The restore-window reminder. It becomes one more kind later. `available_at` already lets a message be due in the future.
 - Changing how Confirmation Tokens are stored. They are already stored in plain text in `subscription_tokens`, and the payload carries them as before.
@@ -260,6 +261,8 @@ outbox:
   backoff_base_seconds: 10
   backoff_max_seconds: 3600
   provider_key_retention_hours: 24   # the email service's Idempotency-Key retention
+  settled_retention_days: 7          # Delivered and Discarded rows are deleted after this
+  dead_retention_days: 30            # Dead rows are kept longer, to look into or re-drive
   token_key: <no default in production; at least 32 bytes>   # APP_OUTBOX__TOKEN_KEY
 ```
 
