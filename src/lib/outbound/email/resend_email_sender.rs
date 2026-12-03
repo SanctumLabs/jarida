@@ -146,8 +146,9 @@ impl ResendEmailSender {
     /// body, the address or the token. The one thing read from a body is the `name` of a 409.
     ///
     /// Every `HttpError` variant: `Timeout`, `Connection`, `CircuitOpen` and `Decode` are retryable;
-    /// `Status` is retryable for 408, 429, 5xx and a 409 `concurrent_idempotent_requests`, and
-    /// rejected otherwise; `InvalidRequest` is rejected; `ResponseTooLarge` is a 2xx that the
+    /// `Status` is retryable for 408, 429, 5xx, a 409 `concurrent_idempotent_requests`, and 401
+    /// and 403 (a bad API key or an unverified sending domain: our fault, which an operator can
+    /// fix within the retry schedule), and rejected otherwise; `InvalidRequest` is rejected; `ResponseTooLarge` is a 2xx that the
     /// caller accepts before classifying (retryable here, should it ever arrive).
     fn classify(error: HttpError) -> SendError {
         match error {
@@ -172,6 +173,16 @@ impl ResendEmailSender {
                 },
                 408 | 429 | 500..=599 => {
                     SendError::Retryable(format!("Resend answered with status {status}"))
+                }
+                401 | 403 => {
+                    // Logged on its own, since every send fails the same way until it is fixed.
+                    tracing::error!(
+                        status,
+                        "Resend refused our credentials or sending domain; check the API key and domain"
+                    );
+                    SendError::Retryable(format!(
+                        "Resend refused our credentials or sending domain ({status})"
+                    ))
                 }
                 _ => SendError::Rejected(format!("Resend rejected the message ({status})")),
             },
@@ -802,6 +813,20 @@ mod tests {
         async fn a_408_is_retryable() {
             let (_server, result) = answering(408, SECRET_BODY).await;
             assert!(matches!(result, Err(SendError::Retryable(_))), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn a_401_or_403_is_retryable_so_a_fixed_key_still_delivers() {
+            for status in [401, 403] {
+                let (_server, result) = answering(status, SECRET_BODY).await;
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, SendError::Retryable(_)),
+                    "{status}: {error:?}"
+                );
+                assert!(error.to_string().contains(&status.to_string()), "{error}");
+                assert_text_is_clean(&error);
+            }
         }
 
         #[tokio::test]
