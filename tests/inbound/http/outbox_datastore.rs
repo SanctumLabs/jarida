@@ -380,6 +380,28 @@ async fn a_retry_stays_pending_and_is_due_after_the_delay() {
     );
 }
 
+/// A message whose lease ran out on its last attempt (its relay was killed mid-delivery) is
+/// claimed again with one attempt past the limit, which the service ends dead without sending.
+#[tokio::test]
+async fn an_expired_lease_on_the_last_attempt_is_claimed_past_the_limit() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET attempts = 10, claim_id = gen_random_uuid(), \
+         locked_until = now() - interval '1 second' WHERE id = $1",
+        id,
+    )
+    .await;
+
+    let claimed = store.claim_due(1, LEASE, &OutboxKind::ALL).await.unwrap();
+
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, id);
+    assert_eq!(claimed[0].attempts, 11);
+}
+
 #[tokio::test]
 async fn find_newer_returns_the_newest_later_row_of_the_given_kinds() {
     let db = spawn_db().await;
