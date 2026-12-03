@@ -137,6 +137,14 @@ async fn run_with_relay(
     }
 }
 
+/// How long one outbox delivery may run before it is aborted and retried: twice the send timeout,
+/// which leaves room for the handler's database reads beside its send. The lease check requires
+/// `lease >= 2 * batch_size * send_timeout`, so a whole batch of deliveries cut off at this deadline
+/// still ends inside its lease.
+fn delivery_deadline(send_timeout: Duration) -> Duration {
+    send_timeout * 2
+}
+
 /// How long the log provider's send is assumed to take, for sizing the outbox lease.
 const LOG_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -179,7 +187,7 @@ fn start_outbox_relay(
     }
     let service = OutboxService::new(
         OutboxDatastore::new(postgres),
-        PanicIsolated::new(NoDelivery),
+        PanicIsolated::new(NoDelivery, delivery_deadline(send_timeout)),
         schedule,
         outbox.batch_size,
         lease,

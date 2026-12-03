@@ -14,6 +14,9 @@ use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind};
 /// dead as "retries exhausted: handler panicked" once its attempts run out).
 pub const HANDLER_PANICKED: &str = "handler panicked";
 
+/// What a delivery that ran past its deadline reports; it is retried like a panic.
+pub const HANDLER_TIMED_OUT: &str = "handler timed out";
+
 /// Aborts the task it holds when dropped, so a tick never outlives the relay that started it.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -23,28 +26,45 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Runs each delivery in its own task, so a panic ends only that message's delivery: it is logged
-/// and reported as [`DeliveryResult::Retryable`] with [`HANDLER_PANICKED`], and the rest of the
-/// batch is delivered as usual. The domain stays free of tokio; the relay requires this wrapper.
+/// Runs each delivery in its own task with a deadline, so a panic or a hang ends only that
+/// message's delivery. A panic is logged and reported as [`DeliveryResult::Retryable`] with
+/// [`HANDLER_PANICKED`]; a delivery still running at the deadline is aborted and reported with
+/// [`HANDLER_TIMED_OUT`]. Either way the rest of the batch is delivered as usual. The deadline is
+/// what bounds a tick, so the lease check at startup holds whatever a handler awaits (its
+/// database reads as well as its send). The domain stays free of tokio; the relay requires this
+/// wrapper.
 #[derive(Debug, Clone)]
-pub struct PanicIsolated<H>(H);
+pub struct PanicIsolated<H> {
+    handler: H,
+    deadline: Duration,
+}
 
 impl<H: DeliveryHandlerPort> PanicIsolated<H> {
-    pub fn new(handler: H) -> Self {
-        Self(handler)
+    pub fn new(handler: H, deadline: Duration) -> Self {
+        Self { handler, deadline }
     }
 }
 
 impl<H: DeliveryHandlerPort> DeliveryHandlerPort for PanicIsolated<H> {
     fn kinds(&self) -> Vec<OutboxKind> {
-        self.0.kinds()
+        self.handler.kinds()
     }
 
     async fn deliver(&self, message: &ClaimedMessage) -> DeliveryResult {
-        let handler = self.0.clone();
+        let handler = self.handler.clone();
         let owned = message.clone();
         let mut delivery = AbortOnDrop(tokio::spawn(async move { handler.deliver(&owned).await }));
-        match (&mut delivery.0).await {
+        let Ok(joined) = tokio::time::timeout(self.deadline, &mut delivery.0).await else {
+            // Dropping `delivery` aborts the task, so the hung delivery stops here.
+            tracing::error!(
+                message_id = %message.id.as_uuid(),
+                kind = message.kind.as_str(),
+                deadline_ms = u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX),
+                "an outbox delivery ran past its deadline; it will be retried"
+            );
+            return DeliveryResult::Retryable(HANDLER_TIMED_OUT.to_string());
+        };
+        match joined {
             Ok(result) => result,
             Err(error) => {
                 // The panic's payload is not logged: it could quote a token or an address.
@@ -66,7 +86,13 @@ impl<H: DeliveryHandlerPort> DeliveryHandlerPort for PanicIsolated<H> {
 /// [`PanicIsolated`], so a panic in one delivery costs only that message one attempt; a panic
 /// elsewhere in the tick is logged and the loop carries on, as it does after a failed tick. A tick that claimed a full batch is
 /// followed at once by the next; any other waits `poll` or until `stop`. A stop during a tick
-/// lets that tick finish first.
+/// lets that tick finish first; the [`PanicIsolated`] deadline bounds it.
+///
+/// A claim counts an attempt on every message in the batch before any is delivered, so a message
+/// that crashes the process still runs out of attempts. The cost: when the process is killed
+/// mid-tick (a crash, or a stop that outlasts the orchestrator's grace period), the batch's unsent
+/// messages each lose one attempt without being tried, and wait out the lease before they are
+/// claimed again.
 pub async fn run_outbox_relay<D, H>(
     service: OutboxService<D, PanicIsolated<H>>,
     poll: Duration,
@@ -258,6 +284,7 @@ mod tests {
     }
 
     const POLL: Duration = Duration::from_secs(60);
+    const DEADLINE: Duration = Duration::from_secs(20);
 
     fn start(
         datastore: &FakeDatastore,
@@ -274,7 +301,7 @@ mod tests {
         .unwrap();
         let service = OutboxService::new(
             datastore.clone(),
-            PanicIsolated::new(handler.clone()),
+            PanicIsolated::new(handler.clone(), DEADLINE),
             schedule,
             batch_size,
             TimeDelta::seconds(120),
@@ -344,6 +371,43 @@ mod tests {
         );
         stop.send(true).unwrap();
         relay.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_past_its_deadline_is_aborted_and_retried() {
+        let datastore = FakeDatastore::answering(vec![Ok(2)]);
+        let handler = FakeHandler::new(Behaviour::Slow(DEADLINE * 10));
+        let (relay, stop) = start(&datastore, &handler, 5);
+
+        // Both deliveries hang; each is cut off at the deadline, so the tick ends after two.
+        tokio::time::sleep(DEADLINE * 2 + Duration::from_secs(1)).await;
+
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+        let completions = datastore.completions();
+        assert_eq!(
+            completions.len(),
+            2,
+            "the tick did not end at the deadlines"
+        );
+        for completion in &completions {
+            match completion {
+                Completion::RetryIn { error, .. } => assert_eq!(error, HANDLER_TIMED_OUT),
+                other => panic!("expected a timed-out delivery to be retried, got {other:?}"),
+            }
+        }
+
+        // Stop returns promptly, and the aborted deliveries never finish.
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("the relay did not stop")
+            .unwrap();
+        tokio::time::sleep(DEADLINE * 10).await;
+        assert_eq!(
+            handler.finished.load(Ordering::SeqCst),
+            0,
+            "a timed-out delivery ran on"
+        );
     }
 
     #[tokio::test(start_paused = true)]
