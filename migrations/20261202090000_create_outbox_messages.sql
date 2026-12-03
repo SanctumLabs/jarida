@@ -31,5 +31,7 @@ CREATE TABLE outbox_messages (
 
 CREATE INDEX outbox_messages_due_idx ON outbox_messages (priority, available_at) WHERE status = 'pending';
 CREATE INDEX outbox_messages_subject_id_idx ON outbox_messages (subject_id, kind, seq);
+-- Finished rows are deleted once their retention passes, because their payloads hold addresses.
+CREATE INDEX outbox_messages_finished_idx ON outbox_messages (completed_at) WHERE status <> 'pending';
 
-GRANT SELECT, INSERT, UPDATE ON outbox_messages TO jarida_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON outbox_messages TO jarida_app;
