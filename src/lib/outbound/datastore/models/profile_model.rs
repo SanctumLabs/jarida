@@ -76,8 +76,7 @@ impl TryFrom<ProfileRow> for PublisherProfile {
                 .with_context(context)?,
             re_review_pending: row.re_review_pending,
             review_requested_at: row.review_requested_at,
-            version: profile_version(row.version)
-                .with_context(context)?,
+            version: profile_version(row.version).with_context(context)?,
         })
     }
 }
@@ -85,4 +84,10 @@ impl TryFrom<ProfileRow> for PublisherProfile {
 /// A Profile's version as read from storage.
 pub fn profile_version(stored: i64) -> Result<u64, anyhow::Error> {
     u64::try_from(stored).with_context(|| format!("profile version {stored} is negative"))
+}
+
+/// A Profile's version as stored. The column is a `bigint` with a check that it is not
+/// negative.
+pub fn stored_version(version: u64) -> Result<i64, anyhow::Error> {
+    i64::try_from(version).with_context(|| format!("profile version {version} is too large"))
 }

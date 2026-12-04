@@ -22,7 +22,7 @@ use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_violation_of;
 use crate::outbound::datastore::audit;
 use crate::outbound::datastore::models::account_model::AccountRow;
-use crate::outbound::datastore::models::profile_model::{ProfileRow, profile_version};
+use crate::outbound::datastore::models::profile_model::{ProfileRow, profile_version, stored_version};
 use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -62,12 +62,6 @@ const ACCOUNTS_EMAIL_KEY: &str = "accounts_email_key";
 pub struct AccessDatastore {
     /// Reference to the database client used to communicate with the PostgreSQL database.
     client: PostgresClient,
-}
-
-/// A Profile's version as stored. The column is a `bigint` with a check that it is not
-/// negative.
-fn stored_version(version: u64) -> Result<i64, anyhow::Error> {
-    i64::try_from(version).with_context(|| format!("profile version {version} is too large"))
 }
 
 impl AccessDatastore {
@@ -573,27 +567,29 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), InsertOwnerError> {
-        // let result = self.client.execute_in_transaction(|tx| {
-        //     Box::pin(async move {
-        //         audit::record(tx, event).await?;
-        //         Self::insert_account(tx, account).await?;
+        // let result = self
+        //     .client
+        //     .execute_in_transaction(|tx| {
+        //         Box::pin(async move {
+        //             audit::record(tx, event).await?;
         //
-        //         Self::insert_account(tx, account).await.map_err(|e| {
-        //             if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
-        //                 tracing::debug!("an account with the email address already exists");
-        //                 InsertOwnerError::EmailTaken
-        //             } else {
-        //                 anyhow!(e)
-        //                     .context(format!(
-        //                         "failed to insert account {}",
-        //                         account.id().as_uuid()
-        //                     ))
-        //                     .into()
-        //             }
-        //         })?;
-        //         Self::save_password(tx, &account.id(), hash).await?;
+        //             Self::insert_account(tx, account).await.map_err(|e| {
+        //                 if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
+        //                     tracing::debug!("an account with the email address already exists");
+        //                     InsertOwnerError::EmailTaken
+        //                 } else {
+        //                     anyhow!(e)
+        //                         .context(format!(
+        //                             "failed to insert account {}",
+        //                             account.id().as_uuid()
+        //                         ))
+        //                         .into()
+        //                 }
+        //             })?;
+        //             Self::save_password(tx, &account.id(), hash).await?;
+        //         })
         //     })
-        // }).await?;
+        //     .await?;
 
         let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
