@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox_messages\n        SET status = $3, outcome_reason = $4, completed_at = now(),\n            claim_id = NULL, locked_until = NULL\n        WHERE id = $1 AND claim_id = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "13ae48b6855836b572925cdb4fab8b5b4f4087651f37710e88feba46308de69e"
+}

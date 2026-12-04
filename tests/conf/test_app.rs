@@ -22,6 +22,8 @@ const VERIFICATION_SUBJECT: &str = "Verify your email address for Jarida";
 const TOKEN_LEN: usize = 64;
 /// How long a test waits for an email the application hands to a detached task.
 const EMAIL_WAIT: Duration = Duration::from_secs(10);
+/// How long `settle_outbox` waits for the relay to deliver what is due.
+const OUTBOX_SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 /// Initialises the `tracing` stack once for the whole test binary. Logs go to stdout when
 /// `TEST_LOG` is set to anything but `false` or `0` (`make test.integration` sets it to `true`),
@@ -180,6 +182,36 @@ impl TestApp {
         }
     }
 
+    /// Waits until no `pending` outbox message is due, so every email the relay can send has
+    /// been settled one way or another. It waits on due rows of every kind, so a row of a kind
+    /// no handler claims never settles, and the call panics at the deadline.
+    /// Messages waiting for a retry are not due, and are not waited for.
+    ///
+    /// # Panics
+    ///
+    /// When a message is still due after [OUTBOX_SETTLE_WAIT].
+    #[allow(dead_code)] // Used once emails go through the outbox.
+    pub async fn settle_outbox(&self) {
+        let pool = self.test_db.pool();
+        let deadline = Instant::now() + OUTBOX_SETTLE_WAIT;
+        loop {
+            let due: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM outbox_messages WHERE status = 'pending' AND available_at <= now()",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to count the due outbox messages.");
+            if due == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{due} outbox messages were still due after {OUTBOX_SETTLE_WAIT:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     /// The Verification Token in the `count`th verification email sent to `email`, waiting for it
     /// to arrive. Verification Tokens are stored only as digests, so the emails are the one place
     /// a test can read them.
@@ -275,6 +307,8 @@ async fn spawn(with_storage: bool) -> TestApp {
             c.storage.secret_access_key = s3.secret_access_key.clone();
             c.storage.cdn_base_url = storage.public_base_url();
         }
+        // Poll fast, so tests that wait for the relay do not wait a second per hop.
+        c.outbox.poll_interval_milliseconds = 20;
         c.email.provider = EmailProvider::Resend;
         c.email.resend = Some(ResendSettings {
             base_url: email_server.uri(),

@@ -5,6 +5,7 @@ pub mod database_settings;
 pub mod email_settings;
 pub mod environment;
 pub mod newsletter_settings;
+pub mod outbox_settings;
 pub mod password_hashing_settings;
 pub mod publisher_settings;
 pub mod settings;
