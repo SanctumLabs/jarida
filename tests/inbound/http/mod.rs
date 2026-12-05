@@ -1,15 +1,2 @@
-mod access_datastore;
-mod admin_auth;
-mod audit_trail;
-mod database_roles;
 pub mod monitoring;
-mod newsletter_datastore;
-mod newsletter_images;
-mod newsletters;
-mod object_storage;
-mod outbox_datastore;
-mod publisher_datastore;
-mod publishers;
-mod subscription_datastore;
 mod subscriptions;
-mod unsubscribe;

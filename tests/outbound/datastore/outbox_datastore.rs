@@ -5,9 +5,10 @@ use crate::conf::test_db::{TestDb, spawn_db};
 use chrono::TimeDelta;
 use claims::{assert_matches, assert_ok};
 use jarida_lib::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
-use jarida_lib::domain::outbox::values::{
-    ClaimId, Completion, EncodedPayload, OutboxKind, OutboxMessageId,
-};
+use jarida_lib::domain::outbox::values::encoded_payload::EncodedPayload;
+use jarida_lib::domain::outbox::values::enums::Completion;
+use jarida_lib::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+use jarida_lib::domain::outbox::values::outbox_kind::OutboxKind;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::outbox_datastore::{OutboxDatastore, insert_outbox_message};
 use sqlx::Row;

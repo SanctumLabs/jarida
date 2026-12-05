@@ -8,7 +8,9 @@ use tokio::sync::watch;
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
 use crate::domain::outbox::service::OutboxService;
-use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::DeliveryResult;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// What a delivery that panicked reports, so its row is retried on the normal schedule (and ends
 /// dead as "retries exhausted: handler panicked" once its attempts run out).
@@ -143,10 +145,11 @@ mod tests {
     use super::*;
     use crate::domain::outbox::ports::outbox_datastore::CompleteError;
     use crate::domain::outbox::retry_schedule::RetrySchedule;
-    use crate::domain::outbox::values::{
-        ClaimId, ClaimedMessage, Completion, DeliveryResult, EncodedPayload, OutboxKind,
-        OutboxMessageId,
-    };
+    use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+    use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+    use crate::domain::outbox::values::enums::{Completion, DeliveryResult};
+    use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+    use crate::domain::outbox::values::outbox_kind::OutboxKind;
     use chrono::TimeDelta;
     use std::collections::VecDeque;
     use std::sync::Mutex;

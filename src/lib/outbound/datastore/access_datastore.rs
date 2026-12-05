@@ -22,7 +22,9 @@ use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_violation_of;
 use crate::outbound::datastore::audit;
 use crate::outbound::datastore::models::account_model::AccountRow;
-use crate::outbound::datastore::models::profile_model::{ProfileRow, profile_version, stored_version};
+use crate::outbound::datastore::models::profile_model::{
+    ProfileRow, profile_version, stored_version,
+};
 use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};

@@ -5,7 +5,9 @@ use chrono::TimeDelta;
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
 use crate::domain::outbox::retry_schedule::{RetrySchedule, random_jitter};
-use crate::domain::outbox::values::{ClaimedMessage, Completion, DeliveryResult, OutboxKind};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::{Completion, DeliveryResult};
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// PR 1's handler: it owns no kinds, so a relay built on it claims nothing.
 #[derive(Debug, Clone, Copy, Default)]
@@ -120,7 +122,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::domain::outbox::values::{ClaimId, EncodedPayload, OutboxMessageId};
+    use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+    use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 
     #[derive(Clone, Default)]
     struct FakeDatastore {

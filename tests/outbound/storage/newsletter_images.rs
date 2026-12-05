@@ -17,8 +17,7 @@ const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 fn adapter(
     storage: &crate::conf::test_storage::TestStorage,
-) -> ObjectStorageNewsletterImages<jarida_lib::infra::clients::object_storage::s3::S3ObjectStorage>
-{
+) -> ObjectStorageNewsletterImages<jarida_lib::infra::storage::s3::S3ObjectStorage> {
     ObjectStorageNewsletterImages::new(
         storage.client(),
         "https://cdn.test".to_string(),

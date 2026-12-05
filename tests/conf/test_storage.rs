@@ -1,5 +1,5 @@
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use jarida_lib::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
+use jarida_lib::infra::storage::s3::{S3Config, S3ObjectStorage};
 use secrecy::SecretString;
 use std::sync::Arc;
 use testcontainers_modules::minio::MinIO;

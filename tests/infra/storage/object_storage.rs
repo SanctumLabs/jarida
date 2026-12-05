@@ -2,7 +2,7 @@
 
 use crate::conf::test_storage::{BUCKET, spawn_storage};
 use claims::{assert_none, assert_ok, assert_some};
-use jarida_lib::infra::clients::object_storage::client::ObjectStorage;
+use jarida_lib::infra::storage::client::ObjectStorage;
 use std::time::Duration;
 
 const EXPIRY: Duration = Duration::from_secs(300);

@@ -1,5 +1,5 @@
-use crate::infra::clients::object_storage::client::{ObjectMeta, ObjectStorage, PresignedRequest};
-use crate::infra::clients::object_storage::error::ObjectStorageError;
+use crate::infra::storage::client::{ObjectMeta, ObjectStorage, PresignedRequest};
+use crate::infra::storage::error::ObjectStorageError;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
 };

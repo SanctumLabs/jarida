@@ -1,4 +1,4 @@
-use crate::infra::clients::object_storage::error::ObjectStorageError;
+use crate::infra::storage::error::ObjectStorageError;
 use std::future::Future;
 use std::time::Duration;
 
