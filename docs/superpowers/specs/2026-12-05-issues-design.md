@@ -38,7 +38,9 @@ Issue {
 ```
 
 Rules:
-- **Who may write and Send**: anyone who may manage the Newsletter (its owning Publisher, an Admin, an Owner). A Publisher may Send only while they may Publish (Review Status verified), the same gate as Publish, for the same reason: it is what stops an unreviewed account mailing people. *Open: whether staff may Send on a Publisher's Newsletter at all (Q4).*
+- **Who may write and Cancel**: anyone who may manage the Newsletter (its owning Account, an Admin, an Owner).
+- **Who may Send** (*user decision*, 2026-12-05): only the Newsletter's owning Account. Staff may write and Cancel Issues on a Publisher's Newsletter but never Send them; the Publisher keeps that capability. A Publisher may Send only while they may Publish (Review Status verified), the same gate as Publish, because it is what stops an unreviewed account mailing people. A staff-owned Newsletter is Sent by its owning staff Account.
+- **Postal Address** (*user decision*, 2026-12-05): a new required field on the Publisher Profile, printed in every Issue Email's footer. Existing Profiles have none, so Send is refused ("add a Postal Address to your Publisher Profile") until it is set; it is also required to request review from now on. Changing it does not start a Re-review (only Legal Name and Organisation do). A staff-owned Newsletter has no Publisher Profile, so it uses `issues.platform_postal_address` (my call).
 - **Send** requires the Issue to be Draft and the Newsletter to be Published. A Newsletter with no Confirmed Subscriptions can still Send; the Issue goes straight to Sent with an Audience of 0.
 - **Edits and deletes** only in Draft. Once Sending, the content is immutable, so every recipient gets the same email and the relay can cache it.
 - **Cancel** is allowed while Sending, by anyone who may manage the Newsletter. It cannot recall what was already Delivered.
@@ -97,7 +99,9 @@ The relay already claims by kind. Run two loops in each instance:
 
 - The startup lease check becomes `lease ≥ 2 × ceil(batch / concurrency) × send_timeout` per lane.
 - The bulk handler loads the claimed batch's Subscriptions and Subscribers in **one query**, and caches each Issue's rendition and Newsletter Status for `bulk.state_ttl_seconds` (default 30). The cache TTL is the kill switch's latency.
-- At 16 concurrent sends of ~200 ms, one instance delivers ~80 a second: 100 000 in ~21 minutes, 1M in ~3.5 hours, divided by the instance count until the email service's rate limit governs. A batch endpoint (100 a call) would cut HTTP calls a hundredfold. **Whether to build against one depends on Q2.**
+- **Batch sends** (*user decision*: the email service will support them): the bulk lane builds the claimed batch's emails and hands them to the email service in one call (`IssueMailerPort::send_batch`), each message with its own `Idempotency-Key` (its row id). The service answers per message, and each row is completed with its own outcome, so one rejected address never fails the batch. A whole-call failure (timeout, 5xx, 429) is a retry of every message in it, which per-message keys make safe. Until the batch endpoint exists, the port's adapter falls back to concurrent single sends (16 in flight), so nothing waits on the email service.
+- Throughput: single sends at 16 concurrent ~200 ms calls give ~80 a second per instance (100 000 in ~21 minutes); batches of 100 per call cut HTTP calls a hundredfold, and the email service's rate limit then governs.
+- **Scale is unknown** (*user*, 2026-12-05), so the design is sized to degrade rather than to a number: fan-out cost is constant per chunk whatever the list size; the bulk lane's batch size and concurrency are configuration; an instance with `outbox.bulk.enabled: false` takes no bulk work; and a small list pays only for one extra worker tick. Nothing here has a cliff below ~5M Subscribers per Newsletter, where partitioning the outbox becomes worth doing.
 
 ### Throttling must not burn attempts
 
@@ -109,14 +113,16 @@ On top of the outbox design's contract, the owned email service must:
 - pass caller-supplied headers through: `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`;
 - answer rate limiting with 429 and `Retry-After`;
 - send bulk and transactional mail from separate streams (subdomain or IP pool), so a blast's spam complaints never sink Confirmation Requests (recommended, the service's concern);
-- optionally, a batch endpoint with a per-message idempotency key.
+- a batch endpoint with a per-message idempotency key and a per-message result (*user*: it will).
+
+*Still to confirm with the user*: 429 with `Retry-After`, and header pass-through. Header pass-through is not optional: without `List-Unsubscribe` Gmail, Yahoo and Outlook will throttle or junk bulk mail.
 
 ## Unsubscribe in every Issue Email
 
 - **Body**: a visible link to the frontend's unsubscribe page carrying the Unsubscribe Token. The page POSTs; a GET never unsubscribes, so link scanners can't (the same reason as #33).
 - **Headers**: `List-Unsubscribe: <https://<api>/api/v1/subscriptions/unsubscribe/one-click?token=...>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`.
 - **New endpoint** `POST /api/v1/subscriptions/unsubscribe/one-click?token=...` accepting `application/x-www-form-urlencoded` `List-Unsubscribe=One-Click`, calling the existing Unsubscribe. Always 200 for a well-formed request, so mailbox providers don't retry. It is the same Unsubscribe as today; only the transport differs.
-- **Footer**: the Newsletter Name, why the reader gets it, and a postal address. *Open: whose address (Q3).* CAN-SPAM requires one; the Publisher Profile has none.
+- **Footer**: the Newsletter Name, why the reader gets it, and the owning Publisher's Postal Address (CAN-SPAM requires one). The Postal Address is read at send time with the rest of the cached Newsletter state.
 
 ## Outbox volume
 
@@ -166,7 +172,7 @@ Scheduled Sends (`available_at` already allows it later), a public web archive o
 
 ## Rollout (stacked PRs, each building and keeping email flowing)
 
-1. **Issues without sending**: entity, `issues` table, Markdown renderer adapter, CRUD in both APIs, CONTEXT.md terms.
+1. **Issues without sending**: entity, `issues` table, Markdown renderer adapter, CRUD in both APIs, the Publisher Profile's Postal Address, CONTEXT.md terms.
 2. **Audience and one-click unsubscribe**: `confirmed_at`, the keyset index, the one-click endpoint, the email sender's header support.
 3. **Send**: Send and Cancel, the fan-out worker, `newsletter_issue` kind and `dedupe_key`, delivery rule, bulk lane.
 4. **Throttling**: `SendError::Throttled`, attempt refund, lane pause; bulk retention.
@@ -182,6 +188,6 @@ PR 3 must not merge without PR 2.
 ## Open questions for the user
 
 - ~~Q1~~ Decided 2026-12-05: Issue, with the verb Send.
-- **Q2** The largest list you expect in year one, and whether your email service has (or will have) a batch endpoint, 429 with `Retry-After`, and header pass-through. Under ~50 000 the single-transaction fan-out would do and this design is over-built.
-- **Q3** Whose postal address goes in the footer: the platform's, or a new required field on the Publisher Profile?
-- **Q4** May staff Send an Issue on a Publisher's Newsletter, or only write and Cancel?
+- ~~Q2~~ Scale unknown; the email service will support batch sends. Still open: 429 with `Retry-After`, and header pass-through.
+- ~~Q3~~ Postal Address is a required Publisher Profile field.
+- ~~Q4~~ Staff write and Cancel only; the owning Account Sends.
