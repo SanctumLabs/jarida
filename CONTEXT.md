@@ -141,7 +141,7 @@ To prove ownership of the Email Address by presenting the Confirmation Token, mo
 _Avoid_: verify, activate, validate
 
 **Unsubscribe Token**:
-The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, and it can be rebuilt at any time. It will reach Subscribers in the link of every email once Newsletter Issues are sent (SanctumLabs/jarida#13); no email carries it today. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
+The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, and it can be rebuilt at any time. It reaches Subscribers in the link and the `List-Unsubscribe` header of every Issue Email, once Issues are Sent (SanctumLabs/jarida#13); no email carries it today. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
 _Avoid_: unsubscribe link (the link only carries the token), opt-out code
 
 **Unknown Token**:
@@ -167,6 +167,28 @@ _Avoid_: search, find subscriber
 **Duplicate Subscription**:
 An attempt to Subscribe to a Newsletter with an Email Address whose Subscriber already has a Confirmed Subscription to that Newsletter. It is refused, never merged.
 _Avoid_: conflict, already exists
+
+### Issues
+
+**Issue**:
+One piece of writing a Newsletter sends to its Subscribers. It has a Subject (1 to 200 characters, no line breaks or other control characters, because it is an email subject) and a Body written in Markdown. Anyone who may manage the Newsletter may write one, while the Newsletter is not Deleted.
+_Avoid_: post, edition, email, campaign, broadcast
+
+**Issue Status**:
+Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
+_Avoid_: published, scheduled, archived
+
+**Send**:
+To make an Issue go to its Newsletter's Subscribers. Only the Newsletter's owning Account may Send, and a Publisher only while they may Publish; an Admin may write and Cancel a Publisher's Issues but never Send them. Not "Publish", which means making a Newsletter Published.
+_Avoid_: publish, release, blast
+
+**Audience**:
+The Subscriptions an Issue is owed to: those to its Newsletter that were Confirmed at or before the moment of Send. It is fixed at Send.
+_Avoid_: recipients, list, segment
+
+**Issue Email**:
+The Outbox Message that owes one Issue to one Subscription. It carries that Subscription's Unsubscribe Token, and its owning Publisher's Postal Address in the footer.
+_Avoid_: newsletter email, blast email
 
 ### Delivery
 
@@ -208,7 +230,7 @@ The Account that created a Newsletter and may manage it. Not the Owner role: in 
 _Avoid_: author, creator
 
 **Publisher Profile**:
-What a Publisher tells the Admins about themselves: a Display Name (required, shown publicly beside their Newsletters later), a Legal Name and a Description (both required for review), and optionally an Organisation, a Website and a Country. One per Publisher Account. It carries the Review Status.
+What a Publisher tells the Admins about themselves: a Display Name (required, shown publicly beside their Newsletters later), a Legal Name, a Description and a Postal Address (all required for review), and optionally an Organisation, a Website and a Country. One per Publisher Account. It carries the Review Status.
 _Avoid_: publisher account, publisher details, bio
 
 **Review Status**:
@@ -226,6 +248,10 @@ _Avoid_: new publisher, unverified publisher (Unverified is an Account Status)
 How many Newsletters that are not Permanently Deleted an Unreviewed Publisher may own: Drafts, Published, Unpublished, and Deleted ones still within their Restore Window. Creating one more is refused until an Admin reviews them. It is configurable; the default is 3.
 _Avoid_: quota, newsletter limit
 _Avoid_: approval status, verification status (Verification is about the Email Address)
+
+**Postal Address**:
+Where a Publisher can be reached by post, printed in the footer of every Issue Email they Send, as anti-spam law (CAN-SPAM) requires. Free text up to 300 characters, line breaks allowed. Required to request review and to Send; changing it never starts a Re-review.
+_Avoid_: address (on its own), mailing address
 
 **Re-review**:
 A second review of a Verified Profile that changed its Legal Name or Organisation. Other changes never start one. While Suspended, such a change is remembered and reinstating goes to awaiting_re_review.
