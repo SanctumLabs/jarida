@@ -58,9 +58,9 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - MUST return [SaveIssueError::StandingChanged] as described on the trait.
-    /// - MUST return [SaveIssueError::Changed] unless the stored Issue still has `read`'s
-    ///   status, Subject and Body, atomically with writing. Two edits from the same read cannot
-    ///   both land, so neither silently reverts the other; the loser reads again.
+    /// - MUST return [SaveIssueError::Changed] unless the stored Issue is still at `read`'s
+    ///   [version](Issue::version), atomically with writing. Two writes from the same read
+    ///   cannot both land.
     fn update(
         &self,
         issue: &Issue,

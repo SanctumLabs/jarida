@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,\n                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text\n            FROM issues WHERE id = $1 AND newsletter_id = $2",
+  "query": "SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,\n                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version\n            FROM issues WHERE id = $1 AND newsletter_id = $2",
   "describe": {
     "columns": [
       {
@@ -145,6 +145,17 @@
             "name": "rendered_text"
           }
         }
+      },
+      {
+        "ordinal": 13,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "issues",
+            "name": "version"
+          }
+        }
       }
     ],
     "parameters": {
@@ -166,8 +177,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "63d9ac5f013a60103c8add7384bdb88034453f0c34baf96b6d7bbc50c0ebb63e"
+  "hash": "c73348e9fddb9d0da3e8b9c73c9daf56732b5fde8e60a17dcd6ad380fe839c66"
 }

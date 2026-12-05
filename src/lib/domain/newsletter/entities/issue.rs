@@ -12,6 +12,7 @@ use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_subject::IssueSubject;
+use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::rendition::Rendition;
 use thiserror::Error;
 
@@ -31,6 +32,8 @@ pub struct Issue {
     rendition: Option<Rendition>,
     /// How many Issue Emails have been recorded for it so far.
     audience_count: u64,
+    /// Moves to the next version with every change below that changes anything.
+    version: IssueVersion,
 }
 
 /// The Issue's status does not allow what was asked.
@@ -64,6 +67,7 @@ impl Issue {
             cancelled: None,
             rendition: None,
             audience_count: 0,
+            version: IssueVersion::FIRST,
         }
     }
 
@@ -80,6 +84,7 @@ impl Issue {
         cancelled: Option<Stamp>,
         rendition: Option<Rendition>,
         audience_count: u64,
+        version: IssueVersion,
     ) -> Self {
         Self {
             id,
@@ -92,6 +97,7 @@ impl Issue {
             cancelled,
             rendition,
             audience_count,
+            version,
         }
     }
 
@@ -110,6 +116,9 @@ impl Issue {
         {
             self.body = body;
             changed.push("body");
+        }
+        if !changed.is_empty() {
+            self.version = self.version.next();
         }
         Ok(changed)
     }
@@ -130,6 +139,7 @@ impl Issue {
         self.status = IssueStatus::Sending;
         self.rendition = Some(rendition);
         self.sent = Some(sent);
+        self.version = self.version.next();
         Ok(())
     }
 
@@ -138,6 +148,7 @@ impl Issue {
         self.require(IssueStatus::Sending)?;
         self.status = IssueStatus::Cancelled;
         self.cancelled = Some(cancelled);
+        self.version = self.version.next();
         Ok(())
     }
 
@@ -145,6 +156,7 @@ impl Issue {
     pub fn finish_sending(&mut self) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Sending)?;
         self.status = IssueStatus::Sent;
+        self.version = self.version.next();
         Ok(())
     }
 
@@ -190,6 +202,10 @@ impl Issue {
 
     pub fn rendition(&self) -> Option<&Rendition> {
         self.rendition.as_ref()
+    }
+
+    pub fn version(&self) -> IssueVersion {
+        self.version
     }
 
     pub fn audience_count(&self) -> u64 {

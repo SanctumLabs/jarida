@@ -5,6 +5,7 @@ use crate::domain::newsletter::ports::dto::issue::{
     CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
 };
 use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::newsletter::values::issue_version::IssueVersion;
 
 /// Writing a Newsletter's Issues, as consumed by inbound adapters.
 ///
@@ -20,12 +21,15 @@ pub trait IssueServicePort: Send + Sync + Clone + 'static {
         req: CreateIssue,
     ) -> impl Future<Output = Result<Issue, CreateIssueError>> + Send;
 
-    /// Changes a Draft's subject or body. A request that changes nothing writes nothing.
+    /// Changes a Draft's subject or body, only if it is still at `expected`, the version the
+    /// caller read; otherwise [EditIssueError::Stale]. A request that changes nothing writes
+    /// nothing.
     fn edit(
         &self,
         caller: &AuthenticatedAccount,
         newsletter_id: &NewsletterId,
         id: &IssueId,
+        expected: IssueVersion,
         changes: IssueChanges,
     ) -> impl Future<Output = Result<Issue, EditIssueError>> + Send;
 

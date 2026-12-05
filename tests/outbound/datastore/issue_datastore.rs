@@ -206,7 +206,7 @@ async fn an_issue_reads_back_whole_in_every_status() {
 }
 
 #[tokio::test]
-async fn an_update_from_a_stale_status_is_refused_and_stores_nothing() {
+async fn an_update_from_a_stale_version_is_refused_and_stores_nothing() {
     let f = fixture().await;
     let mut issue = draft(&f, "First", Utc::now());
     insert(&f, &issue).await;

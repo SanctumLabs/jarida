@@ -9,6 +9,7 @@ pub mod image_size;
 pub mod issue_body;
 pub mod issue_status;
 pub mod issue_subject;
+pub mod issue_version;
 pub mod newsletter_name;
 pub mod newsletter_status;
 pub mod object_key;

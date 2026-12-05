@@ -509,6 +509,7 @@ impl IssueServicePort for UnusedIssueService {
         _caller: &AuthenticatedAccount,
         _newsletter_id: &NewsletterId,
         _id: &IssueId,
+        _expected: crate::domain::newsletter::values::issue_version::IssueVersion,
         _changes: IssueChanges,
     ) -> Result<Issue, EditIssueError> {
         unimplemented!()

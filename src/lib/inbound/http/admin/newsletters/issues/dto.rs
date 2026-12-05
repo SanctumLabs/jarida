@@ -3,6 +3,7 @@ use crate::domain::newsletter::ports::dto::issue::CreateIssue;
 use crate::domain::newsletter::ports::dto::newsletter::{Page, PageError};
 use crate::domain::newsletter::values::issue_body::{IssueBody, IssueBodyError};
 use crate::domain::newsletter::values::issue_subject::{IssueSubject, IssueSubjectError};
+use crate::domain::newsletter::values::issue_version::{IssueVersion, IssueVersionError};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,6 +20,9 @@ pub enum ParseIssueHttpRequestError {
 
     #[error(transparent)]
     Page(#[from] PageError),
+
+    #[error(transparent)]
+    Version(#[from] IssueVersionError),
 }
 
 /// The body of an Issue to write: `{"subject": "...", "body": "<Markdown>"}`.
@@ -37,19 +41,27 @@ impl CreateIssueRequestDto {
     }
 }
 
-/// An edit to a Draft. A field left out is kept; neither can be cleared.
+/// An edit to a Draft: `{"version": n, "subject": ..., "body": ...}`. `version` is required: it
+/// is the version the client read, and the edit is refused with a `409` if the Issue has changed
+/// since. A field left out is kept; neither can be cleared.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UpdateIssueRequestDto {
+    version: u64,
     subject: Option<String>,
     body: Option<String>,
 }
 
 impl UpdateIssueRequestDto {
-    pub fn try_into_domain(&self) -> Result<IssueChanges, ParseIssueHttpRequestError> {
-        Ok(IssueChanges {
-            subject: self.subject.as_deref().map(IssueSubject::new).transpose()?,
-            body: self.body.as_deref().map(IssueBody::new).transpose()?,
-        })
+    pub fn try_into_domain(
+        &self,
+    ) -> Result<(IssueVersion, IssueChanges), ParseIssueHttpRequestError> {
+        Ok((
+            IssueVersion::new(self.version)?,
+            IssueChanges {
+                subject: self.subject.as_deref().map(IssueSubject::new).transpose()?,
+                body: self.body.as_deref().map(IssueBody::new).transpose()?,
+            },
+        ))
     }
 }
 
@@ -85,6 +97,8 @@ pub struct IssueResponseDto {
     sent_by: Option<String>,
     cancelled_at: Option<DateTime<Utc>>,
     audience_count: u64,
+    /// Name it in an edit: the edit is refused if the Issue has changed since.
+    version: u64,
 }
 
 impl From<&Issue> for IssueResponseDto {
@@ -101,6 +115,7 @@ impl From<&Issue> for IssueResponseDto {
             sent_by: issue.sent().map(|s| s.by.as_uuid().to_string()),
             cancelled_at: issue.cancelled().map(|s| s.at),
             audience_count: issue.audience_count(),
+            version: issue.version().get(),
         }
     }
 }
@@ -132,11 +147,24 @@ mod tests {
     }
 
     #[test]
+    fn an_update_must_name_the_version_it_read() {
+        assert!(serde_json::from_str::<UpdateIssueRequestDto>(r#"{"body": "New"}"#).is_err());
+        assert!(
+            serde_json::from_str::<UpdateIssueRequestDto>(r#"{"version": 0, "body": "New"}"#)
+                .unwrap()
+                .try_into_domain()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn an_update_keeps_what_it_leaves_out() {
-        let changes = serde_json::from_str::<UpdateIssueRequestDto>(r#"{"body": "New"}"#)
-            .unwrap()
-            .try_into_domain()
-            .unwrap();
+        let (version, changes) =
+            serde_json::from_str::<UpdateIssueRequestDto>(r#"{"version": 3, "body": "New"}"#)
+                .unwrap()
+                .try_into_domain()
+                .unwrap();
+        assert_eq!(version.get(), 3);
         assert!(changes.subject.is_none());
         assert_eq!(changes.body.unwrap().as_ref(), "New");
     }

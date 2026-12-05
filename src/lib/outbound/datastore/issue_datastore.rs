@@ -18,6 +18,11 @@ use crate::outbound::datastore::audit;
 use crate::outbound::datastore::models::issue_model::IssueRow;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 
+/// An Issue's version as stored.
+fn version(issue: &Issue) -> Result<i64, anyhow::Error> {
+    i64::try_from(issue.version().get()).context("an issue version exceeds bigint")
+}
+
 #[derive(Debug, Clone)]
 pub struct IssueDatastore {
     client: PostgresClient,
@@ -94,8 +99,9 @@ impl IssueDatastorePort for IssueDatastore {
             .begin(issue.newsletter_id(), owner, expected_standing, event)
             .await?;
         sqlx::query!(
-            r#"INSERT INTO issues (id, newsletter_id, subject, body, status, created_at, created_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+            r#"INSERT INTO issues
+                (id, newsletter_id, subject, body, status, created_at, created_by, version)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
             issue.id().as_uuid(),
             issue.newsletter_id().as_uuid(),
             issue.subject().as_ref(),
@@ -103,6 +109,7 @@ impl IssueDatastorePort for IssueDatastore {
             issue.status().as_str(),
             issue.created().at,
             issue.created().by.as_uuid(),
+            version(issue)?,
         )
         .execute(&mut *tx)
         .await
@@ -131,10 +138,10 @@ impl IssueDatastorePort for IssueDatastore {
             r#"UPDATE issues SET
                 subject = $3, body = $4, status = $5, sent_at = $6, sent_by = $7,
                 cancelled_at = $8, cancelled_by = $9, rendered_html = $10, rendered_text = $11,
-                updated_at = now()
-            WHERE id = $1 AND status = $2 AND subject = $12 AND body = $13"#,
+                version = $12, updated_at = now()
+            WHERE id = $1 AND version = $2"#,
             issue.id().as_uuid(),
-            read.status().as_str(),
+            version(read)?,
             issue.subject().as_ref(),
             issue.body().as_ref(),
             issue.status().as_str(),
@@ -144,8 +151,7 @@ impl IssueDatastorePort for IssueDatastore {
             issue.cancelled().map(|s| s.by.as_uuid()),
             rendition.map(|r| r.html()),
             rendition.map(|r| r.text()),
-            read.subject().as_ref(),
-            read.body().as_ref(),
+            version(issue)?,
         )
         .execute(&mut *tx)
         .await
@@ -206,7 +212,7 @@ impl IssueDatastorePort for IssueDatastore {
         sqlx::query_as!(
             IssueRow,
             r#"SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,
-                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text
+                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version
             FROM issues WHERE id = $1 AND newsletter_id = $2"#,
             id.as_uuid(),
             newsletter_id.as_uuid(),
@@ -232,7 +238,7 @@ impl IssueDatastorePort for IssueDatastore {
         sqlx::query_as!(
             IssueRow,
             r#"SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,
-                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text
+                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version
             FROM issues WHERE newsletter_id = $1
             ORDER BY created_at DESC, id DESC
             LIMIT $2 OFFSET $3"#,

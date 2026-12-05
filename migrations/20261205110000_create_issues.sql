@@ -11,6 +11,9 @@ CREATE TABLE issues (
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL REFERENCES accounts (id),
     updated_at timestamptz NOT NULL DEFAULT now(),
+    -- 1 when written; every stored change makes the next. A write names the version it read, so
+    -- a change the writer did not see is never overwritten.
+    version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
     -- The moment of Send, which decides the Audience, and who Sent it. Set from Sending on.
     sent_at timestamptz NULL,
     sent_by uuid NULL REFERENCES accounts (id),

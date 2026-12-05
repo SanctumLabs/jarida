@@ -4,6 +4,7 @@ use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_subject::IssueSubject;
+use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::rendition::Rendition;
 use crate::domain::shared::ids::AccountId;
 use crate::outbound::datastore::models::newsletter_model::stamp;
@@ -26,6 +27,7 @@ pub struct IssueRow {
     pub cancelled_by: Option<Uuid>,
     pub rendered_html: Option<String>,
     pub rendered_text: Option<String>,
+    pub version: i64,
 }
 
 impl TryFrom<IssueRow> for Issue {
@@ -56,6 +58,11 @@ impl TryFrom<IssueRow> for Issue {
             rendition,
             // The fan-out keeps its count in its own table, which arrives with Send.
             0,
+            u64::try_from(row.version)
+                .ok()
+                .and_then(|v| IssueVersion::new(v).ok())
+                .ok_or_else(|| anyhow!("version {} is not a version", row.version))
+                .with_context(context)?,
         ))
     }
 }

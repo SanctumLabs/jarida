@@ -18,6 +18,7 @@ use crate::domain::newsletter::ports::dto::issue::{
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
 use crate::domain::newsletter::ports::issue_service::IssueServicePort;
+use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use anyhow::anyhow;
 use chrono::Utc;
@@ -144,6 +145,7 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
         caller: &AuthenticatedAccount,
         newsletter_id: &NewsletterId,
         id: &IssueId,
+        expected: IssueVersion,
         changes: IssueChanges,
     ) -> Result<Issue, EditIssueError> {
         for _ in 0..ATTEMPTS {
@@ -152,6 +154,14 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
             let changed = issue
                 .edit(changes.clone())
                 .map_err(|e| EditIssueError::NotDraft(e.0))?;
+            // Checked after the status, so an Issue Sent meanwhile says so. Checked before
+            // "nothing changed", so a stale caller always learns it is stale.
+            if read.version() != expected {
+                return Err(EditIssueError::Stale {
+                    expected: expected.get(),
+                    current: read.version().get(),
+                });
+            }
             if changed.is_empty() {
                 return Ok(issue);
             }
@@ -173,8 +183,8 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
                 Err(SaveIssueError::NewsletterDeleted) => {
                     return Err(EditIssueError::NewsletterDeleted);
                 }
-                // Read again: it may have been sent, or edited by someone else, whose change this
-                // edit's own fields are then applied on top of.
+                // Read again: it was Sent, or changed by someone else, which the next read
+                // reports as NotDraft or Stale.
                 Err(SaveIssueError::Changed) => {}
                 Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
             }
@@ -348,7 +358,7 @@ mod tests {
             let stored = state
                 .issues
                 .iter_mut()
-                .find(|i| **i == *read)
+                .find(|i| i.id() == read.id() && i.version() == read.version())
                 .ok_or(SaveIssueError::Changed)?;
             *stored = issue.clone();
             state.events.push(event.clone());
@@ -509,7 +519,13 @@ mod tests {
             .await
             .unwrap();
         f.service
-            .edit(&staff, &newsletter, issue.id(), new_subject("Edited"))
+            .edit(
+                &staff,
+                &newsletter,
+                issue.id(),
+                issue.version(),
+                new_subject("Edited"),
+            )
             .await
             .unwrap();
 
@@ -544,7 +560,13 @@ mod tests {
         );
         assert_matches!(
             f.service
-                .edit(&other, &newsletter, issue.id(), new_subject("x"))
+                .edit(
+                    &other,
+                    &newsletter,
+                    issue.id(),
+                    issue.version(),
+                    new_subject("x")
+                )
                 .await,
             Err(EditIssueError::NotFound)
         );
@@ -579,7 +601,13 @@ mod tests {
         );
         assert_matches!(
             f.service
-                .edit(&suspended, &newsletter, issue.id(), new_subject("x"))
+                .edit(
+                    &suspended,
+                    &newsletter,
+                    issue.id(),
+                    issue.version(),
+                    new_subject("x")
+                )
                 .await,
             Err(EditIssueError::Forbidden)
         );
@@ -629,7 +657,13 @@ mod tests {
         );
         assert_matches!(
             f.service
-                .edit(&me, &newsletter, issue.id(), new_subject("x"))
+                .edit(
+                    &me,
+                    &newsletter,
+                    issue.id(),
+                    issue.version(),
+                    new_subject("x")
+                )
                 .await,
             Err(EditIssueError::NewsletterDeleted)
         );
@@ -649,12 +683,24 @@ mod tests {
 
         let edited = f
             .service
-            .edit(&me, &newsletter, issue.id(), new_subject("Edited"))
+            .edit(
+                &me,
+                &newsletter,
+                issue.id(),
+                issue.version(),
+                new_subject("Edited"),
+            )
             .await
             .unwrap();
         let unchanged = f
             .service
-            .edit(&me, &newsletter, issue.id(), new_subject("Edited"))
+            .edit(
+                &me,
+                &newsletter,
+                issue.id(),
+                edited.version(),
+                new_subject("Edited"),
+            )
             .await
             .unwrap();
 
@@ -671,10 +717,11 @@ mod tests {
         );
     }
 
-    /// Two editors read the same Draft and change different fields. The one whose write lands
-    /// second is refused, reads again, and applies only its own change, so both changes stay.
+    /// Two editors read the same Draft. The one whose write lands second is refused as Stale,
+    /// writes nothing, and the first editor's change stays: a stale full-body save never
+    /// overwrites a change its sender did not see.
     #[tokio::test]
-    async fn a_concurrent_edit_is_not_reverted() {
+    async fn a_concurrent_edit_is_refused_as_stale() {
         let f = fixture();
         let me = publisher(ReviewStatus::Verified);
         let newsletter = newsletter_of(&f, &me);
@@ -688,15 +735,72 @@ mod tests {
             body: Some(IssueBody::new("Their body").unwrap()),
         });
 
-        let edited = f
+        let result = f
             .service
-            .edit(&me, &newsletter, issue.id(), new_subject("My subject"))
+            .edit(
+                &me,
+                &newsletter,
+                issue.id(),
+                issue.version(),
+                IssueChanges {
+                    subject: Some(IssueSubject::new("My subject").unwrap()),
+                    body: Some(issue.body().clone()),
+                },
+            )
+            .await;
+
+        assert_matches!(
+            result,
+            Err(EditIssueError::Stale {
+                expected: 1,
+                current: 2
+            })
+        );
+        let stored = f.store.issues();
+        assert_eq!(stored[0].body().as_ref(), "Their body");
+        assert_eq!(stored[0].subject().as_ref(), "First");
+    }
+
+    /// A caller that read an older version is refused even when its change would be a no-op.
+    #[tokio::test]
+    async fn an_edit_naming_an_old_version_is_refused() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = newsletter_of(&f, &me);
+        let issue = f
+            .service
+            .create(&me, &newsletter, request("First"))
             .await
             .unwrap();
+        let edited = f
+            .service
+            .edit(
+                &me,
+                &newsletter,
+                issue.id(),
+                issue.version(),
+                new_subject("Second"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.version().get(), 2);
 
-        assert_eq!(edited.subject().as_ref(), "My subject");
-        assert_eq!(edited.body().as_ref(), "Their body");
-        assert_eq!(f.store.issues(), vec![edited]);
+        assert_matches!(
+            f.service
+                .edit(
+                    &me,
+                    &newsletter,
+                    issue.id(),
+                    issue.version(),
+                    new_subject("Second")
+                )
+                .await,
+            Err(EditIssueError::Stale {
+                expected: 1,
+                current: 2
+            })
+        );
+        assert_eq!(f.store.actions().len(), 2);
     }
 
     #[tokio::test]
@@ -724,7 +828,13 @@ mod tests {
 
         assert_matches!(
             f.service
-                .edit(&me, &newsletter, issue.id(), new_subject("x"))
+                .edit(
+                    &me,
+                    &newsletter,
+                    issue.id(),
+                    issue.version(),
+                    new_subject("x")
+                )
                 .await,
             Err(EditIssueError::NotDraft(IssueStatus::Sending))
         );

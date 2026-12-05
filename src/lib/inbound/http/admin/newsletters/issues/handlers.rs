@@ -36,9 +36,9 @@ impl From<EditIssueError> for ApiError {
         match e {
             EditIssueError::Forbidden => Self::Forbidden(e.to_string()),
             EditIssueError::NotFound => Self::NotFound(e.to_string()),
-            EditIssueError::NewsletterDeleted | EditIssueError::NotDraft(_) => {
-                Self::Conflict(e.to_string())
-            }
+            EditIssueError::NewsletterDeleted
+            | EditIssueError::NotDraft(_)
+            | EditIssueError::Stale { .. } => Self::Conflict(e.to_string()),
             EditIssueError::Unknown(cause) => cause.into(),
         }
     }
@@ -107,9 +107,9 @@ pub async fn update_issue<I: IssueServicePort>(
 ) -> Result<ApiSuccess<IssueResponseDto>, ApiError> {
     let (newsletter, issue) = path.into_inner();
     let (newsletter, issue) = (newsletter_id(&newsletter)?, issue_id(&issue)?);
-    let changes = request.try_into_domain()?;
+    let (expected, changes) = request.try_into_domain()?;
     let issue = issue_service
-        .edit(&caller, &newsletter, &issue, changes)
+        .edit(&caller, &newsletter, &issue, expected, changes)
         .await?;
     Ok(ApiSuccess::new(StatusCode::OK, (&issue).into()))
 }
@@ -156,6 +156,7 @@ mod tests {
         NotFound,
         Forbidden,
         NotDraft,
+        Stale,
     }
 
     #[derive(Clone)]
@@ -198,6 +199,10 @@ mod tests {
                 Answer::NotFound => Some(EditIssueError::NotFound),
                 Answer::Forbidden => Some(EditIssueError::Forbidden),
                 Answer::NotDraft => Some(EditIssueError::NotDraft(IssueStatus::Sent)),
+                Answer::Stale => Some(EditIssueError::Stale {
+                    expected: 1,
+                    current: 2,
+                }),
             }
         }
     }
@@ -226,11 +231,13 @@ mod tests {
             _caller: &AuthenticatedAccount,
             newsletter_id: &NewsletterId,
             id: &IssueId,
+            expected: crate::domain::newsletter::values::issue_version::IssueVersion,
             changes: IssueChanges,
         ) -> Result<Issue, EditIssueError> {
             self.record(format!(
-                "edit {} {:?} {:?}",
+                "edit {} v{} {:?} {:?}",
                 id.as_uuid(),
+                expected.get(),
                 changes.subject.as_ref().map(AsRef::<str>::as_ref),
                 changes.body.as_ref().map(AsRef::<str>::as_ref)
             ));
@@ -394,7 +401,7 @@ mod tests {
             request(
                 "PATCH",
                 &format!("{ADMIN}/{}/issues/{issue}", uuid::Uuid::new_v4()),
-                Some(r#"{"subject": "Renamed"}"#),
+                Some(r#"{"version": 4, "subject": "Renamed"}"#),
             ),
         )
         .await;
@@ -402,8 +409,26 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(
             service.calls(),
-            [format!("edit {issue} Some(\"Renamed\") None")]
+            [format!("edit {issue} v4 Some(\"Renamed\") None")]
         );
+    }
+
+    #[actix_web::test]
+    async fn an_edit_without_the_version_it_read_is_400_and_reaches_no_service() {
+        let service = StubIssueService::new(Answer::Succeeds);
+        let one = format!(
+            "{ADMIN}/{}/issues/{}",
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4()
+        );
+        for body in [
+            r#"{"subject": "Renamed"}"#,
+            r#"{"version": 0, "subject": "Renamed"}"#,
+        ] {
+            let (status, _) = as_owner(&service, request("PATCH", &one, Some(body))).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        assert!(service.calls().is_empty());
     }
 
     #[actix_web::test]
@@ -433,10 +458,14 @@ mod tests {
             (Answer::NotFound, 404),
             (Answer::Forbidden, 403),
             (Answer::NotDraft, 409),
+            (Answer::Stale, 409),
         ] {
             let service = StubIssueService::new(answer);
-            let (status, body) =
-                as_owner(&service, request("PATCH", &one, Some(r#"{"body": "x"}"#))).await;
+            let (status, body) = as_owner(
+                &service,
+                request("PATCH", &one, Some(r#"{"version": 1, "body": "x"}"#)),
+            )
+            .await;
             assert_eq!(status, expected, "{answer:?}: {body}");
             let (status, _) = as_owner(&service, request("DELETE", &one, None)).await;
             assert_eq!(status, expected, "{answer:?}");

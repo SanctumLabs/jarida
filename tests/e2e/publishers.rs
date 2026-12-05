@@ -1144,12 +1144,25 @@ async fn publishers_write_draft_issues_in_their_own_newsletters() {
         Method::PATCH,
         &format!("{issues}/{first_id}"),
         Some(&ada),
-        Some(json!({"body": "# Hello again"})),
+        Some(json!({"version": first["version"], "body": "# Hello again"})),
         200,
     )
     .await;
     assert_eq!(edited["subject"], "Issue #1: the engine");
     assert_eq!(edited["body"], "# Hello again");
+    assert_eq!(edited["version"], 2);
+    // A second save from the same read is refused, and the first edit stays.
+    assert_eq!(
+        status(
+            &app,
+            Method::PATCH,
+            &format!("{issues}/{first_id}"),
+            Some(&ada),
+            Some(json!({"version": first["version"], "body": "# A stale copy"})),
+        )
+        .await,
+        409
+    );
 
     let listed = data(&app, Method::GET, &issues, Some(&ada), None, 200).await;
     let ids: Vec<&str> = listed
@@ -1187,7 +1200,7 @@ async fn publishers_write_draft_issues_in_their_own_newsletters() {
         Method::PATCH,
         &as_admin,
         Some(&admin),
-        Some(json!({"subject": "Issue #2, edited"})),
+        Some(json!({"version": read["version"], "subject": "Issue #2, edited"})),
         200,
     )
     .await;

@@ -42,6 +42,11 @@ pub enum EditIssueError {
     #[error("the issue is {0}; only a draft can be changed")]
     NotDraft(IssueStatus),
 
+    /// The Issue was changed after the caller read the version they named. Nothing was
+    /// written; the caller reads it again and decides.
+    #[error("the issue was changed since version {expected}; it is now version {current}")]
+    Stale { expected: u64, current: u64 },
+
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
 }
