@@ -1,6 +1,6 @@
 # Newsletter Issues and their delivery: design
 
-Status: draft for the user's approval, 2026-12-05. Implements SanctumLabs/jarida#13 ("Outbox phase 2") on top of the transactional outbox (`2026-11-30-outbox-design.md`, PRs #53-#56). Supersedes the "Phase 2" section of the 2026-11-10 outbox design.
+Status: approved by the user, 2026-12-05. Implements SanctumLabs/jarida#13 ("Outbox phase 2") on top of the transactional outbox (`2026-11-30-outbox-design.md`, PRs #53-#56). Supersedes the "Phase 2" section of the 2026-11-10 outbox design.
 
 #13's three blockers are cleared: Admin authentication, Publisher Accounts and Unsubscribe have shipped, and the outbox is on `develop`. What remains is the entity, the operation that sends it, and a fan-out that survives large lists.
 
@@ -115,7 +115,7 @@ On top of the outbox design's contract, the owned email service must:
 - send bulk and transactional mail from separate streams (subdomain or IP pool), so a blast's spam complaints never sink Confirmation Requests (recommended, the service's concern);
 - a batch endpoint with a per-message idempotency key and a per-message result (*user*: it will).
 
-*Still to confirm with the user*: 429 with `Retry-After`, and header pass-through. Header pass-through is not optional: without `List-Unsubscribe` Gmail, Yahoo and Outlook will throttle or junk bulk mail.
+Confirmed by the user (2026-12-05): the service answers rate limiting with 429 and `Retry-After`, and passes `List-Unsubscribe` and the other caller-supplied headers through.
 
 ## Unsubscribe in every Issue Email
 
@@ -188,6 +188,6 @@ PR 3 must not merge without PR 2.
 ## Open questions for the user
 
 - ~~Q1~~ Decided 2026-12-05: Issue, with the verb Send.
-- ~~Q2~~ Scale unknown; the email service will support batch sends. Still open: 429 with `Retry-After`, and header pass-through.
+- ~~Q2~~ Scale unknown; the email service will support batch sends. 429 with `Retry-After` and header pass-through confirmed.
 - ~~Q3~~ Postal Address is a required Publisher Profile field.
 - ~~Q4~~ Staff write and Cancel only; the owning Account Sends.
