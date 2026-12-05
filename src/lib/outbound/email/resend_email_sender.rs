@@ -10,6 +10,7 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
+use crate::outbound::email::list_headers::ListHeaders;
 use crate::outbound::email::{
     ALREADY_REGISTERED_MESSAGE, ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_MESSAGE,
     REINSTATED_SUBJECT, REJECTED_INTRO, REJECTED_SUBJECT, SUSPENDED_INTRO, SUSPENDED_SUBJECT,
@@ -18,6 +19,7 @@ use crate::outbound::email::{
     verification_parts,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// Delivers email through the [Resend](https://resend.com) HTTP API.
 ///
@@ -45,6 +47,9 @@ struct SendEmailRequest<'a> {
     subject: &'a str,
     html: &'a str,
     text: &'a str,
+    /// Extra message headers, such as the list headers of an Issue Email. Left out when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<&'static str, String>,
 }
 
 impl ResendEmailSender {
@@ -162,6 +167,32 @@ impl ResendEmailSender {
     }
 }
 
+impl ResendEmailSender {
+    /// Sends one message that belongs to a list, with its [`ListHeaders`], keyed by its Outbox
+    /// Message so the email service drops a repeat. Issue Emails go this way.
+    #[tracing::instrument(name = "Sending a list email through Resend", skip_all)]
+    pub async fn send_list_email(
+        &self,
+        key: &OutboxMessageId,
+        to: &EmailAddress,
+        subject: &str,
+        html: &str,
+        text: &str,
+        list_headers: &ListHeaders,
+    ) -> Result<(), SendError> {
+        let body = SendEmailRequest {
+            from: &self.sender,
+            to: [to.as_ref()],
+            subject,
+            html,
+            text,
+            headers: list_headers.pairs().into_iter().collect(),
+        };
+        let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
+        self.deliver(&body, options).await
+    }
+}
+
 impl ConfirmationMailerPort for ResendEmailSender {
     #[tracing::instrument(name = "Sending the confirmation request through Resend", skip_all)]
     async fn send_confirmation_request(
@@ -178,6 +209,7 @@ impl ConfirmationMailerPort for ResendEmailSender {
             subject: &subject,
             html: &html,
             text: &text,
+            headers: BTreeMap::new(),
         };
         // The message id is the key of every attempt, so Resend drops a repeat.
         let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
@@ -218,6 +250,7 @@ impl AccessMailerPort for ResendEmailSender {
             subject: INVITE_SUBJECT,
             html: &html,
             text: &text,
+            headers: BTreeMap::new(),
         };
         // The message id is the key of every attempt, so Resend drops a repeat.
         let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
@@ -311,6 +344,7 @@ impl ResendEmailSender {
             subject,
             html,
             text,
+            headers: BTreeMap::new(),
         };
         let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
         self.deliver(&body, options).await
@@ -335,6 +369,7 @@ mod tests {
     use crate::infra::clients::http::request::RequestOptions;
     use crate::infra::clients::http::retry::RetryPolicy;
     use claims::assert_ok;
+    use std::collections::BTreeMap;
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -428,6 +463,59 @@ mod tests {
         assert!(html.contains("Weekly Rust &amp; Friends"), "{body}");
     }
 
+    /// An Issue Email's list headers reach the email service as message headers, and a
+    /// message without them sends no `headers` at all.
+    #[tokio::test]
+    async fn a_list_email_carries_its_list_headers_to_the_email_service() {
+        use crate::outbound::email::list_headers::ListHeaders;
+        let server = MockServer::start().await;
+        let url = "https://api.example.com/api/v1/subscriptions/unsubscribe/one-click?token=a.b";
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .and(body_partial_json(serde_json::json!({
+                "to": ["ursula@example.com"],
+                "subject": "Issue 1",
+                "headers": {
+                    "List-Id": "<weekly-rust.lists.example.com>",
+                    "List-Unsubscribe": format!("<{url}>"),
+                    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+                },
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Any other email.
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "2"})))
+            .mount(&server)
+            .await;
+        let sender = sender(&server, Duration::from_secs(5));
+        let key = OutboxMessageId::new();
+
+        assert_ok!(
+            sender
+                .send_list_email(
+                    &key,
+                    ursula().email(),
+                    "Issue 1",
+                    "<p>Hello</p>",
+                    "Hello",
+                    &ListHeaders::new(url, "weekly-rust.lists.example.com").unwrap(),
+                )
+                .await
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(idempotency_keys(&requests), vec![key.as_uuid().to_string()]);
+
+        // Every other email sends no headers object.
+        assert_ok!(post_email(&sender).await);
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[1].body_json().unwrap();
+        assert!(body.get("headers").is_none(), "{body}");
+    }
+
     #[tokio::test]
     async fn retries_a_timed_out_send_with_the_same_idempotency_key() {
         let server = MockServer::start().await;
@@ -471,6 +559,7 @@ mod tests {
             subject: "A test email",
             html: "<p>test</p>",
             text: "test",
+            headers: BTreeMap::new(),
         };
         sender.deliver(&body, RequestOptions::new()).await
     }
