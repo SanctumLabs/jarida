@@ -2,14 +2,15 @@ use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
-use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
+use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+use crate::domain::outbox::values::{OutboxMessageId, SendError};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
 
-/// The [`EmailSenderPort`] adapter chosen by `email.provider`, so the composition root can pick a
+/// The email adapter chosen by `email.provider`, so the composition root can pick a
 /// provider at startup while the service keeps one concrete type.
 #[derive(Debug, Clone)]
 pub enum EmailSender {
@@ -17,23 +18,26 @@ pub enum EmailSender {
     Resend(ResendEmailSender),
 }
 
-impl EmailSenderPort for EmailSender {
+impl ConfirmationMailerPort for EmailSender {
     async fn send_confirmation_request(
         &self,
+        key: &OutboxMessageId,
         subscriber: &Subscriber,
         newsletter: &NewsletterName,
         token: &ConfirmationToken,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SendError> {
         match self {
             EmailSender::Log(sender) => {
-                sender
-                    .send_confirmation_request(subscriber, newsletter, token)
-                    .await
+                ConfirmationMailerPort::send_confirmation_request(
+                    sender, key, subscriber, newsletter, token,
+                )
+                .await
             }
             EmailSender::Resend(sender) => {
-                sender
-                    .send_confirmation_request(subscriber, newsletter, token)
-                    .await
+                ConfirmationMailerPort::send_confirmation_request(
+                    sender, key, subscriber, newsletter, token,
+                )
+                .await
             }
         }
     }

@@ -10,13 +10,13 @@ use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::{
     ConfirmRefused, Subscription, SubscriptionExpired,
 };
+use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::dto::admin_subscription::{
     AdminSubscription, LookupError, RemoveError,
 };
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
 use crate::domain::newsletter::ports::dto::unsubscribe::{UnsubscribeError, Unsubscribed};
-use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
 use crate::domain::newsletter::ports::subscription_datastore::{
     EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
 };
@@ -30,20 +30,19 @@ use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::removal_reason::RemovalReason;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
-use anyhow::{Context, anyhow};
+use crate::domain::outbox::values::OutboxMessage;
+use anyhow::anyhow;
 use chrono::Utc;
 
 /// Canonical implementation of the [SubscriptionServicePort] port, through which the newsletter
 /// domain is consumed.
 #[derive(Debug, Clone)]
-pub struct SubscriptionService<D, E, T>
+pub struct SubscriptionService<D, T>
 where
     D: SubscriptionDatastorePort,
-    E: EmailSenderPort,
     T: UnsubscribeTokensPort,
 {
     datastore: D,
-    email_sender: E,
     unsubscribe_tokens: T,
     /// Where an Unsubscribe link points; its Unsubscribe Token is appended as `?token=`.
     unsubscribe_url: String,
@@ -55,15 +54,13 @@ fn may_manage_newsletters(caller: &AuthenticatedAccount) -> bool {
     caller.account.role().is_staff()
 }
 
-impl<D, E, T> SubscriptionService<D, E, T>
+impl<D, T> SubscriptionService<D, T>
 where
     D: SubscriptionDatastorePort,
-    E: EmailSenderPort,
     T: UnsubscribeTokensPort,
 {
     pub fn new(
         datastore: D,
-        email_sender: E,
         unsubscribe_tokens: T,
         unsubscribe_url: String,
         confirmation_window: ConfirmationWindow,
@@ -71,7 +68,6 @@ where
     ) -> Self {
         Self {
             datastore,
-            email_sender,
             unsubscribe_tokens,
             unsubscribe_url,
             confirmation_window,
@@ -145,8 +141,19 @@ where
         )
     }
 
-    /// One attempt at Subscribing: persist a Confirmation Request for the right Pending
-    /// Subscription, then send it.
+    /// The outbox message that owes `subscription`'s Confirmation Request, carrying `token`.
+    fn confirmation_request(
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+    ) -> OutboxMessage<NewsletterOutbox> {
+        OutboxMessage::new(NewsletterOutbox::ConfirmationRequest {
+            subscription_id: *subscription.id(),
+            token: token.clone(),
+        })
+    }
+
+    /// One attempt at Subscribing: record a Confirmation Request for the right Pending
+    /// Subscription, in the outbox, with the writes it describes.
     ///
     /// # Errors
     ///
@@ -174,8 +181,9 @@ where
                 let subscription = Subscription::pending(subscriber, newsletter.id);
                 // A new Subscriber has no Subscription and has been sent nothing yet.
                 let event = Self::event(&subscription, AuditAction::SubscriptionRequested);
+                let message = Self::confirmation_request(&subscription, &token);
                 self.datastore
-                    .insert_subscription(&subscription, &token, None, 0, &event)
+                    .insert_subscription(&subscription, &token, None, 0, &event, &message)
                     .await?;
                 subscription
             }
@@ -223,8 +231,15 @@ where
                         latest.request_confirmation_again();
                         let event = Self::event(&latest, AuditAction::SubscriptionRequested)
                             .with_detail("resend", "true");
+                        let message = Self::confirmation_request(&latest, &token);
                         self.datastore
-                            .renew_confirmation_request(&latest, &token, sent.len(), &event)
+                            .renew_confirmation_request(
+                                &latest,
+                                &token,
+                                sent.len(),
+                                &event,
+                                &message,
+                            )
                             .await?;
                         latest
                     }
@@ -232,6 +247,7 @@ where
                     _ => {
                         let subscription = Subscription::pending(subscriber, newsletter.id);
                         let event = Self::event(&subscription, AuditAction::SubscriptionRequested);
+                        let message = Self::confirmation_request(&subscription, &token);
                         self.datastore
                             .insert_subscription(
                                 &subscription,
@@ -239,6 +255,7 @@ where
                                 latest_id.as_ref(),
                                 sent.len(),
                                 &event,
+                                &message,
                             )
                             .await?;
                         subscription
@@ -247,18 +264,9 @@ where
             }
         };
 
-        self.email_sender
-            .send_confirmation_request(subscription.subscriber(), &newsletter.name, &token)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to send the confirmation request for subscription {}",
-                    subscription.id().as_uuid()
-                )
-            })?;
         tracing::info!(
             subscription_id = %subscription.id().as_uuid(),
-            "confirmation request sent"
+            "confirmation request recorded"
         );
         // todo: add metrics
 
@@ -266,14 +274,14 @@ where
     }
 }
 
-impl<D, E, T> SubscriptionServicePort for SubscriptionService<D, E, T>
+impl<D, T> SubscriptionServicePort for SubscriptionService<D, T>
 where
     D: SubscriptionDatastorePort,
-    E: EmailSenderPort,
     T: UnsubscribeTokensPort,
 {
-    /// A Confirmation Request and its [ConfirmationToken] are persisted before the request is
-    /// sent and the Pending [Subscription] is returned.
+    /// The Confirmation Request and its [ConfirmationToken] are persisted, with the outbox message
+    /// that owes the email, in one transaction, and the Pending [Subscription] is returned. The
+    /// email is sent afterwards, by the outbox relay.
     ///
     /// # Errors
     ///
@@ -281,12 +289,10 @@ where
     /// - [SubscribeError::Duplicate] if the Subscriber already has a Confirmed Subscription to the
     ///   Newsletter.
     /// - [SubscribeError::TooManyConfirmationRequests] if the Confirmation Request Limit is
-    ///   reached. Nothing is persisted or sent.
+    ///   reached. Nothing is persisted or recorded.
     /// - [SubscribeError::ChangedConcurrently] if concurrent Subscribes for the Email Address
     ///   won the race twice in a row.
     /// - Propagates any other [SubscribeError] returned by the [SubscriptionDatastorePort].
-    /// - [SubscribeError::Unknown] if the Confirmation Request cannot be sent. What was persisted
-    ///   stays, so the Subscription is still Pending and Subscribing again resends.
     #[tracing::instrument(name = "Subscribe", skip_all)]
     async fn subscribe(&self, req: &SubscribeRequest) -> Result<Subscription, SubscribeError> {
         // A concurrent Subscribe for the same Email Address (a double-clicked form) can write
@@ -509,6 +515,7 @@ mod tests {
     use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
+    use crate::domain::newsletter::outbox::NewsletterOutbox;
     use crate::domain::newsletter::ports::dto::admin_subscription::{
         AdminSubscriptionStatus, LookupError, RemoveError,
     };
@@ -517,7 +524,6 @@ mod tests {
         SubscribeError, SubscribeRequest,
     };
     use crate::domain::newsletter::ports::dto::unsubscribe::UnsubscribeError;
-    use crate::domain::newsletter::ports::email_sender::EmailSenderPort;
     use crate::domain::newsletter::ports::subscription_datastore::{
         EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
     };
@@ -533,6 +539,7 @@ mod tests {
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
     use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
+    use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
     use crate::domain::shared::ids::AccountId;
     use anyhow::anyhow;
     use chrono::{DateTime, TimeDelta, Utc};
@@ -558,9 +565,18 @@ mod tests {
         /// An ending that a concurrent request commits just before the next
         /// [SubscriptionDatastorePort::end_subscription] takes its lock.
         concurrent_ending: Arc<Mutex<Option<SubscriptionStatus>>>,
+        /// The outbox message of every write that succeeded, oldest first.
+        outbox: Outbox,
+        /// Whether every Subscribe write loses a race with a concurrent Subscribe.
+        always_changed: Arc<AtomicBool>,
     }
 
     impl InMemorySubscriptionDatastore {
+        /// Makes every Subscribe write refuse with [SubscribeError::ChangedConcurrently].
+        fn fail_writes_as_changed_concurrently(&self) {
+            self.always_changed.store(true, Ordering::SeqCst);
+        }
+
         /// Stores a Newsletter called `name` in `status`, and returns its id.
         fn add_newsletter(&self, name: &str, status: NewsletterStatus) -> NewsletterId {
             let id = NewsletterId::new();
@@ -668,6 +684,17 @@ mod tests {
         }
     }
 
+    /// The outbox message that owes `subscription`'s Confirmation Request with `token`.
+    fn message_for(
+        subscription: &Subscription,
+        token: &ConfirmationToken,
+    ) -> OutboxMessage<NewsletterOutbox> {
+        OutboxMessage::new(NewsletterOutbox::ConfirmationRequest {
+            subscription_id: *subscription.id(),
+            token: token.clone(),
+        })
+    }
+
     /// The Audit Event `action` of `subscription`, by its Subscriber.
     fn event(subscription: &Subscription, action: AuditAction) -> AuditEvent {
         AuditEvent::now(
@@ -755,6 +782,7 @@ mod tests {
             expected_latest: Option<&SubscriptionId>,
             expected_requests: usize,
             event: &AuditEvent,
+            message: &OutboxMessage<NewsletterOutbox>,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
             let changed = || SubscribeError::ChangedConcurrently {
@@ -762,6 +790,9 @@ mod tests {
             };
             if !self.newsletter_is(subscription.newsletter_id(), NewsletterStatus::Published) {
                 return Err(SubscribeError::NewsletterUnavailable);
+            }
+            if self.always_changed.load(Ordering::SeqCst) {
+                return Err(changed());
             }
             // Every lock is held from the check to the insert, so the two are atomic.
             let mut subscribers = self.subscribers.lock().unwrap();
@@ -787,6 +818,7 @@ mod tests {
                 .or_insert_with(|| subscriber.clone());
             subscriptions.push(subscription.clone());
             self.events.lock().unwrap().push(event.clone());
+            self.outbox.record(message);
             tokens.insert(
                 token.clone(),
                 (
@@ -803,6 +835,7 @@ mod tests {
             token: &ConfirmationToken,
             expected_requests: usize,
             event: &AuditEvent,
+            message: &OutboxMessage<NewsletterOutbox>,
         ) -> Result<(), SubscribeError> {
             let subscriber = subscription.subscriber();
             if !self.newsletter_is(subscription.newsletter_id(), NewsletterStatus::Published) {
@@ -828,6 +861,7 @@ mod tests {
                 .unwrap();
             *saved = subscription.clone();
             self.events.lock().unwrap().push(event.clone());
+            self.outbox.record(message);
             tokens.insert(
                 token.clone(),
                 (
@@ -946,98 +980,67 @@ mod tests {
         }
     }
 
-    /// One Confirmation Request as sent: to whom, naming which Newsletter, with which token.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct SentRequest {
-        email: EmailAddress,
-        subscriber_name: SubscriberName,
-        newsletter: NewsletterName,
-        token: ConfirmationToken,
-    }
-
-    /// In-memory adapter for [EmailSenderPort] that records every Confirmation Request, or fails
-    /// every send while [InMemoryEmailSender::set_failing] is on.
+    /// The outbox messages the datastore recorded, oldest first. Shared with the datastore that
+    /// records them, so a test reads what a write left behind.
     #[derive(Debug, Clone, Default)]
-    struct InMemoryEmailSender {
-        confirmation_requests: Arc<Mutex<Vec<SentRequest>>>,
-        fails: Arc<AtomicBool>,
+    struct Outbox {
+        messages: Arc<Mutex<Vec<OutboxMessage<NewsletterOutbox>>>>,
     }
 
-    impl InMemoryEmailSender {
-        fn set_failing(&self, fails: bool) {
-            self.fails.store(fails, Ordering::SeqCst);
+    impl Outbox {
+        fn record(&self, message: &OutboxMessage<NewsletterOutbox>) {
+            self.messages.lock().unwrap().push(message.clone());
         }
 
-        fn sent_confirmation_requests(&self) -> Vec<SentRequest> {
-            self.confirmation_requests.lock().unwrap().clone()
+        /// The Subscription and token of every Confirmation Request recorded, oldest first.
+        fn recorded(&self) -> Vec<(SubscriptionId, ConfirmationToken)> {
+            self.messages
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|message| match message.payload() {
+                    NewsletterOutbox::ConfirmationRequest {
+                        subscription_id,
+                        token,
+                    } => (*subscription_id, token.clone()),
+                })
+                .collect()
         }
 
         fn last_token(&self) -> ConfirmationToken {
-            self.sent_confirmation_requests().pop().unwrap().token
+            self.recorded().pop().unwrap().1
         }
     }
 
-    impl EmailSenderPort for InMemoryEmailSender {
-        async fn send_confirmation_request(
-            &self,
-            subscriber: &Subscriber,
-            newsletter: &NewsletterName,
-            token: &ConfirmationToken,
-        ) -> Result<(), anyhow::Error> {
-            if self.fails.load(Ordering::SeqCst) {
-                return Err(anyhow!("mail server unavailable"));
-            }
-            self.confirmation_requests
-                .lock()
-                .unwrap()
-                .push(SentRequest {
-                    email: subscriber.email().clone(),
-                    subscriber_name: subscriber.name().clone(),
-                    newsletter: newsletter.clone(),
-                    token: token.clone(),
-                });
-            Ok(())
-        }
-    }
-
-    type TestService = SubscriptionService<
-        InMemorySubscriptionDatastore,
-        InMemoryEmailSender,
-        FakeUnsubscribeTokens,
-    >;
+    type TestService = SubscriptionService<InMemorySubscriptionDatastore, FakeUnsubscribeTokens>;
 
     const UNSUBSCRIBE_URL: &str = "https://example.com/unsubscribe";
 
-    /// The service under test, its datastore, and its email sender, with a 24-hour window and
-    /// at most 3 Confirmation Requests an hour.
-    fn setup() -> (
-        TestService,
-        InMemorySubscriptionDatastore,
-        InMemoryEmailSender,
-    ) {
+    /// The service under test, its datastore, and the outbox the datastore records in, with a
+    /// 24-hour window and at most 3 Confirmation Requests an hour.
+    fn setup() -> (TestService, InMemorySubscriptionDatastore, Outbox) {
         let datastore = InMemorySubscriptionDatastore::default();
-        let email_sender = InMemoryEmailSender::default();
+        let outbox = datastore.outbox.clone();
         let service = SubscriptionService::new(
             datastore.clone(),
-            email_sender.clone(),
             FakeUnsubscribeTokens,
             UNSUBSCRIBE_URL.to_string(),
             ConfirmationWindow::from_hours(24).unwrap(),
             ConfirmationRequestLimit::new(3, 60).unwrap(),
         );
-        (service, datastore, email_sender)
+        (service, datastore, outbox)
     }
 
     /// The service with one Published Newsletter, "Weekly Rust", whose id is returned too.
     fn setup_with_newsletter() -> (
         TestService,
         InMemorySubscriptionDatastore,
-        InMemoryEmailSender,
+        Outbox,
         NewsletterId,
     ) {
-        let (service, datastore, email_sender) = setup();
+        let (service, datastore, outbox) = setup();
         let newsletter = datastore.add_newsletter("Weekly Rust", NewsletterStatus::Published);
-        (service, datastore, email_sender, newsletter)
+        (service, datastore, outbox, newsletter)
     }
 
     fn request(newsletter: NewsletterId, name: &str, email: &str) -> SubscribeRequest {
@@ -1080,39 +1083,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribing_sends_a_confirmation_request_with_the_saved_token() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+    async fn subscribe_records_one_confirmation_request_with_the_token() {
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
 
         let subscription = subscribe_ursula(&service, newsletter).await;
 
-        let sent = email_sender.sent_confirmation_requests();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].email.as_ref(), "ursula@example.com");
+        let recorded = outbox.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, *subscription.id());
         assert_eq!(
             datastore.saved_tokens(),
-            HashMap::from([(sent[0].token.clone(), *subscription.id())])
+            HashMap::from([(recorded[0].1.clone(), *subscription.id())])
+        );
+        let messages = outbox.messages.lock().unwrap();
+        assert_eq!(
+            messages[0].payload().subject_id(),
+            subscription.id().as_uuid()
         );
     }
 
     #[tokio::test]
-    async fn the_confirmation_names_the_newsletter() {
-        let (service, datastore, email_sender, rust) = setup_with_newsletter();
+    async fn each_confirmation_request_is_about_its_own_subscription() {
+        let (service, datastore, outbox, rust) = setup_with_newsletter();
         let haskell = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
 
-        subscribe_ursula(&service, rust).await;
-        subscribe_ursula(&service, haskell).await;
+        let to_rust = subscribe_ursula(&service, rust).await;
+        let to_haskell = subscribe_ursula(&service, haskell).await;
 
-        let named: Vec<_> = email_sender
-            .sent_confirmation_requests()
-            .into_iter()
-            .map(|sent| sent.newsletter.to_string())
-            .collect();
-        assert_eq!(named, vec!["Weekly Rust", "Haskell Digest"]);
+        let about: Vec<_> = outbox.recorded().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(about, vec![*to_rust.id(), *to_haskell.id()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscribe_records_nothing() {
+        // Duplicate: the Subscriber already has a Confirmed Subscription.
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        subscribe_ursula(&service, newsletter).await;
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
+        datastore.backdate(24 * 365);
+        let before = outbox.recorded().len();
+        let duplicate = service
+            .subscribe(&request(newsletter, "Ursula", "ursula@example.com"))
+            .await;
+        assert_matches!(duplicate, Err(SubscribeError::Duplicate { .. }));
+        assert_eq!(outbox.recorded().len(), before);
+
+        // The Confirmation Request Limit.
+        let (service, _, outbox, newsletter) = setup_with_newsletter();
+        for _ in 0..3 {
+            subscribe_ursula(&service, newsletter).await;
+        }
+        let limited = service
+            .subscribe(&request(newsletter, "le guin", "ursula@example.com"))
+            .await;
+        assert_matches!(
+            limited,
+            Err(SubscribeError::TooManyConfirmationRequests { .. })
+        );
+        assert_eq!(outbox.recorded().len(), 3);
+
+        // Changed concurrently, twice in a row.
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        datastore.fail_writes_as_changed_concurrently();
+        let raced = service
+            .subscribe(&request(newsletter, "le guin", "ursula@example.com"))
+            .await;
+        assert_matches!(raced, Err(SubscribeError::ChangedConcurrently { .. }));
+        assert!(outbox.recorded().is_empty());
+        assert!(datastore.saved().is_empty());
     }
 
     #[tokio::test]
     async fn subscribing_to_a_draft_or_deleted_newsletter_is_unavailable() {
-        let (service, datastore, email_sender) = setup();
+        let (service, datastore, outbox) = setup();
         let draft = datastore.add_newsletter("Draft", NewsletterStatus::Draft);
         let deleted = datastore.add_newsletter("Deleted", NewsletterStatus::Deleted);
         let unknown = NewsletterId::new();
@@ -1125,7 +1168,7 @@ mod tests {
             assert_matches!(refused, Err(SubscribeError::NewsletterUnavailable));
         }
         assert!(datastore.saved().is_empty());
-        assert!(email_sender.sent_confirmation_requests().is_empty());
+        assert!(outbox.recorded().is_empty());
     }
 
     /// Subscribing again, while Pending, to a Newsletter that has since been Deleted is refused
@@ -1134,7 +1177,7 @@ mod tests {
     /// read and the write, is pinned by the Postgres integration tests.
     #[tokio::test]
     async fn a_resend_for_a_deleted_newsletter_is_unavailable_and_sends_nothing() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
 
@@ -1144,7 +1187,7 @@ mod tests {
 
         assert_matches!(refused, Err(SubscribeError::NewsletterUnavailable));
         assert_eq!(datastore.saved_tokens().len(), 1);
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 1);
+        assert_eq!(outbox.recorded().len(), 1);
     }
 
     #[tokio::test]
@@ -1166,7 +1209,7 @@ mod tests {
     /// to A while B was Pending resent B's Confirmation Request instead of subscribing to A.
     #[tokio::test]
     async fn subscribing_to_a_while_b_is_pending_starts_a_new_one_for_a() {
-        let (service, datastore, email_sender, a) = setup_with_newsletter();
+        let (service, datastore, outbox, a) = setup_with_newsletter();
         let b = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
         let to_b = subscribe_ursula(&service, b).await;
 
@@ -1176,15 +1219,15 @@ mod tests {
         assert_eq!(*to_a.newsletter_id(), a);
         assert_eq!(datastore.saved().len(), 2);
         let tokens = datastore.saved_tokens();
-        assert_eq!(tokens[&email_sender.last_token()], *to_a.id());
+        assert_eq!(tokens[&outbox.last_token()], *to_a.id());
     }
 
     #[tokio::test]
     async fn a_confirmed_a_does_not_make_b_a_duplicate() {
-        let (service, datastore, email_sender, a) = setup_with_newsletter();
+        let (service, datastore, outbox, a) = setup_with_newsletter();
         let b = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
         subscribe_ursula(&service, a).await;
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
 
         let to_b = subscribe_ursula(&service, b).await;
 
@@ -1234,7 +1277,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_confirmation_request_limit_counts_across_newsletters() {
-        let (service, datastore, email_sender, a) = setup_with_newsletter();
+        let (service, datastore, outbox, a) = setup_with_newsletter();
         let b = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
         let c = datastore.add_newsletter("Go Weekly", NewsletterStatus::Published);
         subscribe_ursula(&service, a).await;
@@ -1249,15 +1292,15 @@ mod tests {
             refused,
             Err(SubscribeError::TooManyConfirmationRequests { .. })
         );
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 3);
+        assert_eq!(outbox.recorded().len(), 3);
         assert_eq!(datastore.saved().len(), 2);
     }
 
     #[tokio::test]
     async fn subscribing_while_pending_sends_another_confirmation_request_for_it() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let first = subscribe_ursula(&service, newsletter).await;
-        let first_token = email_sender.last_token();
+        let first_token = outbox.last_token();
         datastore.backdate(23);
 
         let resent = subscribe_ursula(&service, newsletter).await;
@@ -1266,9 +1309,9 @@ mod tests {
         assert_eq!(resent.status(), SubscriptionStatus::Pending);
         assert_eq!(resent.subscriber().id(), first.subscriber().id());
         assert_eq!(datastore.saved(), vec![resent.clone()]);
-        let second_token = email_sender.last_token();
+        let second_token = outbox.last_token();
         assert_ne!(second_token, first_token);
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 2);
+        assert_eq!(outbox.recorded().len(), 2);
         assert_eq!(
             datastore.saved_tokens(),
             HashMap::from([(first_token, *first.id()), (second_token, *first.id())])
@@ -1277,9 +1320,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_resent_confirmation_request_restarts_the_window_for_every_token() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
-        let first_token = email_sender.last_token();
+        let first_token = outbox.last_token();
         datastore.backdate(23);
         subscribe_ursula(&service, newsletter).await;
         // 46 hours after Subscribed At, but 23 after the latest Confirmation Request.
@@ -1291,27 +1334,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribing_after_a_failed_send_sends_the_confirmation_request_again() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        email_sender.set_failing(true);
-        let failed = service
-            .subscribe(&request(newsletter, "le guin", "ursula@example.com"))
-            .await;
-        assert_matches!(failed, Err(SubscribeError::Unknown(_)));
-        email_sender.set_failing(false);
-
-        let resent = subscribe_ursula(&service, newsletter).await;
-
-        assert_eq!(datastore.saved(), vec![resent]);
-        let token = email_sender.last_token();
-        assert_ok!(confirm(&service, &token).await);
-    }
-
-    #[tokio::test]
     async fn subscribing_while_confirmed_is_a_duplicate_subscription_and_keeps_the_name() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
         datastore.backdate(24 * 365);
 
         let second = service
@@ -1322,12 +1348,12 @@ mod tests {
         let saved = datastore.saved();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].subscriber().name().as_ref(), "le guin");
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 1);
+        assert_eq!(outbox.recorded().len(), 1);
     }
 
     #[tokio::test]
     async fn subscribing_again_after_expiry_creates_a_new_subscription_for_the_same_subscriber() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let first = subscribe_ursula(&service, newsletter).await;
         datastore.backdate(24);
 
@@ -1337,16 +1363,16 @@ mod tests {
         assert_ne!(second.id(), first.id());
         assert_eq!(second.subscriber().id(), first.subscriber().id());
         assert_eq!(datastore.saved().len(), 2);
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 2);
+        assert_eq!(outbox.recorded().len(), 2);
         assert_eq!(datastore.saved_tokens().len(), 2);
     }
 
     #[tokio::test]
     async fn confirming_makes_the_pending_subscription_confirmed() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
 
-        let confirmed = assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        let confirmed = assert_ok!(confirm(&service, &outbox.last_token()).await);
 
         assert_eq!(confirmed.status(), SubscriptionStatus::Confirmed);
         assert_eq!(datastore.saved(), vec![confirmed]);
@@ -1354,9 +1380,9 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_for_a_deleted_newsletter_is_refused_and_stays_pending() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
-        let token = email_sender.last_token();
+        let token = outbox.last_token();
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
 
         let refused = confirm(&service, &token).await;
@@ -1373,9 +1399,9 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_twice_changes_nothing() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
-        let token = email_sender.last_token();
+        let token = outbox.last_token();
         let first = assert_ok!(confirm(&service, &token).await);
 
         let second = assert_ok!(confirm(&service, &token).await);
@@ -1398,22 +1424,22 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_within_the_confirmation_window_succeeds() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
         datastore.backdate(23);
 
-        let confirmed = assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        let confirmed = assert_ok!(confirm(&service, &outbox.last_token()).await);
 
         assert_eq!(confirmed.status(), SubscriptionStatus::Confirmed);
     }
 
     #[tokio::test]
     async fn confirming_an_expired_subscription_is_refused() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         subscribe_ursula(&service, newsletter).await;
         datastore.backdate(24);
 
-        let result = confirm(&service, &email_sender.last_token()).await;
+        let result = confirm(&service, &outbox.last_token()).await;
 
         assert_matches!(result, Err(ConfirmError::Expired(_)));
         assert_eq!(datastore.saved()[0].status(), SubscriptionStatus::Pending);
@@ -1467,10 +1493,10 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_records_subscription_confirmed_by_the_subscriber() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let subscription = subscribe_ursula(&service, newsletter).await;
 
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
 
         let events = datastore.events();
         assert_eq!(events.len(), 2);
@@ -1485,7 +1511,7 @@ mod tests {
         );
 
         // Confirming again changes nothing, so it records nothing.
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
         assert_eq!(datastore.events().len(), 2);
     }
 
@@ -1507,7 +1533,8 @@ mod tests {
                     &ConfirmationToken::generate(),
                     Some(expired.id()),
                     1,
-                    &event(&first, AuditAction::SubscriptionRequested)
+                    &event(&first, AuditAction::SubscriptionRequested),
+                    &message_for(&first, &ConfirmationToken::generate()),
                 )
                 .await
         );
@@ -1518,6 +1545,7 @@ mod tests {
                 Some(expired.id()),
                 1,
                 &event(&second, AuditAction::SubscriptionRequested),
+                &message_for(&second, &ConfirmationToken::generate()),
             )
             .await;
 
@@ -1545,7 +1573,8 @@ mod tests {
                     &ConfirmationToken::generate(),
                     Some(expired.id()),
                     1,
-                    &event(&winner, AuditAction::SubscriptionRequested)
+                    &event(&winner, AuditAction::SubscriptionRequested),
+                    &message_for(&winner, &ConfirmationToken::generate()),
                 )
                 .await
         );
@@ -1558,6 +1587,7 @@ mod tests {
                 Some(expired.id()),
                 2,
                 &event(&loser, AuditAction::SubscriptionRequested),
+                &message_for(&loser, &ConfirmationToken::generate()),
             )
             .await;
 
@@ -1569,9 +1599,9 @@ mod tests {
     /// A resend that read the Subscription as Pending, but lost the race to a Confirm.
     #[tokio::test]
     async fn a_resend_for_a_subscription_that_is_no_longer_pending_is_refused() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let mut pending = subscribe_ursula(&service, newsletter).await;
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
         pending.request_confirmation_again();
 
         let stale = datastore
@@ -1580,6 +1610,7 @@ mod tests {
                 &ConfirmationToken::generate(),
                 1,
                 &event(&pending, AuditAction::SubscriptionRequested),
+                &message_for(&pending, &ConfirmationToken::generate()),
             )
             .await;
 
@@ -1589,7 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribing_past_the_confirmation_request_limit_is_refused_until_the_period_passes() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         for _ in 0..3 {
             subscribe_ursula(&service, newsletter).await;
         }
@@ -1607,7 +1638,7 @@ mod tests {
             refused,
             Err(SubscribeError::TooManyConfirmationRequests { .. })
         );
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 3);
+        assert_eq!(outbox.recorded().len(), 3);
         assert_eq!(datastore.saved_tokens().len(), 3);
 
         datastore.backdate(1);
@@ -1620,7 +1651,7 @@ mod tests {
                 ))
                 .await
         );
-        assert_eq!(email_sender.sent_confirmation_requests().len(), 4);
+        assert_eq!(outbox.recorded().len(), 4);
     }
 
     #[tokio::test]
@@ -1657,11 +1688,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_confirmed_subscriber_is_a_duplicate_even_at_the_limit() {
-        let (service, _, email_sender, newsletter) = setup_with_newsletter();
+        let (service, _, outbox, newsletter) = setup_with_newsletter();
         for _ in 0..3 {
             subscribe_ursula(&service, newsletter).await;
         }
-        assert_ok!(confirm(&service, &email_sender.last_token()).await);
+        assert_ok!(confirm(&service, &outbox.last_token()).await);
 
         let second = service
             .subscribe(&request(newsletter, "le guin", "ursula@example.com"))
@@ -1695,11 +1726,11 @@ mod tests {
     /// Ursula's Subscription to `newsletter`, Confirmed.
     async fn confirmed_ursula(
         service: &TestService,
-        email_sender: &InMemoryEmailSender,
+        outbox: &Outbox,
         newsletter: NewsletterId,
     ) -> Subscription {
         subscribe_ursula(service, newsletter).await;
-        assert_ok!(confirm(service, &email_sender.last_token()).await)
+        assert_ok!(confirm(service, &outbox.last_token()).await)
     }
 
     async fn remove(
@@ -1723,8 +1754,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribing_a_confirmed_subscription_ends_it_with_an_event() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
 
         let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
 
@@ -1762,8 +1793,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribing_twice_records_one_event() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let token = unsubscribe_token(&subscription);
         assert_ok!(service.unsubscribe(&token).await);
         let ended = datastore.saved()[0].clone();
@@ -1778,8 +1809,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribing_a_removed_subscription_reports_removed() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         assert_ok!(remove(&service, newsletter, &subscription, None).await);
         let events = datastore.events().len();
 
@@ -1808,8 +1839,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribing_is_allowed_from_a_draft_newsletter() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Draft);
 
         let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
@@ -1819,8 +1850,8 @@ mod tests {
 
     #[tokio::test]
     async fn removal_is_allowed_from_a_draft_newsletter() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Draft);
 
         let removed = assert_ok!(remove(&service, newsletter, &subscription, None).await);
@@ -1830,8 +1861,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribing_is_allowed_from_a_deleted_newsletter() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
 
         let unsubscribed = assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
@@ -1841,11 +1872,11 @@ mod tests {
 
     #[tokio::test]
     async fn confirming_an_unsubscribed_subscription_is_ended() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let subscription = subscribe_ursula(&service, newsletter).await;
         assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
 
-        let refused = confirm(&service, &email_sender.last_token()).await;
+        let refused = confirm(&service, &outbox.last_token()).await;
 
         assert_matches!(refused, Err(ConfirmError::Ended));
         assert_eq!(
@@ -1857,8 +1888,8 @@ mod tests {
 
     #[tokio::test]
     async fn subscribing_again_after_unsubscribe_starts_a_new_pending_subscription() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let first = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let first = confirmed_ursula(&service, &outbox, newsletter).await;
         assert_ok!(service.unsubscribe(&unsubscribe_token(&first)).await);
 
         let second = subscribe_ursula(&service, newsletter).await;
@@ -1878,9 +1909,9 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_finds_the_latest_subscription_to_that_newsletter() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let other = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
-        let first = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let first = confirmed_ursula(&service, &outbox, newsletter).await;
         assert_ok!(service.unsubscribe(&unsubscribe_token(&first)).await);
         datastore.backdate(1);
         let latest = subscribe_ursula(&service, newsletter).await;
@@ -1900,8 +1931,8 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_reports_ended_subscriptions_with_when_they_ended() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         assert_ok!(service.unsubscribe(&unsubscribe_token(&subscription)).await);
 
         let found = assert_ok!(
@@ -1961,8 +1992,8 @@ mod tests {
 
     #[tokio::test]
     async fn removal_ends_it_with_the_admin_as_actor_and_the_reason_in_details() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let caller = admin();
 
         let removed = assert_ok!(
@@ -1995,8 +2026,8 @@ mod tests {
 
     #[tokio::test]
     async fn removal_without_a_reason_records_no_details() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
 
         assert_ok!(remove(&service, newsletter, &subscription, None).await);
 
@@ -2005,9 +2036,9 @@ mod tests {
 
     #[tokio::test]
     async fn removing_another_newsletters_subscription_is_not_found() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
         let other = datastore.add_newsletter("Haskell Digest", NewsletterStatus::Published);
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let unknown = Subscription::pending(subscription.subscriber().clone(), newsletter);
 
         for (id, of) in [(other, &subscription), (newsletter, &unknown)] {
@@ -2020,8 +2051,8 @@ mod tests {
 
     #[tokio::test]
     async fn removing_from_an_unknown_or_purged_newsletter_is_not_found() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         datastore.purge_newsletter(&newsletter);
         let events = datastore.events().len();
 
@@ -2035,8 +2066,8 @@ mod tests {
 
     #[tokio::test]
     async fn removal_is_allowed_from_a_deleted_newsletter() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         datastore.set_newsletter_status(&newsletter, NewsletterStatus::Deleted);
 
         let removed = assert_ok!(remove(&service, newsletter, &subscription, None).await);
@@ -2046,8 +2077,8 @@ mod tests {
 
     #[tokio::test]
     async fn removing_twice_records_one_event() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let first = assert_ok!(remove(&service, newsletter, &subscription, Some("spam")).await);
         let events = datastore.events().len();
 
@@ -2062,8 +2093,8 @@ mod tests {
     /// reports it without writing or retrying.
     #[tokio::test]
     async fn a_removal_that_loses_the_race_reports_the_winners_ending_and_records_nothing() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let events = datastore.events().len();
         datastore.end_concurrently_before_next_write(SubscriptionStatus::Unsubscribed);
 
@@ -2076,8 +2107,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsubscribe_that_loses_the_race_to_a_purge_reports_closed() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
         let events = datastore.events().len();
         datastore.end_concurrently_before_next_write(SubscriptionStatus::Closed);
 
@@ -2089,8 +2120,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_ending_written_over_an_ended_subscription_is_already_ended() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let mut stale = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let mut stale = confirmed_ursula(&service, &outbox, newsletter).await;
         assert_ok!(service.unsubscribe(&unsubscribe_token(&stale)).await);
         let stored = datastore.saved()[0].clone();
         let events = datastore.events().len();
@@ -2115,8 +2146,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_unsubscribe_link_carries_a_token_that_unsubscribes() {
-        let (service, datastore, email_sender, newsletter) = setup_with_newsletter();
-        let subscription = confirmed_ursula(&service, &email_sender, newsletter).await;
+        let (service, datastore, outbox, newsletter) = setup_with_newsletter();
+        let subscription = confirmed_ursula(&service, &outbox, newsletter).await;
 
         let link = service.unsubscribe_link(&subscription);
 
@@ -2144,7 +2175,6 @@ mod tests {
         let newsletter = datastore.add_newsletter("Weekly Rust", NewsletterStatus::Published);
         let service = SubscriptionService::new(
             datastore,
-            InMemoryEmailSender::default(),
             tokens.clone(),
             UNSUBSCRIBE_URL.to_string(),
             ConfirmationWindow::from_hours(24).unwrap(),
@@ -2170,10 +2200,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_unsubscribe_link_appends_the_token_to_a_url_with_a_query() {
-        let (_, datastore, email_sender, newsletter) = setup_with_newsletter();
+        let (_, datastore, _, newsletter) = setup_with_newsletter();
         let service = SubscriptionService::new(
             datastore.clone(),
-            email_sender.clone(),
             FakeUnsubscribeTokens,
             "https://example.com/unsubscribe?lang=en".to_string(),
             ConfirmationWindow::from_hours(24).unwrap(),

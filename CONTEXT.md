@@ -123,7 +123,7 @@ The secret given to a Subscription when it becomes Pending. Presenting it is how
 _Avoid_: verification code, activation key, confirmation link (the link only carries the token)
 
 **Confirmation Request**:
-The message sent to a Subscriber's Email Address each time they Subscribe, carrying a new Confirmation Token for their Pending Subscription. It is the only thing a Pending Subscription receives. Every Confirmation Request restarts the Confirmation Window, and the tokens from earlier ones keep working.
+The message owed to a Subscriber's Email Address each time they Subscribe, carrying a new Confirmation Token for their Pending Subscription. It is the only thing a Pending Subscription receives. Every Confirmation Request restarts the Confirmation Window, and the tokens from earlier ones keep working.
 _Avoid_: welcome email, verification email, invite
 
 **Confirmation Request Limit**:
@@ -133,7 +133,7 @@ _Avoid_: rate limit, throttle, quota
 ### Actions and outcomes
 
 **Subscribe**:
-To ask to receive one Published Newsletter by giving a Subscriber Name and Email Address. Succeeding sends a Confirmation Request, naming the Newsletter, for a Pending Subscription to it: the Subscriber's Current one to that Newsletter if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address. A Draft, Unpublished or Deleted Newsletter cannot be Subscribed to.
+To ask to receive one Published Newsletter by giving a Subscriber Name and Email Address. Succeeding records a Confirmation Request, which names the Newsletter, as an Outbox Message for a Pending Subscription to it, in the same step as that Subscription's change. The email is sent afterwards, so Subscribe succeeds even while the email provider is down. The Pending Subscription is: the Subscriber's Current one to that Newsletter if it is Pending, or else a new one, for a new Subscriber or for the existing Subscriber with that Email Address. A Draft, Unpublished or Deleted Newsletter cannot be Subscribed to.
 _Avoid_: register, sign up, create subscription, opt in
 
 **Confirm**:

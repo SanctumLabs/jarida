@@ -2,6 +2,7 @@
 //! Rows are read back through the owner pool.
 
 use crate::conf::test_db::{TestDb, spawn_db};
+use crate::conf::test_newsletters::confirmation_request;
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use claims::{assert_err, assert_matches, assert_none, assert_ok, assert_some};
 use jarida_lib::domain::access::entities::account::Account;
@@ -1313,7 +1314,8 @@ async fn subscribe_after(
                     Actor::Subscriber(*subscriber.id()),
                     AuditAction::SubscriptionRequested,
                     Resource::subscription(subscription.id()),
-                )
+                ),
+                &confirmation_request(&subscription, &ConfirmationToken::generate())
             )
             .await
     );

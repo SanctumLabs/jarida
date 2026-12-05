@@ -2,17 +2,19 @@ use crate::app::config::email_settings::EmailProvider;
 use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
+use crate::app::email_delivery::EmailDelivery;
 use crate::domain::access::ports::access_datastore::AccessDatastorePort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
+use crate::domain::newsletter::delivery_handler::NewsletterDelivery;
 use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
-use crate::domain::outbox::service::{NoDelivery, OutboxService};
+use crate::domain::outbox::service::OutboxService;
 use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
@@ -29,6 +31,7 @@ use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
+use crate::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
@@ -168,6 +171,8 @@ fn announce_relay(outbox: &OutboxSettings) -> bool {
 fn start_outbox_relay(
     configuration: &Settings,
     postgres: PostgresClient,
+    email_sender: EmailSender,
+    confirmation_window: ConfirmationWindow,
 ) -> anyhow::Result<Option<Relay>> {
     let outbox = &configuration.outbox;
     let send_timeout = match configuration.email.provider {
@@ -185,9 +190,15 @@ fn start_outbox_relay(
     if !announce_relay(outbox) {
         return Ok(None);
     }
+    let handler = EmailDelivery::new(NewsletterDelivery::new(
+        SubscriptionDatastore::new(postgres.clone()),
+        email_sender,
+        JsonNewsletterCodec,
+        confirmation_window,
+    ));
     let service = OutboxService::new(
         OutboxDatastore::new(postgres),
-        PanicIsolated::new(NoDelivery, delivery_deadline(send_timeout)),
+        PanicIsolated::new(handler, delivery_deadline(send_timeout)),
         schedule,
         outbox.batch_size,
         lease,
@@ -301,7 +312,6 @@ fn run(
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
-        email_sender.clone(),
         unsubscribe_tokens,
         unsubscribe_url,
         confirmation_window,
@@ -346,8 +356,13 @@ fn run(
     );
 
     // The outbox relay stops the same way, after finishing its tick in hand.
-    let relay =
-        start_outbox_relay(configuration, postgres_client).map_err(std::io::Error::other)?;
+    let relay = start_outbox_relay(
+        configuration,
+        postgres_client,
+        email_sender,
+        confirmation_window,
+    )
+    .map_err(std::io::Error::other)?;
 
     // One per-IP limit for every worker, shared by sign-up and resend.
     let (sign_up_requests_per_ip, sign_up_ip_period) = configuration

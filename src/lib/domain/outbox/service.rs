@@ -5,21 +5,7 @@ use chrono::TimeDelta;
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
 use crate::domain::outbox::retry_schedule::{RetrySchedule, random_jitter};
-use crate::domain::outbox::values::{ClaimedMessage, Completion, DeliveryResult, OutboxKind};
-
-/// PR 1's handler: it owns no kinds, so a relay built on it claims nothing.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoDelivery;
-
-impl DeliveryHandlerPort for NoDelivery {
-    fn kinds(&self) -> Vec<OutboxKind> {
-        vec![]
-    }
-
-    async fn deliver(&self, _message: &ClaimedMessage) -> DeliveryResult {
-        DeliveryResult::Delivered
-    }
-}
+use crate::domain::outbox::values::{ClaimedMessage, Completion, DeliveryResult};
 
 pub struct OutboxService<D: OutboxDatastorePort, H: DeliveryHandlerPort> {
     datastore: D,
@@ -120,7 +106,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::domain::outbox::values::{ClaimId, EncodedPayload, OutboxMessageId};
+    use crate::domain::outbox::values::{ClaimId, EncodedPayload, OutboxKind, OutboxMessageId};
 
     #[derive(Clone, Default)]
     struct FakeDatastore {
@@ -385,7 +371,7 @@ mod tests {
         let datastore = FakeDatastore::with(vec![message(OutboxKind::AdminInvite, 1)]);
         let service = OutboxService::new(
             datastore.clone(),
-            NoDelivery,
+            ScriptedHandler::returning(vec![]).only(vec![]),
             schedule(),
             5,
             TimeDelta::seconds(120),
