@@ -204,7 +204,7 @@ The outbox depends on these guarantees from whatever sits behind the sender port
 | A request whose key is **still being processed** answers a retryable status (409 or 429). | A lease can expire mid-send, and another relay then sends again under the same key. |
 | A key from a request the service **rejected** is not retained, so a corrected retry can succeed. | A rejection ends the row `dead`; a re-drive (SanctumLabs/jarida#12) reuses the id. |
 | Keys are retained for at least `provider_key_retention_hours`. | The retry schedule is checked against it at startup. |
-| 2xx is accepted; 408, 429 and 5xx are retryable; any other 4xx is a rejection. | The relay's outcome mapping. |
+| 2xx is accepted; 408, 429, 5xx, and 401 and 403 are retryable; any other 4xx is a rejection. 401 and 403 mean our key or sending domain is wrong, which an operator can fix within the retry schedule (about 1.5 h) (*user decision*, 2026-12-04). | The relay's outcome mapping. |
 
 **While Resend is still the adapter** (Jarida maps its answers onto the contract; my call):
 - `409 concurrent_idempotent_requests` is `Retryable`.

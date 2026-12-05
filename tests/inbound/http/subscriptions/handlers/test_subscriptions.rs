@@ -3,7 +3,11 @@
 
 use crate::conf::test_app::{TestApp, spawn_app};
 use crate::conf::test_newsletters::published_newsletter;
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 const VALID_BODY: &str = r#"{"name": "le guin", "email": "ursula_le_guin@example.com"}"#;
 
@@ -301,4 +305,116 @@ async fn subscribing_past_the_confirmation_request_limit_returns_429_until_the_p
         .await
         .expect("Failed to backdate the confirmation requests.");
     assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+}
+
+/// The outbox rows of kind `confirmation_request`, as `(id, subject_id, status, attempts)`.
+async fn confirmation_request_rows(pool: &sqlx::PgPool) -> Vec<(Uuid, Uuid, String, i32)> {
+    sqlx::query_as(
+        "SELECT id, subject_id, status, attempts FROM outbox_messages \
+         WHERE kind = 'confirmation_request' ORDER BY seq",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("Failed to fetch the outbox rows.")
+}
+
+#[tokio::test]
+async fn the_outbox_row_commits_with_the_subscription() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
+    let pool = test_app.get_test_db().pool();
+
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+
+    let subscription_id: Uuid = sqlx::query_scalar("SELECT id FROM subscriptions")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the subscription.");
+    let rows = confirmation_request_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, subscription_id);
+}
+
+/// The Resend stand-in answers 503 to every send. Subscribing is still accepted, and the owed
+/// Confirmation Request stays pending for the relay to retry.
+#[tokio::test]
+async fn subscribe_succeeds_while_resend_answers_503() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
+    let pool = test_app.get_test_db().pool();
+    test_app.email_server().reset().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(test_app.email_server())
+        .await;
+
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+
+    // Wait for the whole 503 round trip: Resend was asked, the attempt failed, and the relay
+    // released the row with its next attempt in the future.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let row = loop {
+        let rows = confirmation_request_rows(&pool).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let posts = test_app
+            .email_server()
+            .received_requests()
+            .await
+            .expect("Request recording is disabled on the email server.")
+            .iter()
+            .filter(|request| request.url.path() == "/emails")
+            .count();
+        let retry_scheduled: bool = sqlx::query_scalar(
+            "SELECT claim_id IS NULL AND locked_until IS NULL AND available_at > now() \
+             AND last_error IS NOT NULL FROM outbox_messages WHERE kind = 'confirmation_request'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to read the outbox row.");
+        if posts >= 1 && rows[0].3 >= 1 && retry_scheduled {
+            break rows[0].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the 503 round trip never finished: {posts} posts, row {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(row.2, "pending");
+    let status: String = sqlx::query_scalar("SELECT status FROM subscriptions")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to fetch the subscription status.");
+    assert_eq!(status, "pending");
+}
+
+#[tokio::test]
+async fn a_confirmation_request_is_delivered_with_its_row_id_as_key() {
+    let (test_app, address, newsletter) = spawn_app_with_newsletter().await;
+    let pool = test_app.get_test_db().pool();
+
+    assert_eq!(202, post_subscribe(&address, newsletter, VALID_BODY).await);
+    test_app.settle_outbox().await;
+
+    let rows = confirmation_request_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "delivered");
+    let requests = test_app
+        .email_server()
+        .received_requests()
+        .await
+        .expect("Request recording is disabled on the email server.");
+    let keys: Vec<String> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/emails")
+        .map(|request| {
+            request
+                .headers
+                .get("Idempotency-Key")
+                .expect("The email has no Idempotency-Key.")
+                .to_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(keys, vec![rows[0].0.to_string()]);
 }

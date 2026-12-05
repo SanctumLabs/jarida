@@ -2,8 +2,10 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{NewsletterId, SubscriberId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
+use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
+use crate::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use crate::domain::newsletter::ports::subscription_datastore::{
     EndOutcome, NewsletterSummary, SubscriptionDatastorePort,
 };
@@ -13,9 +15,12 @@ use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_constraint_violation;
 use crate::outbound::datastore::audit;
+use crate::outbound::datastore::outbox_datastore::insert_outbox_message;
+use crate::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -50,6 +55,22 @@ impl SubscriptionDatastore {
     /// * `client` - A configured [`PostgresClient`] instance.
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
+    }
+
+    /// Records the outbox `message` on `tx`, so it commits with the writes it describes.
+    async fn record_message(
+        tx: &mut Transaction<'_, Postgres>,
+        message: &OutboxMessage<NewsletterOutbox>,
+    ) -> Result<(), anyhow::Error> {
+        let payload = JsonNewsletterCodec.encode(message.payload());
+        insert_outbox_message(
+            &mut *tx,
+            &message.id(),
+            message.payload().kind(),
+            message.payload().subject_id(),
+            &payload,
+        )
+        .await
     }
 
     /// Locks the Newsletter `id`'s row `FOR SHARE` until `tx` ends, and returns its status, or
@@ -404,6 +425,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
         event: &AuditEvent,
+        message: &OutboxMessage<NewsletterOutbox>,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -451,6 +473,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         })?;
 
         Self::save_token(&mut tx, subscription, token).await?;
+        Self::record_message(&mut tx, message).await?;
 
         tx.commit()
             .await
@@ -473,6 +496,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         token: &ConfirmationToken,
         expected_requests: usize,
         event: &AuditEvent,
+        message: &OutboxMessage<NewsletterOutbox>,
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
@@ -503,6 +527,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         }
 
         Self::save_token(&mut tx, subscription, token).await?;
+        Self::record_message(&mut tx, message).await?;
 
         tx.commit()
             .await

@@ -388,7 +388,7 @@ mod tests {
         let datastore = FakeDatastore::with(vec![message(OutboxKind::AdminInvite, 1)]);
         let service = OutboxService::new(
             datastore.clone(),
-            NoDelivery,
+            ScriptedHandler::returning(vec![]).only(vec![]),
             schedule(),
             5,
             TimeDelta::seconds(120),

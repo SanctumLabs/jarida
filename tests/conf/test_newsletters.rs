@@ -8,17 +8,33 @@ use jarida_lib::domain::access::ports::access_datastore::AccessDatastorePort;
 use jarida_lib::domain::access::values::PasswordHash;
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
+use jarida_lib::domain::newsletter::entities::subscription::Subscription;
+use jarida_lib::domain::newsletter::outbox::NewsletterOutbox;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
+use jarida_lib::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use jarida_lib::domain::newsletter::values::description::Description;
 use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::slug::Slug;
+use jarida_lib::domain::outbox::values::OutboxMessage;
 use jarida_lib::domain::shared::ids::AccountId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::access_datastore::AccessDatastore;
 use jarida_lib::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use uuid::Uuid;
+
+/// The outbox message that owes `subscription`'s Confirmation Request, which carries `token`.
+/// A test that writes a Subscription straight through the datastore passes it along.
+pub fn confirmation_request(
+    subscription: &Subscription,
+    token: &ConfirmationToken,
+) -> OutboxMessage<NewsletterOutbox> {
+    OutboxMessage::new(NewsletterOutbox::ConfirmationRequest {
+        subscription_id: *subscription.id(),
+        token: token.clone(),
+    })
+}
 
 /// Creates, publishes and deletes Newsletters in one test database, as an Owner of its own.
 #[derive(Debug, Clone)]

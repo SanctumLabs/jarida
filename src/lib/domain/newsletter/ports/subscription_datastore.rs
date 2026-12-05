@@ -2,6 +2,7 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
+use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::dto::confirm_request::ConfirmError;
 use crate::domain::newsletter::ports::dto::subscribe_request::SubscribeError;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -9,6 +10,7 @@ use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
+use crate::domain::outbox::values::OutboxMessage;
 use chrono::{DateTime, Utc};
 
 /// What Subscribe and Confirm need to know about a Newsletter: whether it accepts them, and what
@@ -52,6 +54,10 @@ pub enum EndOutcome {
 /// re-checks the Newsletter's status atomically with writing, and a write and a change of the
 /// Newsletter's status are serialised: once a Delete has committed, no Subscribe write for that
 /// Newsletter succeeds.
+///
+/// A write that stores a Confirmation Token also takes the outbox `message` that owes its
+/// Confirmation Request, and MUST record it in the same transaction, after the writes it
+/// describes: the token and the message commit together or not at all.
 ///
 /// Every write takes the [AuditEvent] that describes it and MUST store the event in the same
 /// transaction, recorded before the writes it describes, so the change records of those writes
@@ -106,6 +112,7 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         expected_latest: Option<&SubscriptionId>,
         expected_requests: usize,
         event: &AuditEvent,
+        message: &OutboxMessage<NewsletterOutbox>,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
     /// Asynchronously record another Confirmation Request for an existing Pending [Subscription]:
@@ -127,6 +134,7 @@ pub trait SubscriptionDatastorePort: Send + Sync + Clone + 'static {
         token: &ConfirmationToken,
         expected_requests: usize,
         event: &AuditEvent,
+        message: &OutboxMessage<NewsletterOutbox>,
     ) -> impl Future<Output = Result<(), SubscribeError>> + Send;
 
     /// Asynchronously find the [Subscription] that was given `token`, if any. Its

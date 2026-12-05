@@ -88,8 +88,16 @@ impl TestApp {
             .expect("This app has no storage: use spawn_app_with_storage.")
     }
 
+    /// The stand-in for Resend, for a test that changes how it answers or inspects what it got.
+    pub fn email_server(&self) -> &MockServer {
+        &self.email_server
+    }
+
     /// The Confirmation Tokens in the confirmation emails sent to `email` so far, oldest first.
+    /// Confirmation Requests are sent by the outbox relay after the response, so it first waits
+    /// for every message that is due to settle.
     pub async fn confirmation_tokens(&self, email: &str) -> Vec<String> {
+        self.settle_outbox().await;
         let requests = self
             .email_server
             .received_requests()
@@ -190,7 +198,6 @@ impl TestApp {
     /// # Panics
     ///
     /// When a message is still due after [OUTBOX_SETTLE_WAIT].
-    #[allow(dead_code)] // Used once emails go through the outbox.
     pub async fn settle_outbox(&self) {
         let pool = self.test_db.pool();
         let deadline = Instant::now() + OUTBOX_SETTLE_WAIT;
