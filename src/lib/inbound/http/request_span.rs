@@ -65,7 +65,8 @@ impl RootSpanBuilder for RedactingRootSpanBuilder {
 }
 
 /// `target` (a path and query) with the value of every query parameter whose name contains
-/// `token` (any case) replaced by `[REDACTED]`. Everything else is kept as sent.
+/// `token` (any case) replaced by `[REDACTED]`. Everything else is kept as sent. A name is
+/// decoded before it is checked, as the query extractors decode it, so `t%6Fken` is caught.
 fn redact_target(target: &str) -> String {
     let Some((path, query)) = target.split_once('?') else {
         return target.to_string();
@@ -73,7 +74,7 @@ fn redact_target(target: &str) -> String {
     let query = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if name.to_ascii_lowercase().contains("token") => {
+            Some((name, _)) if decode_name(name).to_lowercase().contains("token") => {
                 format!("{name}={REDACTED}")
             }
             _ => pair.to_string(),
@@ -81,6 +82,32 @@ fn redact_target(target: &str) -> String {
         .collect::<Vec<_>>()
         .join("&");
     format!("{path}?{query}")
+}
+
+/// A query parameter name as `application/x-www-form-urlencoded` decodes it: `+` is a space and
+/// `%XX` a byte. A malformed escape is kept as written, as the extractors keep it.
+fn decode_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => decoded.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(byte) => {
+                        decoded.push(byte);
+                        i += 2;
+                    }
+                    None => decoded.push(b'%'),
+                }
+            }
+            byte => decoded.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 #[cfg(test)]
@@ -154,6 +181,15 @@ mod tests {
             redact_target("/x?page=2&Token=s3cret&reset_token=t&per_page=5"),
             "/x?page=2&Token=[REDACTED]&reset_token=[REDACTED]&per_page=5"
         );
+    }
+
+    #[test]
+    fn an_encoded_name_is_decoded_before_it_is_checked() {
+        assert_eq!(
+            redact_target("/confirm?t%6Fken=s3cret&%54OKEN=x&a%2Btoken=y"),
+            "/confirm?t%6Fken=[REDACTED]&%54OKEN=[REDACTED]&a%2Btoken=[REDACTED]"
+        );
+        assert_eq!(redact_target("/x?to%ken=1&p%="), "/x?to%ken=1&p%=");
     }
 
     #[test]
