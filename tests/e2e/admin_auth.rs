@@ -8,7 +8,11 @@ use jarida_lib::app::cli;
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
 const UNMATCHED_CHANGES: &str = include_str!("../../scripts/database/audit/unmatched_changes.sql");
@@ -335,4 +339,144 @@ async fn the_command_line_says_why_it_refused() {
     .await
     .expect_err("reset the password of an unknown account");
     assert_eq!(unknown.to_string(), "no active account with this email");
+}
+
+/// Invites `ADMIN_EMAIL` as a freshly made Owner and returns the Owner's access token.
+async fn owner_access(app: &TestApp) -> String {
+    create_owner(app).await;
+    login(app, OWNER_EMAIL, OWNER_PASSWORD).await.access
+}
+
+/// The Resend stand-in answers 503 to every send. Inviting is still accepted, and the owed
+/// Invite stays pending for the relay to retry.
+#[tokio::test]
+async fn invite_succeeds_while_resend_answers_503() {
+    let app = spawn_app().await;
+    let owner = owner_access(&app).await;
+    app.email_server().reset().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(app.email_server())
+        .await;
+    let pool = app.get_test_db().pool();
+
+    invite(&app, &owner, ADMIN_EMAIL).await;
+
+    // Wait for the whole 503 round trip: Resend was asked, the attempt failed, and the relay
+    // released the row with its next attempt in the future.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let posts = app
+            .email_server()
+            .received_requests()
+            .await
+            .expect("Request recording is disabled on the email server.")
+            .iter()
+            .filter(|request| request.url.path() == "/emails")
+            .count();
+        let row = sqlx::query(
+            "SELECT status, attempts, claim_id IS NULL AS unclaimed, \
+             locked_until IS NULL AS unlocked, available_at > now() AS later, \
+             last_error IS NOT NULL AS failed \
+             FROM outbox_messages WHERE kind = 'admin_invite'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to read the outbox row.");
+        let status: String = row.get("status");
+        let attempts: i32 = row.get("attempts");
+        let retry_scheduled = row.get::<bool, _>("unclaimed")
+            && row.get::<bool, _>("unlocked")
+            && row.get::<bool, _>("later")
+            && row.get::<bool, _>("failed");
+        if posts >= 1 && status == "pending" && attempts >= 1 && retry_scheduled {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the 503 round trip never finished: {posts} posts, {status} after {attempts} attempts"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The Account and its Invite are stored whatever Resend does.
+    let invited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM invites i JOIN accounts a ON a.id = i.account_id WHERE a.status = 'invited'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(invited, 1);
+}
+
+/// End to end through the relay: the email the relay sends carries a link that accepts the
+/// Invite, the Invite's row id is the message id Resend got as its idempotency key, and the
+/// accepted Admin logs in.
+#[tokio::test]
+async fn the_invite_link_accepts_the_invite() {
+    let app = spawn_app().await;
+    let owner = owner_access(&app).await;
+    let admin_id = invite(&app, &owner, ADMIN_EMAIL).await;
+
+    let tokens = app.invite_tokens().await;
+    assert_eq!(tokens.len(), 1);
+    accept(&app, &tokens[0], ADMIN_PASSWORD).await;
+
+    let admin = login(&app, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let me = get(&app, "/admin/me", &admin.access).await;
+    assert_eq!(me.status().as_u16(), 200);
+    let pool = app.get_test_db().pool();
+    let (invite_id, status): (Uuid, String) = sqlx::query_as(
+        "SELECT i.id, m.status FROM invites i JOIN outbox_messages m ON m.id = i.id \
+         WHERE i.account_id = $1",
+    )
+    .bind(Uuid::parse_str(&admin_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .expect("The Invite has no outbox message of its id.");
+    assert_eq!(status, "delivered");
+    let keys: Vec<String> = app
+        .email_server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/emails")
+        .map(|request| {
+            request
+                .headers
+                .get("Idempotency-Key")
+                .expect("The email has no Idempotency-Key.")
+                .to_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(keys, vec![invite_id.to_string()]);
+}
+
+/// The Invite Token is derived at send time and only emailed: it is in no column of the outbox,
+/// the Invites or the Change Records, however the rows are read.
+#[tokio::test]
+async fn no_invite_token_is_stored_anywhere() {
+    let app = spawn_app().await;
+    let owner = owner_access(&app).await;
+    invite(&app, &owner, ADMIN_EMAIL).await;
+    let token = app.invite_tokens().await[0].clone();
+    let pool = app.get_test_db().pool();
+
+    // Every column of a row, as text, which covers text and jsonb columns alike.
+    for (table, query) in [
+        ("outbox_messages", "SELECT t::text FROM outbox_messages t"),
+        ("invites", "SELECT t::text FROM invites t"),
+        ("change_records", "SELECT t::text FROM change_records t"),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(query).fetch_all(&pool).await.unwrap();
+        assert!(!rows.is_empty(), "{table} has no rows to check");
+        for row in rows {
+            assert!(
+                !row.contains(&token),
+                "the invite token is in {table}: {row}"
+            );
+        }
+    }
 }

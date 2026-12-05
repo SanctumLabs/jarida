@@ -123,6 +123,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn local_and_docker_carry_a_token_key_and_production_does_not() {
+        for environment in [Environment::Local, Environment::Docker] {
+            let settings = load(environment).unwrap();
+            assert!(settings.outbox.validated_token_key().is_ok());
+        }
+        let production = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE).unwrap();
+        let error = production.outbox.validated_token_key().unwrap_err();
+        assert!(
+            error.to_string().contains("APP_OUTBOX__TOKEN_KEY"),
+            "{error}"
+        );
+    }
+
     /// Production's YAML with every secret and URL overridden, so only a field a test overrides
     /// again can be wrong.
     fn load_production(

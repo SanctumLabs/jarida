@@ -571,10 +571,11 @@ mod tests {
     use crate::domain::access::entities::publisher_profile::{
         Change, ProfileChanges, PublisherProfile,
     };
+    use crate::domain::access::outbox::AccessOutbox;
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
-        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
+        RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
         StoredVerification, TakeOverSignUpError, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
@@ -589,7 +590,6 @@ mod tests {
         GetPublisherError, ProfileError, PublisherDetail, RequestReviewError, ReviewError,
         ReviewQueueError, SignUp, VerifyEmailError,
     };
-    use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::ports::publisher_service::PublisherServicePort;
@@ -605,6 +605,9 @@ mod tests {
     use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::outbox::ports::message_tokens::{DerivedToken, MessageTokensPort};
+    use crate::domain::outbox::values::ids::OutboxMessageId;
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
@@ -810,6 +813,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_invite_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &InviteToken,
+        ) -> Result<Option<InviteDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Invites for delivery yet")
+        }
+
         async fn find_account_by_email(
             &self,
             email: &EmailAddress,
@@ -870,6 +881,7 @@ mod tests {
             _expires_at: DateTime<Utc>,
             _now: DateTime<Utc>,
             _event: &AuditEvent,
+            _message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), TakeOverSignUpError> {
             unreachable!("not used by publisher sign-up")
         }
@@ -882,6 +894,7 @@ mod tests {
             _invited_by: &AccountId,
             _expires_at: DateTime<Utc>,
             _event: &AuditEvent,
+            _message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), SaveInviteError> {
             unreachable!("not used by publisher sign-up")
         }
@@ -1309,14 +1322,10 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Default)]
-    struct NoInvites;
+    struct NoMessageTokens;
 
-    impl InviteSenderPort for NoInvites {
-        async fn send_invite(
-            &self,
-            _email: &EmailAddress,
-            _token: &InviteToken,
-        ) -> Result<(), anyhow::Error> {
+    impl MessageTokensPort for NoMessageTokens {
+        fn derive(&self, _id: &OutboxMessageId) -> DerivedToken {
             unreachable!("not used by publisher sign-up")
         }
     }
@@ -1957,7 +1966,7 @@ mod tests {
             f.datastore.clone(),
             f.hasher.clone(),
             FakeTokens,
-            NoInvites,
+            NoMessageTokens,
             LoginRateLimit::new(5, 15).unwrap(),
             InviteExpiry::from_hours(72).unwrap(),
             RefreshTokenLifetime::from_days(7).unwrap(),

@@ -1,4 +1,4 @@
-use crate::domain::access::ports::invite_sender::InviteSenderPort;
+use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
@@ -53,13 +53,15 @@ impl ConfirmationMailerPort for LogEmailSender {
     }
 }
 
-impl InviteSenderPort for LogEmailSender {
+impl AccessMailerPort for LogEmailSender {
     async fn send_invite(
         &self,
+        key: &OutboxMessageId,
         email: &EmailAddress,
         _token: &InviteToken,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SendError> {
         tracing::info!(
+            message_id = %key.as_uuid(),
             recipient_domain = %domain_of(email),
             "email.provider is log, so the invite was not sent; the invite link is withheld \
              because it carries a credential"
@@ -133,7 +135,6 @@ impl PublisherNotifierPort for LogEmailSender {
 #[cfg(test)]
 mod tests {
     use super::LogEmailSender;
-    use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::shared::values::email::EmailAddress;
@@ -169,7 +170,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_log_sender_logs_no_token_in_debug() {
+    async fn the_access_mailer_logs_the_message_and_domain_but_not_the_token() {
+        use crate::domain::access::ports::access_mailer::AccessMailerPort;
+        use crate::domain::outbox::values::ids::OutboxMessageId;
+
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
@@ -177,19 +181,23 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
         let token = InviteToken::generate();
-        let sender = sender();
+        let key = OutboxMessageId::new();
 
-        sender
-            .send_invite(&EmailAddress::new("ada@example.com").unwrap(), &token)
-            .await
-            .unwrap();
+        AccessMailerPort::send_invite(
+            &sender(),
+            &key,
+            &EmailAddress::new("ada@example.com").unwrap(),
+            &token,
+        )
+        .await
+        .unwrap();
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains(&key.as_uuid().to_string()), "{logged}");
         assert!(logged.contains("example.com"), "{logged}");
-        for output in [logged, format!("{sender:?}"), format!("{token:?}")] {
-            assert!(!output.contains(token.as_ref()), "{output}");
-            assert!(!output.contains("token="), "{output}");
-        }
+        assert!(!logged.contains("ada@"), "{logged}");
+        assert!(!logged.contains(token.as_ref()), "{logged}");
+        assert!(!logged.contains("token="), "{logged}");
     }
 
     #[tokio::test]

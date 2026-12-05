@@ -5,6 +5,7 @@ Module `service` provides the canonical implementation of the [AuthenticationSer
 
 use crate::domain::access::entities::account::{Account, ReinviteRefused};
 use crate::domain::access::entities::id::SessionId;
+use crate::domain::access::outbox::AccessOutbox;
 use crate::domain::access::ports::access_datastore::{
     AcceptInviteStoreError, AccessDatastorePort, InsertOwnerError, RemoveAccountStoreError,
     RotateOutcome, SaveInviteError, StartSessionError, TakeOverSignUpError,
@@ -25,13 +26,14 @@ use crate::domain::access::ports::dto::authenticated_account::{
 use crate::domain::access::ports::dto::login_request::{
     AuthenticateError, IssuedTokens, LoginError, LoginRequest, LogoutError, RefreshError,
 };
-use crate::domain::access::ports::invite_sender::InviteSenderPort;
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
 use crate::domain::access::values::{
     AccountStatus, InviteExpiry, InviteToken, LoginRateLimit, PasswordHash, RefreshToken,
     RefreshTokenLifetime, Role,
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
@@ -39,34 +41,34 @@ use chrono::{DateTime, Utc};
 /// Canonical implementation of the [AuthenticationServicePort] and [AdminServicePort] ports,
 /// through which the access domain is consumed.
 #[derive(Debug, Clone)]
-pub struct AccessService<D, H, T, I>
+pub struct AccessService<D, H, T, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
     T: AccessTokensPort,
-    I: InviteSenderPort,
+    K: MessageTokensPort,
 {
     datastore: D,
     hasher: H,
     tokens: T,
-    invites: I,
+    message_tokens: K,
     login_limit: LoginRateLimit,
     invite_expiry: InviteExpiry,
     refresh_lifetime: RefreshTokenLifetime,
 }
 
-impl<D, H, T, I> AccessService<D, H, T, I>
+impl<D, H, T, K> AccessService<D, H, T, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
     T: AccessTokensPort,
-    I: InviteSenderPort,
+    K: MessageTokensPort,
 {
     pub fn new(
         datastore: D,
         hasher: H,
         tokens: T,
-        invites: I,
+        message_tokens: K,
         login_limit: LoginRateLimit,
         invite_expiry: InviteExpiry,
         refresh_lifetime: RefreshTokenLifetime,
@@ -75,7 +77,7 @@ where
             datastore,
             hasher,
             tokens,
-            invites,
+            message_tokens,
             login_limit,
             invite_expiry,
             refresh_lifetime,
@@ -137,18 +139,33 @@ where
         Ok(Some(IssuedTokens { access, refresh }))
     }
 
-    /// Commit the new Invite for `account`, then send it. Every path that invites goes through
-    /// here: the Invite is stored (revoking any earlier usable one) before the email is sent, so
-    /// a failed send leaves an Invite that can be resent. This is the step an outbox relay would
-    /// replace.
+    /// The outbox message that owes `account`'s Invite email, and the Invite Token derived from
+    /// its id. The Invite is stored under the message's id with only the token's digest, so the
+    /// relay finds it and derives the same token again when it sends.
+    fn invite_message(
+        &self,
+        account: &Account,
+    ) -> Result<(OutboxMessage<AccessOutbox>, InviteToken), anyhow::Error> {
+        let message = OutboxMessage::new(AccessOutbox::AdminInvite {
+            account_id: account.id(),
+        });
+        let derived = self.message_tokens.derive(&message.id());
+        let token = InviteToken::new(derived.as_str())
+            .map_err(|_| anyhow::anyhow!("the derived invite token is not well formed"))?;
+        Ok((message, token))
+    }
+
+    /// Commit the new Invite for `account`, with the outbox message that owes its email, in one
+    /// write. Every path that invites goes through here. The relay sends the email after the
+    /// commit, so an email provider that is down never fails or delays an Invite.
     ///
     /// # Errors
     ///
     /// - [SaveInviteError::EmailTaken] if `account` is new and another Account took its Email
-    ///   Address first. Nothing was stored or sent.
+    ///   Address first. Nothing was stored.
     /// - [SaveInviteError::StatusChanged] if the Account is no longer in `read_status`, the
-    ///   Account Status the caller read. Nothing was stored or sent.
-    /// - [SaveInviteError::Unknown] for any other failure to store the Invite, or to send it.
+    ///   Account Status the caller read. Nothing was stored.
+    /// - [SaveInviteError::Unknown] for any other failure to store the Invite.
     async fn issue_invite(
         &self,
         caller: &AuthenticatedAccount,
@@ -157,7 +174,7 @@ where
         action: AuditAction,
     ) -> Result<(), SaveInviteError> {
         let now = Utc::now();
-        let token = InviteToken::generate();
+        let (message, token) = self.invite_message(account)?;
         let event = AuditEvent::now(caller.actor(), action, Resource::account(&account.id()));
         self.datastore
             .save_invite(
@@ -167,12 +184,12 @@ where
                 &caller.account.id(),
                 self.invite_expiry.expires_at(&now),
                 &event,
+                &message,
             )
-            .await?;
-        Ok(self.invites.send_invite(account.email(), &token).await?)
+            .await
     }
 
-    /// Takes over the abandoned sign-up that `account` was, now an Invited Admin, and sends its
+    /// Takes over the abandoned sign-up that `account` was, now an Invited Admin, and records its
     /// Invite. The datastore judges, under the Account's lock, that no verification link is live.
     async fn take_over_sign_up(
         &self,
@@ -180,7 +197,7 @@ where
         account: &Account,
     ) -> Result<(), TakeOverSignUpError> {
         let now = Utc::now();
-        let token = InviteToken::generate();
+        let (message, token) = self.invite_message(account)?;
         let event = AuditEvent::now(
             caller.actor(),
             AuditAction::AccountInvited,
@@ -195,18 +212,18 @@ where
                 self.invite_expiry.expires_at(&now),
                 now,
                 &event,
+                &message,
             )
-            .await?;
-        Ok(self.invites.send_invite(account.email(), &token).await?)
+            .await
     }
 }
 
-impl<D, H, T, I> AdminServicePort for AccessService<D, H, T, I>
+impl<D, H, T, K> AdminServicePort for AccessService<D, H, T, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
     T: AccessTokensPort,
-    I: InviteSenderPort,
+    K: MessageTokensPort,
 {
     #[tracing::instrument(name = "Create owner", skip_all)]
     async fn create_owner(&self, req: &CreateOwnerRequest) -> Result<Account, CreateOwnerError> {
@@ -439,12 +456,12 @@ fn may_manage_admins(caller: &AuthenticatedAccount) -> bool {
     caller.account.role().can_manage_admins()
 }
 
-impl<D, H, T, I> AuthenticationServicePort for AccessService<D, H, T, I>
+impl<D, H, T, K> AuthenticationServicePort for AccessService<D, H, T, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
     T: AccessTokensPort,
-    I: InviteSenderPort,
+    K: MessageTokensPort,
 {
     #[tracing::instrument(name = "Log in", skip_all)]
     async fn login(&self, req: &LoginRequest) -> Result<IssuedTokens, LoginError> {
@@ -615,10 +632,11 @@ mod tests {
     use crate::domain::access::entities::account::Account;
     use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
     use crate::domain::access::entities::publisher_profile::PublisherProfile;
+    use crate::domain::access::outbox::AccessOutbox;
     use crate::domain::access::ports::access_datastore::{
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
-        InsertPublisherError, RemoveAccountStoreError, RequestOutcome, RotateOutcome,
-        SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
+        InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
+        RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
         StoredVerification, TakeOverSignUpError, UnpublishCause,
     };
     use crate::domain::access::ports::access_tokens::{
@@ -640,7 +658,6 @@ mod tests {
         AuthenticateError, LoginError, LoginRequest, RefreshError,
     };
     use crate::domain::access::ports::dto::publisher::PublisherDetail;
-    use crate::domain::access::ports::invite_sender::InviteSenderPort;
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::values::{
         AccessToken, AccountStatus, DisplayName, InviteExpiry, InviteToken, IssuedAccessToken,
@@ -650,6 +667,11 @@ mod tests {
     use crate::domain::audit::{Actor, AuditAction, AuditEvent};
     use crate::domain::newsletter::ports::dto::newsletter::Page;
     use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+    use crate::domain::outbox::ports::message_tokens::{DerivedToken, MessageTokensPort};
+    use crate::domain::outbox::values::ids::OutboxMessageId;
+    use crate::domain::outbox::values::outbox_kind::OutboxKind;
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
+    use crate::domain::outbox::values::outbox_payload::OutboxPayload;
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
@@ -710,6 +732,8 @@ mod tests {
         accounts: Vec<Account>,
         hashes: Vec<(AccountId, PasswordHash)>,
         invites: Vec<StoredInvite>,
+        /// Every outbox message recorded, in order, with the Invite it came with.
+        outbox: Vec<(OutboxMessageId, AccessOutbox)>,
         sessions: Vec<(SessionId, StoredSession)>,
         tokens: Vec<StoredToken>,
         attempts: Vec<(EmailAddress, Attempt)>,
@@ -752,6 +776,11 @@ mod tests {
 
         fn audit(&self) -> Vec<AuditEvent> {
             self.state.lock().unwrap().audit.clone()
+        }
+
+        /// The outbox messages recorded so far, oldest first.
+        fn messages(&self) -> Vec<(OutboxMessageId, AccessOutbox)> {
+            self.state.lock().unwrap().outbox.clone()
         }
 
         fn with_profile(&self, profile: &PublisherProfile) {
@@ -913,6 +942,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_invite_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &InviteToken,
+        ) -> Result<Option<InviteDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Invites for delivery yet")
+        }
+
         async fn find_account_by_email(
             &self,
             email: &EmailAddress,
@@ -998,6 +1035,7 @@ mod tests {
             expires_at: DateTime<Utc>,
             now: DateTime<Utc>,
             event: &AuditEvent,
+            message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), TakeOverSignUpError> {
             let mut state = self.state.lock().unwrap();
             if let Some((id, link_expires_at)) = state.before_next_takeover.take() {
@@ -1041,13 +1079,14 @@ mod tests {
                 link.2 = false;
             }
             state.invites.push(StoredInvite {
-                id: InviteId::new(),
+                id: InviteId::from(message.id().as_uuid()),
                 account_id: account.id(),
                 token: token.clone(),
                 expires_at,
                 used: false,
                 revoked: false,
             });
+            state.outbox.push((message.id(), message.payload().clone()));
             Ok(())
         }
 
@@ -1059,6 +1098,7 @@ mod tests {
             _invited_by: &AccountId,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
+            message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), SaveInviteError> {
             let mut state = self.state.lock().unwrap();
             // A concurrent write that commits first: an Invite of the racer, or its removal.
@@ -1095,13 +1135,14 @@ mod tests {
             Self::store_account(&mut state, account);
             Self::revoke_usable_invites(&mut state, &account.id());
             state.invites.push(StoredInvite {
-                id: InviteId::new(),
+                id: InviteId::from(message.id().as_uuid()),
                 account_id: account.id(),
                 token: token.clone(),
                 expires_at,
                 used: false,
                 revoked: false,
             });
+            state.outbox.push((message.id(), message.payload().clone()));
             state.audit.push(event.clone());
             Ok(())
         }
@@ -1531,44 +1572,25 @@ mod tests {
         }
     }
 
+    /// Derives a well-formed token from the message id alone, so a test can recompute the token
+    /// of any message the datastore recorded.
     #[derive(Debug, Clone, Default)]
-    struct RecordingInviteSender {
-        sent: Arc<Mutex<Vec<(EmailAddress, InviteToken)>>>,
-        fail: bool,
-    }
+    struct FakeMessageTokens;
 
-    impl RecordingInviteSender {
-        fn failing() -> Self {
-            Self {
-                fail: true,
-                ..Self::default()
-            }
-        }
-
-        fn sent(&self) -> Vec<(EmailAddress, InviteToken)> {
-            self.sent.lock().unwrap().clone()
+    impl MessageTokensPort for FakeMessageTokens {
+        fn derive(&self, id: &OutboxMessageId) -> DerivedToken {
+            let simple = id.as_uuid().simple().to_string();
+            DerivedToken::new(format!("{simple}{simple}"))
         }
     }
 
-    impl InviteSenderPort for RecordingInviteSender {
-        async fn send_invite(
-            &self,
-            email: &EmailAddress,
-            token: &InviteToken,
-        ) -> Result<(), anyhow::Error> {
-            if self.fail {
-                return Err(anyhow::anyhow!("the mail server is down"));
-            }
-            self.sent
-                .lock()
-                .unwrap()
-                .push((email.clone(), token.clone()));
-            Ok(())
-        }
+    /// The Invite Token the fake derives for `id`.
+    fn invite_token_of(id: &OutboxMessageId) -> InviteToken {
+        InviteToken::new(FakeMessageTokens.derive(id).as_str()).unwrap()
     }
 
     type TestService =
-        AccessService<InMemoryAccessDatastore, PlainHasher, FakeTokens, RecordingInviteSender>;
+        AccessService<InMemoryAccessDatastore, PlainHasher, FakeTokens, FakeMessageTokens>;
 
     const PASSWORD: &str = "correct horse battery";
 
@@ -1576,24 +1598,19 @@ mod tests {
         service: TestService,
         datastore: InMemoryAccessDatastore,
         hasher: PlainHasher,
-        sender: RecordingInviteSender,
     }
 
     fn fixture() -> Fixture {
-        fixture_with(RecordingInviteSender::default())
+        build_fixture(PlainHasher::default())
     }
 
-    fn fixture_with(sender: RecordingInviteSender) -> Fixture {
-        build_fixture(sender, PlainHasher::default())
-    }
-
-    fn build_fixture(sender: RecordingInviteSender, hasher: PlainHasher) -> Fixture {
+    fn build_fixture(hasher: PlainHasher) -> Fixture {
         let datastore = InMemoryAccessDatastore::default();
         let service = AccessService::new(
             datastore.clone(),
             hasher.clone(),
             FakeTokens,
-            sender.clone(),
+            FakeMessageTokens,
             LoginRateLimit::new(5, 15).unwrap(),
             InviteExpiry::from_hours(72).unwrap(),
             RefreshTokenLifetime::from_days(7).unwrap(),
@@ -1602,7 +1619,6 @@ mod tests {
             service,
             datastore,
             hasher,
-            sender,
         }
     }
 
@@ -1764,7 +1780,7 @@ mod tests {
             delay: Some(std::time::Duration::from_millis(20)),
             ..PlainHasher::default()
         };
-        let f = build_fixture(RecordingInviteSender::default(), hasher);
+        let f = build_fixture(hasher);
         active_owner(&f);
 
         // A burst that arrives while the first checks are still running.
@@ -2073,8 +2089,9 @@ mod tests {
         AcceptInviteRequest::new(token.clone(), password(NEW_PASSWORD))
     }
 
+    /// The Invite Token the last recorded message's email would carry.
     fn last_token(f: &Fixture) -> InviteToken {
-        f.sender.sent().last().unwrap().1.clone()
+        invite_token_of(&f.datastore.messages().last().unwrap().0)
     }
 
     #[tokio::test]
@@ -2187,7 +2204,7 @@ mod tests {
         let admin = admin_caller(&f);
         let accounts = f.datastore.accounts();
         let audit = f.datastore.audit().len();
-        let sent = f.sender.sent().len();
+        let recorded = f.datastore.messages().len();
         let invites = f.datastore.invites_of(&target.id());
 
         assert_matches!(
@@ -2227,13 +2244,13 @@ mod tests {
 
         assert_eq!(f.datastore.accounts(), accounts);
         assert_eq!(f.datastore.audit().len(), audit);
-        assert_eq!(f.sender.sent().len(), sent);
+        assert_eq!(f.datastore.messages().len(), recorded);
         assert_eq!(f.datastore.invites_of(&target.id()).len(), invites.len());
         assert!(f.datastore.invites_of(&target.id())[0].is_usable(Utc::now()));
     }
 
     #[tokio::test]
-    async fn inviting_a_new_email_creates_an_invited_admin_and_sends_the_token() {
+    async fn inviting_a_new_email_creates_an_invited_admin_and_records_its_invite() {
         let f = fixture();
         let owner = owner_caller(&f);
         let before = Utc::now();
@@ -2244,12 +2261,17 @@ mod tests {
         assert_eq!(account.role(), Role::Admin);
         assert_eq!(account.status(), AccountStatus::Invited);
         assert!(f.datastore.accounts().contains(&account));
-        let sent = f.sender.sent();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, invitee());
+        let messages = f.datastore.messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].1,
+            AccessOutbox::AdminInvite {
+                account_id: account.id()
+            }
+        );
         let invites = f.datastore.invites_of(&account.id());
         assert_eq!(invites.len(), 1);
-        assert_eq!(invites[0].token, sent[0].1);
+        assert_eq!(invites[0].token, last_token(&f));
         assert!(invites[0].expires_at >= before + TimeDelta::hours(72));
         assert!(invites[0].expires_at <= after + TimeDelta::hours(72));
         let audit = f.datastore.audit();
@@ -2268,8 +2290,12 @@ mod tests {
         let second = f.service.invite_admin(&owner, &invitee()).await.unwrap();
 
         assert_eq!(second.id(), first.id());
-        assert_eq!(f.sender.sent().len(), 2);
-        assert_ne!(f.sender.sent()[0].1, f.sender.sent()[1].1);
+        let messages = f.datastore.messages();
+        assert_eq!(messages.len(), 2);
+        assert_ne!(
+            invite_token_of(&messages[0].0),
+            invite_token_of(&messages[1].0)
+        );
         let audit = f.datastore.audit();
         assert_eq!(audit[1].action(), AuditAction::InviteResent);
         assert_eq!(
@@ -2300,7 +2326,7 @@ mod tests {
             .filter(|a| a.email() == &invitee())
             .collect();
         assert_eq!(same_email.len(), 1);
-        assert_eq!(f.sender.sent().len(), 1);
+        assert_eq!(f.datastore.messages().len(), 1);
         assert_eq!(
             f.datastore.audit().last().unwrap().action(),
             AuditAction::InviteResent
@@ -2312,7 +2338,7 @@ mod tests {
             invites.iter().filter(|i| i.is_usable(Utc::now())).count(),
             1
         );
-        assert_eq!(f.sender.sent()[0].1, invites[1].token);
+        assert_eq!(last_token(&f), invites[1].token);
     }
 
     #[tokio::test]
@@ -2338,7 +2364,7 @@ mod tests {
                 .all(|i| !i.is_usable(Utc::now()))
         );
         assert_eq!(f.datastore.audit().len(), audit);
-        assert_eq!(f.sender.sent().len(), 1);
+        assert_eq!(f.datastore.messages().len(), 1);
     }
 
     #[tokio::test]
@@ -2350,7 +2376,7 @@ mod tests {
         let result = f.service.invite_admin(&owner, &email()).await;
 
         assert_matches!(result, Err(InviteAdminError::AlreadyActive));
-        assert!(f.sender.sent().is_empty());
+        assert!(f.datastore.messages().is_empty());
         assert_eq!(f.datastore.audit().len(), audit);
     }
 
@@ -2399,7 +2425,15 @@ mod tests {
             assert!(!f.datastore.has_live_verification_link(&publisher.id()));
             let invites = f.datastore.invites_of(&publisher.id());
             assert_eq!(invites.len(), 1);
-            assert_eq!(f.sender.sent(), vec![(invitee(), invites[0].token.clone())]);
+            let messages = f.datastore.messages();
+            assert_eq!(
+                messages.iter().map(|m| m.1.clone()).collect::<Vec<_>>(),
+                vec![AccessOutbox::AdminInvite {
+                    account_id: publisher.id()
+                }]
+            );
+            assert_eq!(invites[0].id.as_uuid(), messages[0].0.as_uuid());
+            assert_eq!(invites[0].token, invite_token_of(&messages[0].0));
             let audit = f.datastore.audit();
             let event = audit.last().unwrap();
             assert_eq!(event.action(), AuditAction::AccountInvited);
@@ -2440,7 +2474,7 @@ mod tests {
         );
         assert!(f.datastore.has_live_verification_link(&publisher.id()));
         assert!(f.datastore.invites_of(&publisher.id()).is_empty());
-        assert!(f.sender.sent().is_empty());
+        assert!(f.datastore.messages().is_empty());
         assert_eq!(f.datastore.audit().len(), audit);
     }
 
@@ -2464,7 +2498,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.role(), Role::Publisher);
-        assert!(f.sender.sent().is_empty());
+        assert!(f.datastore.messages().is_empty());
     }
 
     #[tokio::test]
@@ -2494,7 +2528,7 @@ mod tests {
             assert_eq!(stored.role(), Role::Publisher, "{status:?}");
             assert_eq!(stored.status(), status, "{status:?}");
             assert!(f.datastore.invites_of(&publisher.id()).is_empty());
-            assert!(f.sender.sent().is_empty());
+            assert!(f.datastore.messages().is_empty());
             assert_eq!(f.datastore.audit().len(), audit, "{status:?}");
         }
     }
@@ -2511,7 +2545,7 @@ mod tests {
         assert_eq!(again.id(), first.id());
         assert_eq!(again.status(), AccountStatus::Invited);
         assert_eq!(f.datastore.accounts().len(), 2);
-        assert_eq!(f.sender.sent().len(), 2);
+        assert_eq!(f.datastore.messages().len(), 2);
         assert_eq!(
             f.datastore.audit().last().unwrap().action(),
             AuditAction::AccountInvited
@@ -2602,7 +2636,7 @@ mod tests {
             f.service.resend_invite(&owner, &owner.account.id()).await,
             Err(InviteAdminError::AlreadyActive)
         );
-        assert_eq!(f.sender.sent().len(), 1);
+        assert_eq!(f.datastore.messages().len(), 1);
     }
 
     #[tokio::test]
@@ -2898,36 +2932,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_invite_email_leaves_the_invite_resendable() {
-        let f = fixture_with(RecordingInviteSender::failing());
+    async fn an_invite_records_one_admin_invite_message_whose_token_derives_from_it() {
+        let f = fixture();
         let owner = owner_caller(&f);
 
-        let result = f.service.invite_admin(&owner, &invitee()).await;
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
 
-        assert_matches!(result, Err(InviteAdminError::Unknown(_)));
-        let stored = f
-            .datastore
-            .find_account_by_email(&invitee())
+        let messages = f.datastore.messages();
+        assert_eq!(messages.len(), 1);
+        let (id, payload) = &messages[0];
+        assert_eq!(payload.kind(), OutboxKind::AdminInvite);
+        assert_eq!(payload.subject_id(), account.id().as_uuid());
+        // The Invite is stored under the message id, with the token derived from that id.
+        let invites = f.datastore.invites_of(&account.id());
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].id.as_uuid(), id.as_uuid());
+        assert_eq!(invites[0].token, invite_token_of(id));
+        // Nothing needs the email to have gone out for the Invite to be accepted.
+        assert_ok!(f.service.accept_invite(&accept(&invite_token_of(id))).await);
+    }
+
+    #[tokio::test]
+    async fn every_invite_of_one_account_records_its_own_message() {
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let account = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+
+        f.service
+            .resend_invite(&owner, &account.id())
             .await
-            .unwrap()
-            .expect("the account exists");
-        assert_eq!(stored.status(), AccountStatus::Invited);
-        assert_eq!(f.datastore.invites_of(&stored.id()).len(), 1);
+            .unwrap();
 
-        // The same store, with a working sender.
-        let working = RecordingInviteSender::default();
-        let service = AccessService::new(
-            f.datastore.clone(),
-            PlainHasher::default(),
-            FakeTokens,
-            working.clone(),
-            LoginRateLimit::new(5, 15).unwrap(),
-            InviteExpiry::from_hours(72).unwrap(),
-            RefreshTokenLifetime::from_days(7).unwrap(),
+        let messages = f.datastore.messages();
+        assert_eq!(messages.len(), 2);
+        assert_ne!(messages[0].0, messages[1].0);
+        let invites = f.datastore.invites_of(&account.id());
+        assert_eq!(
+            invites.iter().map(|i| i.id.as_uuid()).collect::<Vec<_>>(),
+            messages.iter().map(|m| m.0.as_uuid()).collect::<Vec<_>>()
         );
-        service.resend_invite(&owner, &stored.id()).await.unwrap();
-        let (to, token) = working.sent().pop().unwrap();
-        assert_eq!(to, invitee());
-        assert_ok!(service.accept_invite(&accept(&token)).await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_invite_records_nothing() {
+        // EmailTaken and StatusChanged: a racer commits first, and the retry decides again.
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let racer = Account::invited_admin(invitee());
+        f.datastore.before_next_invite_save(racer.clone());
+        f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        // The racer stored its own Invite directly, so only the retry recorded a message.
+        assert_eq!(f.datastore.messages().len(), 1);
+
+        // StatusChanged on a resend: the Account was removed after the read.
+        let f = fixture();
+        let owner = owner_caller(&f);
+        let invited = f.service.invite_admin(&owner, &invitee()).await.unwrap();
+        let mut removed = invited.clone();
+        removed.remove();
+        f.datastore.before_next_invite_save(removed);
+        assert_matches!(
+            f.service.resend_invite(&owner, &invited.id()).await,
+            Err(InviteAdminError::NotFound)
+        );
+        assert_eq!(f.datastore.messages().len(), 1);
+
+        // SignUpPending on a takeover: a live verification link.
+        let f = fixture();
+        let owner = owner_caller(&f);
+        unverified_sign_up(&f, Some(Utc::now() + TimeDelta::hours(1)));
+        assert_matches!(
+            f.service.invite_admin(&owner, &invitee()).await,
+            Err(InviteAdminError::SignUpPending)
+        );
+        assert!(f.datastore.messages().is_empty());
+
+        // An Account that cannot be invited at all.
+        let f = fixture();
+        let owner = owner_caller(&f);
+        assert_matches!(
+            f.service.invite_admin(&owner, &email()).await,
+            Err(InviteAdminError::AlreadyActive)
+        );
+        assert!(f.datastore.messages().is_empty());
     }
 }

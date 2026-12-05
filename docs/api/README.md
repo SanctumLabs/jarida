@@ -641,6 +641,16 @@ APP_SUBSCRIPTIONS__UNSUBSCRIBE_URL=https://example.com/unsubscribe
 Rotating `unsubscribe_secret_key` invalidates every Unsubscribe link already sent: each answers
 `404` until the Subscriber is sent a new one. `local.yaml` and `docker.yaml` carry a development key.
 
+Production also sets the key that derives invite and verification tokens from outbox message ids,
+and startup fails if it is missing or shorter than 32 bytes:
+
+```sh
+APP_OUTBOX__TOKEN_KEY=...   # at least 32 bytes, random
+```
+
+Rotating `outbox.token_key` invalidates every invite and verification link already sent.
+`local.yaml` and `docker.yaml` carry a development key.
+
 The bucket must serve its objects publicly (or through a CDN) at `cdn_base_url`: the server
 never proxies images.
 
@@ -690,6 +700,8 @@ The server binary also creates the first Owner and resets passwords. It reads th
 configuration as the server (`APP_ENVIRONMENT` and `APP_` variables), connects as the same
 database role, and records an Audit Event with the command line and `$USER` as Actor. With no
 command, it serves the API.
+
+In production the command line needs `APP_OUTBOX__TOKEN_KEY` set, as the server does, because Invite Tokens are derived with it.
 
 ```sh
 # Create an Active Owner. Refused if an Account has the email.

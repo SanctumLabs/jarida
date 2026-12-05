@@ -230,8 +230,11 @@ impl TestApp {
     }
 
     /// The Invite Tokens in the Invite emails sent so far, oldest first. Invite Tokens are stored
-    /// only as digests, so the emails are the one place a test can read them.
+    /// only as digests, so the emails are the one place a test can read them. Invites are sent by
+    /// the outbox relay after the response, so it first waits for every message that is due to
+    /// settle.
     pub async fn invite_tokens(&self) -> Vec<String> {
+        self.settle_outbox().await;
         let requests = self
             .email_server
             .received_requests()
@@ -316,6 +319,7 @@ async fn spawn(with_storage: bool) -> TestApp {
         }
         // Poll fast, so tests that wait for the relay do not wait a second per hop.
         c.outbox.poll_interval_milliseconds = 20;
+        c.outbox.token_key = Some("a-test-outbox-token-key-of-32-bytes!".to_string().into());
         c.email.provider = EmailProvider::Resend;
         c.email.resend = Some(ResendSettings {
             base_url: email_server.uri(),
