@@ -88,9 +88,31 @@ impl IssueDatastore {
         Ok(tx)
     }
 
+    /// The Issue `id` as `tx` sees it.
+    pub(crate) async fn find_in(
+        tx: &mut Transaction<'static, Postgres>,
+        id: &IssueId,
+    ) -> Result<Option<Issue>, anyhow::Error> {
+        sqlx::query_as!(
+            IssueRow,
+            r#"SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,
+                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,
+                i.rendered_text, i.postal_address, i.version,
+                coalesce(f.audience_count, 0) AS "audience_count!"
+            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            WHERE i.id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to look up issue {}", id.as_uuid()))?
+        .map(Issue::try_from)
+        .transpose()
+    }
+
     /// Stores `issue` over `read`, refusing with [SaveIssueError::Changed] unless the stored
     /// Issue is still at `read`'s version.
-    async fn write(
+    pub(crate) async fn write(
         tx: &mut Transaction<'static, Postgres>,
         issue: &Issue,
         read: &Issue,

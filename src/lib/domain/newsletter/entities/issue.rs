@@ -177,6 +177,16 @@ impl Issue {
         Ok(())
     }
 
+    /// Cancels it with no Account acting, because its Newsletter stopped being Published while
+    /// it was Sending: nobody may receive it any more.
+    pub fn withdraw(&mut self, at: DateTime<Utc>) -> Result<(), WrongIssueStatus> {
+        self.require(IssueStatus::Sending)?;
+        self.status = IssueStatus::Cancelled;
+        self.cancelled = Some(Cancellation { at, by: None });
+        self.version = self.version.next();
+        Ok(())
+    }
+
     /// Every Issue Email owed for it has been recorded.
     pub fn finish_sending(&mut self) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Sending)?;
@@ -352,11 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_issue_is_cancelled_by_no_account() {
+        let mut issue = in_status(Sending);
+        let before = issue.version();
+
+        issue.withdraw(stamp(3).at).unwrap();
+
+        assert_eq!(issue.status(), Cancelled);
+        assert_eq!(
+            issue.cancelled().map(|c| (c.at, c.by)),
+            Some((stamp(3).at, None))
+        );
+        assert_eq!(issue.version(), before.next());
+    }
+
+    #[test]
     fn only_a_sending_issue_can_be_cancelled_or_finished() {
         for status in [Draft, Sent, Cancelled] {
             let mut issue = in_status(status);
             assert_eq!(issue.cancel(stamp(3)), Err(WrongIssueStatus(status)));
             assert_eq!(issue.finish_sending(), Err(WrongIssueStatus(status)));
+            assert_eq!(issue.withdraw(stamp(3).at), Err(WrongIssueStatus(status)));
             assert_eq!(issue.status(), status);
         }
         let cancelled = in_status(Cancelled);

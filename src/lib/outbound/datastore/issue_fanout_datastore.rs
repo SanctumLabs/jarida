@@ -9,6 +9,7 @@ use anyhow::Context;
 use uuid::Uuid;
 
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId, SubscriptionId};
+use crate::domain::newsletter::entities::issue::{Issue, WrongIssueStatus};
 use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::issue_fanout::{
     ChunkOutcome, FanoutClaim, FanoutEvents, IssueFanoutPort,
@@ -18,6 +19,7 @@ use crate::domain::outbox::values::ids::OutboxMessageId;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::audit;
+use crate::outbound::datastore::issue_datastore::IssueDatastore;
 
 #[derive(Debug, Clone)]
 pub struct IssueFanoutDatastore<C> {
@@ -28,6 +30,25 @@ pub struct IssueFanoutDatastore<C> {
 impl<C: NewsletterOutboxCodecPort> IssueFanoutDatastore<C> {
     pub fn new(client: PostgresClient, codec: C) -> Self {
         Self { client, codec }
+    }
+
+    /// Applies the entity's own transition `change` to the Issue as stored in `tx` (which the
+    /// chunk holds locked), and stores the result through the Issue datastore's version-fenced
+    /// write, so the rule stays the domain's and the write lands in this transaction.
+    async fn transition(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        id: &IssueId,
+        change: impl FnOnce(&mut Issue) -> Result<(), WrongIssueStatus>,
+    ) -> Result<(), anyhow::Error> {
+        let read = IssueDatastore::find_in(tx, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("issue {} vanished mid-fan-out", id.as_uuid()))?;
+        let mut issue = read.clone();
+        change(&mut issue)
+            .map_err(|e| anyhow::anyhow!("issue {} cannot leave {}", id.as_uuid(), e.0.as_str()))?;
+        IssueDatastore::write(tx, &issue, &read)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to store issue {}: {e}", id.as_uuid()))
     }
 
     /// Ends the fan-out of `issue_id`: nothing is left to claim.
@@ -130,16 +151,10 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
         if fanout.newsletter_status != "published" {
             // Nobody may receive it now; Cancel it rather than let it read Sent.
             audit::record(&mut tx, &events.withdrawn).await?;
-            sqlx::query!(
-                r#"UPDATE issues
-                SET status = 'cancelled', cancelled_at = now(), cancelled_by = NULL,
-                    version = version + 1, updated_at = now()
-                WHERE id = $1 AND status = 'sending'"#,
-                issue_id,
-            )
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("failed to withdraw issue {issue_id}"))?;
+            Self::transition(&mut tx, &claim.issue_id, |issue| {
+                issue.withdraw(events.withdrawn.occurred_at())
+            })
+            .await?;
             Self::finish(&mut tx, issue_id).await?;
             tx.commit()
                 .await
@@ -223,14 +238,7 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
         // The last chunk: the Issue is Sent. The event tags the transaction first, so the
         // Change Record of the Issue names the fan-out as its Actor.
         audit::record(&mut tx, &events.finished).await?;
-        sqlx::query!(
-            r#"UPDATE issues SET status = 'sent', version = version + 1, updated_at = now()
-            WHERE id = $1 AND status = 'sending'"#,
-            issue_id,
-        )
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("failed to mark issue {issue_id} sent"))?;
+        Self::transition(&mut tx, &claim.issue_id, Issue::finish_sending).await?;
         Self::finish(&mut tx, issue_id).await?;
         tx.commit()
             .await

@@ -198,4 +198,26 @@ mod tests {
         }
         assert!(IssueLinks::new("https://a.example.com", String::new(), "n@example.com").is_ok());
     }
+
+    #[test]
+    fn the_largest_footer_fits_in_its_reserve() {
+        use crate::domain::newsletter::values::rendition::FOOTER_RESERVE_BYTES;
+        // Every character of the name and the address escapes to an entity.
+        let p = Parts {
+            name: NewsletterName::new(&"&".repeat(100)).unwrap(),
+            address: PostalAddress::new(&"\"".repeat(300)).unwrap(),
+            ..parts()
+        };
+        let links = IssueLinks::new(
+            "https://api.example.com",
+            format!("https://jarida.example.com/{}?lang=en", "u".repeat(400)),
+            "Jarida <newsletter@example.com>",
+        )
+        .unwrap();
+
+        let message = issue_message(&links, &email(&p));
+
+        let footer = message.html.len() - p.rendition.html().len();
+        assert!(footer <= FOOTER_RESERVE_BYTES, "{footer} bytes");
+    }
 }
