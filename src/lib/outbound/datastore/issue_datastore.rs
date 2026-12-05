@@ -8,8 +8,10 @@ use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
+use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
+use crate::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::shared::ids::AccountId;
 use crate::infra::database::postgres_client::PostgresClient;
@@ -20,11 +22,15 @@ use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 #[derive(Debug, Clone)]
 pub struct IssueDatastore {
     client: PostgresClient,
+    newsletters: NewsletterDatastore,
 }
 
 impl IssueDatastore {
     pub fn new(client: PostgresClient) -> Self {
-        Self { client }
+        Self {
+            newsletters: NewsletterDatastore::new(client.clone()),
+            client,
+        }
     }
 
     /// Begins a transaction, re-checks `expected_standing` against `owner`'s Profile (locking
@@ -156,6 +162,13 @@ impl IssueDatastorePort for IssueDatastore {
             return Err(SaveIssueError::StatusChanged);
         }
         Self::commit(tx, issue).await
+    }
+
+    async fn find_newsletter(
+        &self,
+        id: &NewsletterId,
+    ) -> Result<Option<Newsletter>, anyhow::Error> {
+        self.newsletters.find(id).await
     }
 
     #[tracing::instrument(

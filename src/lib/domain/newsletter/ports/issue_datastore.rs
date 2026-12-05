@@ -4,6 +4,7 @@ use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
+use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::shared::ids::AccountId;
@@ -74,6 +75,13 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SaveIssueError>> + Send;
+
+    /// The Newsletter the Issues belong to, unless it is purged, in any status. The Issue
+    /// service reads it to decide who may manage its Issues.
+    fn find_newsletter(
+        &self,
+        id: &NewsletterId,
+    ) -> impl Future<Output = Result<Option<Newsletter>, anyhow::Error>> + Send;
 
     /// The Issue `id` of the Newsletter `newsletter_id`; `None` if it does not exist or belongs
     /// to another Newsletter.
