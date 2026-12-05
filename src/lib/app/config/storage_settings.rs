@@ -7,11 +7,11 @@ use serde_aux::field_attributes::deserialize_number_from_string;
 /// Where uploaded images live: an S3-compatible bucket and the public address it is served from.
 #[derive(Debug, Deserialize, Clone)]
 pub struct StorageSettings {
-    /// The store's URL. Leave it out for AWS S3; set it for MinIO and other S3-compatible stores.
+    /// The store's URL. Leave it out for AWS S3; set it for Ministack and other S3-compatible stores.
     pub endpoint: Option<String>,
     pub region: String,
     pub bucket: String,
-    /// Address the bucket in the path instead of the host, as MinIO needs.
+    /// Address the bucket in the path instead of the host, as Ministack and MinIO need.
     pub force_path_style: bool,
     /// Has no default: local.yaml and docker.yaml carry development credentials, and production
     /// sets `APP_STORAGE__ACCESS_KEY_ID`.

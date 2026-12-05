@@ -1,4 +1,4 @@
-//! The newsletter images adapter against a real MinIO.
+//! The newsletter images adapter against a real Ministack.
 
 use crate::conf::test_storage::{BUCKET, spawn_storage};
 use chrono::TimeDelta;
