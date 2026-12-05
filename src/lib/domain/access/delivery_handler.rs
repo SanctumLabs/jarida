@@ -1,12 +1,13 @@
 //! Decides, at send time, whether an access email still goes out.
 
-use std::marker::PhantomData;
-
+use crate::domain::access::entities::account::Account;
 use crate::domain::access::outbox::AccessOutbox;
-use crate::domain::access::ports::access_datastore::{AccessDatastorePort, InviteState};
+use crate::domain::access::ports::access_datastore::{
+    AccessDatastorePort, InviteState, VerificationState,
+};
 use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
-use crate::domain::access::values::InviteToken;
+use crate::domain::access::values::{AccountStatus, InviteToken, Role, VerificationToken};
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
@@ -14,20 +15,38 @@ use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::enums::DeliveryResult;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::domain::outbox::values::outbox_payload::OutboxPayload;
+use crate::domain::shared::ids::AccountId;
 
-/// Delivers the access context's outbox messages. In this version it handles Admin Invites: one
-/// goes out only while its Invite is usable and the token derived from the message id is the one
-/// the Invite stores.
+/// The kinds of the review emails. A newer one for the same Account makes an older one moot.
+pub const REVIEW_KINDS: [OutboxKind; 4] = [
+    OutboxKind::PublisherVerified,
+    OutboxKind::PublisherRejected,
+    OutboxKind::PublisherSuspended,
+    OutboxKind::PublisherReinstated,
+];
+
+/// Delivers the access context's outbox messages and decides, at send time, whether each still
+/// goes out.
 ///
-/// `O` is the outbox store. The rule that drops a review email once a newer one exists will read
-/// it (`find_newer`); the Invite rule does not, so it is held as a type only.
+/// - An Admin Invite goes out only while its Invite is usable and the token derived from the
+///   message id is the one the Invite stores.
+/// - A verification email goes out only while its Verification Token is usable and its Account is
+///   still Unverified.
+/// - "Already registered" and the four review emails go out only while their Account exists, is
+///   not Removed and is still a Publisher.
+/// - A review email is also abandoned when a newer review email for the Account is recorded.
+///
+/// The check order is: decode, Account exists, Account removed or not a Publisher, superseded
+/// (review kinds only), send. Verification has its own order, see [`Self::deliver_verification`].
+///
+/// `O` is the outbox store, read only for the superseded rule.
 #[derive(Debug, Clone)]
 pub struct AccessDelivery<D, M, C, T, O> {
     datastore: D,
     mailer: M,
     codec: C,
     tokens: T,
-    outbox: PhantomData<fn() -> O>,
+    outbox: O,
 }
 
 impl<D, M, C, T, O> AccessDelivery<D, M, C, T, O>
@@ -38,13 +57,13 @@ where
     T: MessageTokensPort,
     O: OutboxDatastorePort,
 {
-    pub fn new(datastore: D, mailer: M, codec: C, tokens: T) -> Self {
+    pub fn new(datastore: D, mailer: M, codec: C, tokens: T, outbox: O) -> Self {
         Self {
             datastore,
             mailer,
             codec,
             tokens,
-            outbox: PhantomData,
+            outbox,
         }
     }
 
@@ -92,6 +111,180 @@ where
     }
 }
 
+impl<D, M, C, T, O> AccessDelivery<D, M, C, T, O>
+where
+    D: AccessDatastorePort,
+    M: AccessMailerPort,
+    C: AccessOutboxCodecPort,
+    T: MessageTokensPort,
+    O: OutboxDatastorePort,
+{
+    /// Order: token row exists, then the token's state (used, replaced, expired), then the Account
+    /// is still Unverified, then the digest. A token that no longer stands is dropped whatever
+    /// its digest, and a stale one for an Account that moved on is dropped for the more specific
+    /// token reason first. The digest is last, as for Invites: a changed key only matters for an
+    /// email that would otherwise go out.
+    async fn deliver_verification(&self, message: &ClaimedMessage) -> DeliveryResult {
+        let derived = self.tokens.derive(&message.id);
+        let Ok(token) = VerificationToken::new(derived.as_str()) else {
+            return DeliveryResult::Dead(
+                "derived token is not a valid verification token".to_string(),
+            );
+        };
+        let found = match self
+            .datastore
+            .find_verification_for_delivery(message.id.as_uuid(), &token)
+            .await
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => return DeliveryResult::Dead("verification token not found".to_string()),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not look up the verification token");
+                return DeliveryResult::Retryable("verification lookup failed".to_string());
+            }
+        };
+        match found.state {
+            VerificationState::Usable => {}
+            VerificationState::Used => {
+                return DeliveryResult::Discarded("verification token used".to_string());
+            }
+            VerificationState::Replaced => {
+                return DeliveryResult::Discarded("verification token replaced".to_string());
+            }
+            VerificationState::Expired => {
+                return DeliveryResult::Discarded("verification token expired".to_string());
+            }
+        }
+        if found.account.status() != AccountStatus::Unverified {
+            return DeliveryResult::Discarded("account no longer unverified".to_string());
+        }
+        if !found.token_matches {
+            return DeliveryResult::Dead("token key changed".to_string());
+        }
+        match self
+            .mailer
+            .send_verification(&message.id, found.account.email(), &token)
+            .await
+        {
+            Ok(()) => DeliveryResult::Delivered,
+            Err(error) => error.into(),
+        }
+    }
+
+    /// The Account an "already registered" or review email is about, if it should still get one.
+    /// A review email needs the Account to still be a Publisher; "already registered" goes to any
+    /// Account that is not Removed, staff included, so an Admin or the Owner learns that someone
+    /// tried to sign up with their address.
+    async fn account_for(
+        &self,
+        id: AccountId,
+        must_be_publisher: bool,
+    ) -> Result<Account, DeliveryResult> {
+        let account = match self.datastore.find_account(&id).await {
+            Ok(Some(account)) => account,
+            Ok(None) => return Err(DeliveryResult::Dead("account not found".to_string())),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not look up the account");
+                return Err(DeliveryResult::Retryable(
+                    "account lookup failed".to_string(),
+                ));
+            }
+        };
+        if account.status() == AccountStatus::Removed {
+            return Err(DeliveryResult::Discarded("account removed".to_string()));
+        }
+        if must_be_publisher && account.role() != Role::Publisher {
+            return Err(DeliveryResult::Discarded(
+                "account no longer a publisher".to_string(),
+            ));
+        }
+        Ok(account)
+    }
+
+    /// Abandon a review email when a newer review email for the same Account is recorded, in any
+    /// status. The reason names the newer message, and the log line carries ids only.
+    async fn superseded(&self, message: &ClaimedMessage) -> Option<DeliveryResult> {
+        match self
+            .outbox
+            .find_newer(message.subject_id, &REVIEW_KINDS, message.seq)
+            .await
+        {
+            Ok(None) => None,
+            Ok(Some((kind, newer))) => {
+                tracing::info!(
+                    message_id = %message.id.as_uuid(),
+                    kind = message.kind.as_str(),
+                    subject_id = %message.subject_id,
+                    superseded_by = %newer.as_uuid(),
+                    "review email superseded by a newer one",
+                );
+                Some(DeliveryResult::Discarded(format!(
+                    "superseded by {} {}",
+                    kind.as_str(),
+                    newer.as_uuid()
+                )))
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "could not check for a newer review email");
+                Some(DeliveryResult::Retryable(
+                    "superseded check failed".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// "Already registered" and the review emails: Account exists and is not Removed; for review
+    /// emails only, it is still a Publisher and nothing newer is recorded; then send.
+    async fn deliver_to_publisher(
+        &self,
+        message: &ClaimedMessage,
+        payload: &AccessOutbox,
+    ) -> DeliveryResult {
+        let is_review = REVIEW_KINDS.contains(&payload.kind());
+        let account = match self.account_for(payload.account_id(), is_review).await {
+            Ok(account) => account,
+            Err(result) => return result,
+        };
+        if is_review && let Some(result) = self.superseded(message).await {
+            return result;
+        }
+        let sent = match payload {
+            AccessOutbox::PublisherAlreadyRegistered { .. } => {
+                self.mailer
+                    .send_already_registered(&message.id, account.email())
+                    .await
+            }
+            AccessOutbox::PublisherVerified { .. } => {
+                self.mailer
+                    .send_verified(&message.id, account.email())
+                    .await
+            }
+            AccessOutbox::PublisherRejected { reason, .. } => {
+                self.mailer
+                    .send_rejected(&message.id, account.email(), reason)
+                    .await
+            }
+            AccessOutbox::PublisherSuspended { reason, .. } => {
+                self.mailer
+                    .send_suspended(&message.id, account.email(), reason)
+                    .await
+            }
+            AccessOutbox::PublisherReinstated { .. } => {
+                self.mailer
+                    .send_reinstated(&message.id, account.email())
+                    .await
+            }
+            AccessOutbox::AdminInvite { .. } | AccessOutbox::PublisherVerification { .. } => {
+                return DeliveryResult::Dead("kind has no account email".to_string());
+            }
+        };
+        match sent {
+            Ok(()) => DeliveryResult::Delivered,
+            Err(error) => error.into(),
+        }
+    }
+}
+
 impl<D, M, C, T, O> DeliveryHandlerPort for AccessDelivery<D, M, C, T, O>
 where
     D: AccessDatastorePort,
@@ -101,7 +294,15 @@ where
     O: OutboxDatastorePort,
 {
     fn kinds(&self) -> Vec<OutboxKind> {
-        vec![OutboxKind::AdminInvite]
+        vec![
+            OutboxKind::AdminInvite,
+            OutboxKind::PublisherVerification,
+            OutboxKind::PublisherAlreadyRegistered,
+            OutboxKind::PublisherVerified,
+            OutboxKind::PublisherRejected,
+            OutboxKind::PublisherSuspended,
+            OutboxKind::PublisherReinstated,
+        ]
     }
 
     async fn deliver(&self, message: &ClaimedMessage) -> DeliveryResult {
@@ -114,7 +315,8 @@ where
         match payload {
             // The Invite's row id is the message id, so the payload's account is not needed.
             AccessOutbox::AdminInvite { .. } => self.deliver_admin_invite(message).await,
-            other => DeliveryResult::Dead(format!("no handler yet for {}", other.kind().as_str())),
+            AccessOutbox::PublisherVerification { .. } => self.deliver_verification(message).await,
+            other => self.deliver_to_publisher(message, &other).await,
         }
     }
 }
@@ -130,13 +332,14 @@ mod tests {
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, InviteDelivery, InviteState, RemoveAccountStoreError, RequestOutcome,
         RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-        StoredVerification, TakeOverSignUpError,
+        StoredVerification, TakeOverSignUpError, VerificationDelivery, VerificationState,
     };
     use crate::domain::access::ports::access_mailer::AccessMailerPort;
     use crate::domain::access::ports::dto::publisher::PublisherDetail;
     use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
     use crate::domain::access::values::{
-        AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
+        AccountStatus, InviteToken, PasswordHash, Reason, RefreshToken, ReviewStatus, Role,
+        VerificationToken,
     };
     use crate::domain::audit::AuditEvent;
     use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -159,6 +362,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeDatastore {
         invite: Arc<Mutex<Option<InviteDelivery>>>,
+        verification: Arc<Mutex<Option<VerificationDelivery>>>,
+        account: Arc<Mutex<Option<Account>>>,
         lookup_fails: Arc<Mutex<bool>>,
         /// The id and token of every lookup.
         lookups: Arc<Mutex<Vec<(Uuid, String)>>>,
@@ -188,7 +393,25 @@ mod tests {
         }
 
         async fn find_account(&self, _: &AccountId) -> Result<Option<Account>, anyhow::Error> {
-            unimplemented!()
+            if *self.lookup_fails.lock().unwrap() {
+                return Err(anyhow::anyhow!("connection reset by peer"));
+            }
+            Ok(self.account.lock().unwrap().clone())
+        }
+
+        async fn find_verification_for_delivery(
+            &self,
+            id: Uuid,
+            token: &VerificationToken,
+        ) -> Result<Option<VerificationDelivery>, anyhow::Error> {
+            self.lookups
+                .lock()
+                .unwrap()
+                .push((id, token.as_ref().to_string()));
+            if *self.lookup_fails.lock().unwrap() {
+                return Err(anyhow::anyhow!("connection reset by peer"));
+            }
+            Ok(self.verification.lock().unwrap().clone())
         }
 
         async fn find_password_hash(
@@ -346,6 +569,7 @@ mod tests {
             _: &VerificationToken,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), InsertPublisherError> {
             unimplemented!()
         }
@@ -390,6 +614,14 @@ mod tests {
             _: &VerificationToken,
             _: DateTime<Utc>,
             _: &AuditEvent,
+            _: &OutboxMessage<AccessOutbox>,
+        ) -> Result<(), anyhow::Error> {
+            unimplemented!()
+        }
+
+        async fn enqueue_access_message(
+            &self,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), anyhow::Error> {
             unimplemented!()
         }
@@ -421,6 +653,7 @@ mod tests {
             _: &PublisherProfile,
             _: &AuditEvent,
             _: u64,
+            _: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), SaveProfileError> {
             unimplemented!()
         }
@@ -430,12 +663,14 @@ mod tests {
             _: &PublisherProfile,
             _: &AuditEvent,
             _: u64,
+            _: &OutboxMessage<AccessOutbox>,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             unimplemented!()
         }
     }
 
-    type Sent = (OutboxMessageId, String, String);
+    /// Method, key, address and the token or reason the email carried.
+    type Sent = (&'static str, OutboxMessageId, String, String);
 
     /// Records every send; answers `outcome`.
     #[derive(Clone, Default)]
@@ -451,10 +686,74 @@ mod tests {
             email: &EmailAddress,
             token: &InviteToken,
         ) -> Result<(), SendError> {
+            self.record("invite", key, email, token.as_ref())
+        }
+
+        async fn send_verification(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+            token: &VerificationToken,
+        ) -> Result<(), SendError> {
+            self.record("verification", key, email, token.as_ref())
+        }
+
+        async fn send_already_registered(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+        ) -> Result<(), SendError> {
+            self.record("already_registered", key, email, "")
+        }
+
+        async fn send_verified(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+        ) -> Result<(), SendError> {
+            self.record("verified", key, email, "")
+        }
+
+        async fn send_rejected(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+            reason: &Reason,
+        ) -> Result<(), SendError> {
+            self.record("rejected", key, email, reason.as_ref())
+        }
+
+        async fn send_suspended(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+            reason: &Reason,
+        ) -> Result<(), SendError> {
+            self.record("suspended", key, email, reason.as_ref())
+        }
+
+        async fn send_reinstated(
+            &self,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+        ) -> Result<(), SendError> {
+            self.record("reinstated", key, email, "")
+        }
+    }
+
+    impl RecordingMailer {
+        fn record(
+            &self,
+            method: &'static str,
+            key: &OutboxMessageId,
+            email: &EmailAddress,
+            detail: &str,
+        ) -> Result<(), SendError> {
             self.sent.lock().unwrap().push((
+                method,
                 *key,
                 email.as_ref().to_string(),
-                token.as_ref().to_string(),
+                detail.to_string(),
             ));
             match self.outcome.lock().unwrap().clone() {
                 Some(error) => Err(error),
@@ -490,11 +789,16 @@ mod tests {
         }
     }
 
-    /// The outbox store is never read by the Invite rule.
-    #[derive(Clone)]
-    struct NoOutbox;
+    type Query = (Uuid, Vec<OutboxKind>, i64);
 
-    impl OutboxDatastorePort for NoOutbox {
+    /// The outbox store as the superseded rule reads it: answers `newer`, and records each query.
+    #[derive(Clone, Default)]
+    struct FakeOutbox {
+        newer: Arc<Mutex<Option<(OutboxKind, OutboxMessageId)>>>,
+        queries: Arc<Mutex<Vec<Query>>>,
+    }
+
+    impl OutboxDatastorePort for FakeOutbox {
         async fn claim_due(
             &self,
             _: u32,
@@ -513,19 +817,25 @@ mod tests {
         }
         async fn find_newer(
             &self,
-            _: Uuid,
-            _: &[OutboxKind],
-            _: i64,
+            subject_id: Uuid,
+            kinds: &[OutboxKind],
+            after_seq: i64,
         ) -> Result<Option<(OutboxKind, OutboxMessageId)>, anyhow::Error> {
-            unimplemented!()
+            self.queries
+                .lock()
+                .unwrap()
+                .push((subject_id, kinds.to_vec(), after_seq));
+            Ok(*self.newer.lock().unwrap())
         }
     }
 
-    type Handler = AccessDelivery<FakeDatastore, RecordingMailer, FakeCodec, FixedTokens, NoOutbox>;
+    type Handler =
+        AccessDelivery<FakeDatastore, RecordingMailer, FakeCodec, FixedTokens, FakeOutbox>;
 
     struct Fixture {
         datastore: FakeDatastore,
         mailer: RecordingMailer,
+        outbox: FakeOutbox,
         token: String,
         account_id: AccountId,
         message: ClaimedMessage,
@@ -543,15 +853,18 @@ mod tests {
         });
         let mailer = RecordingMailer::default();
         let codec = FakeCodec(Some(AccessOutbox::AdminInvite { account_id }));
+        let outbox = FakeOutbox::default();
         Fixture {
             handler: AccessDelivery::new(
                 datastore.clone(),
                 mailer.clone(),
                 codec,
                 FixedTokens(token.clone()),
+                outbox.clone(),
             ),
             datastore,
             mailer,
+            outbox,
             token,
             account_id,
             message: ClaimedMessage {
@@ -574,9 +887,20 @@ mod tests {
     }
 
     #[test]
-    fn it_delivers_admin_invites() {
+    fn it_delivers_the_seven_access_kinds() {
         let f = fixture(InviteState::Usable);
-        assert_eq!(f.handler.kinds(), vec![OutboxKind::AdminInvite]);
+        assert_eq!(
+            f.handler.kinds(),
+            vec![
+                OutboxKind::AdminInvite,
+                OutboxKind::PublisherVerification,
+                OutboxKind::PublisherAlreadyRegistered,
+                OutboxKind::PublisherVerified,
+                OutboxKind::PublisherRejected,
+                OutboxKind::PublisherSuspended,
+                OutboxKind::PublisherReinstated,
+            ]
+        );
     }
 
     #[tokio::test]
@@ -589,7 +913,12 @@ mod tests {
         );
         assert_eq!(
             *f.mailer.sent.lock().unwrap(),
-            vec![(f.message.id, "ada@example.com".to_string(), f.token.clone())]
+            vec![(
+                "invite",
+                f.message.id,
+                "ada@example.com".to_string(),
+                f.token.clone()
+            )]
         );
         assert_eq!(
             *f.datastore.lookups.lock().unwrap(),
@@ -683,6 +1012,7 @@ mod tests {
                 account_id: f.account_id,
             })),
             FixedTokens("not hex".to_string()),
+            f.outbox.clone(),
         );
 
         assert!(matches!(
@@ -720,6 +1050,7 @@ mod tests {
             f.mailer.clone(),
             FakeCodec(None),
             FixedTokens(f.token.clone()),
+            f.outbox.clone(),
         );
 
         let result = f.handler.deliver(&f.message).await;
@@ -732,22 +1063,483 @@ mod tests {
         assert!(f.datastore.lookups.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn a_kind_without_a_handler_yet_is_dead() {
+    // ---- Publisher emails ----
+
+    fn publisher(status: AccountStatus) -> Account {
+        Account::restore(
+            AccountId::new(),
+            EmailAddress::new("pat@example.com").unwrap(),
+            Role::Publisher,
+            status,
+        )
+    }
+
+    fn reason() -> Reason {
+        Reason::new("no website").unwrap()
+    }
+
+    /// A handler for `payload`, whose datastore knows `account` and `verification`.
+    fn publisher_fixture(
+        kind: OutboxKind,
+        payload: impl FnOnce(AccountId) -> AccessOutbox,
+        account: Option<Account>,
+        verification: Option<VerificationDelivery>,
+    ) -> Fixture {
         let mut f = fixture(InviteState::Usable);
+        let account_id = account.as_ref().map_or(f.account_id, Account::id);
+        *f.datastore.account.lock().unwrap() = account;
+        *f.datastore.verification.lock().unwrap() = verification;
         f.handler = AccessDelivery::new(
             f.datastore.clone(),
             f.mailer.clone(),
-            FakeCodec(Some(AccessOutbox::PublisherVerified {
+            FakeCodec(Some(payload(account_id))),
+            FixedTokens(f.token.clone()),
+            f.outbox.clone(),
+        );
+        f.message.kind = kind;
+        f.message.subject_id = account_id.as_uuid();
+        f.message.seq = 7;
+        f
+    }
+
+    fn verification_fixture(
+        state: VerificationState,
+        status: AccountStatus,
+        token_matches: bool,
+    ) -> Fixture {
+        let account = publisher(status);
+        let delivery = VerificationDelivery {
+            account: account.clone(),
+            state,
+            token_matches,
+        };
+        publisher_fixture(
+            OutboxKind::PublisherVerification,
+            |account_id| AccessOutbox::PublisherVerification { account_id },
+            Some(account),
+            Some(delivery),
+        )
+    }
+
+    type Payload = fn(AccountId) -> AccessOutbox;
+    type AccountCase = (OutboxKind, Payload, &'static str, bool);
+
+    /// The kind, its payload, and the method that sends it.
+    fn account_kinds() -> Vec<AccountCase> {
+        vec![
+            (
+                OutboxKind::PublisherAlreadyRegistered,
+                |account_id| AccessOutbox::PublisherAlreadyRegistered { account_id },
+                "already_registered",
+                false,
+            ),
+            (
+                OutboxKind::PublisherVerified,
+                |account_id| AccessOutbox::PublisherVerified { account_id },
+                "verified",
+                true,
+            ),
+            (
+                OutboxKind::PublisherRejected,
+                |account_id| AccessOutbox::PublisherRejected {
+                    account_id,
+                    reason: Reason::new("no website").unwrap(),
+                },
+                "rejected",
+                true,
+            ),
+            (
+                OutboxKind::PublisherSuspended,
+                |account_id| AccessOutbox::PublisherSuspended {
+                    account_id,
+                    reason: Reason::new("no website").unwrap(),
+                },
+                "suspended",
+                true,
+            ),
+            (
+                OutboxKind::PublisherReinstated,
+                |account_id| AccessOutbox::PublisherReinstated { account_id },
+                "reinstated",
+                true,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_usable_verification_for_an_unverified_account_is_sent_with_the_derived_token() {
+        let f = verification_fixture(VerificationState::Usable, AccountStatus::Unverified, true);
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Delivered
+        );
+        assert_eq!(
+            *f.mailer.sent.lock().unwrap(),
+            vec![(
+                "verification",
+                f.message.id,
+                "pat@example.com".to_string(),
+                f.token.clone()
+            )]
+        );
+        assert_eq!(
+            *f.datastore.lookups.lock().unwrap(),
+            vec![(f.message.id.as_uuid(), f.token.clone())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_used_replaced_or_expired_verification_is_discarded() {
+        for (state, reason) in [
+            (VerificationState::Used, "verification token used"),
+            (VerificationState::Replaced, "verification token replaced"),
+            (VerificationState::Expired, "verification token expired"),
+        ] {
+            let f = verification_fixture(state, AccountStatus::Unverified, true);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Discarded(reason.to_string())
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verification_for_an_account_that_is_no_longer_unverified_is_discarded() {
+        for status in [
+            AccountStatus::Active,
+            AccountStatus::Invited,
+            AccountStatus::Removed,
+        ] {
+            let f = verification_fixture(VerificationState::Usable, status, true);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Discarded("account no longer unverified".to_string())
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_verification_token_is_dead() {
+        let f = publisher_fixture(
+            OutboxKind::PublisherVerification,
+            |account_id| AccessOutbox::PublisherVerification { account_id },
+            None,
+            None,
+        );
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Dead("verification token not found".to_string())
+        );
+        assert!(f.mailer.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_verification_token_whose_digest_differs_is_dead() {
+        let f = verification_fixture(VerificationState::Usable, AccountStatus::Unverified, false);
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Dead("token key changed".to_string())
+        );
+        assert!(f.mailer.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_verification_is_discarded_even_when_the_key_changed() {
+        let f = verification_fixture(
+            VerificationState::Replaced,
+            AccountStatus::Unverified,
+            false,
+        );
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Discarded("verification token replaced".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_verification_lookup_is_retryable() {
+        let f = verification_fixture(VerificationState::Usable, AccountStatus::Unverified, true);
+        *f.datastore.lookup_fails.lock().unwrap() = true;
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Retryable("verification lookup failed".to_string())
+        );
+        assert!(f.mailer.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_derived_token_for_a_verification_is_dead_and_never_looked_up() {
+        let mut f =
+            verification_fixture(VerificationState::Usable, AccountStatus::Unverified, true);
+        f.handler = AccessDelivery::new(
+            f.datastore.clone(),
+            f.mailer.clone(),
+            FakeCodec(Some(AccessOutbox::PublisherVerification {
                 account_id: f.account_id,
             })),
-            FixedTokens(f.token.clone()),
+            FixedTokens("not hex".to_string()),
+            f.outbox.clone(),
         );
 
         assert!(matches!(
             f.handler.deliver(&f.message).await,
             DeliveryResult::Dead(_)
         ));
+        assert!(f.datastore.lookups.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_emails_are_sent_to_a_publisher_under_the_message_id() {
+        for (kind, payload, method, _) in account_kinds() {
+            let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Delivered,
+                "{method}"
+            );
+            let sent = f.mailer.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{method}");
+            assert_eq!(sent[0].0, method);
+            assert_eq!(sent[0].1, f.message.id);
+            assert_eq!(sent[0].2, "pat@example.com");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_and_suspended_emails_carry_the_payloads_reason() {
+        for (kind, payload, method, _) in account_kinds() {
+            if method != "rejected" && method != "suspended" {
+                continue;
+            }
+            let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+
+            f.handler.deliver(&f.message).await;
+
+            assert_eq!(f.mailer.sent.lock().unwrap()[0].3, reason().as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_account_gets_no_account_email() {
+        for (kind, payload, method, _) in account_kinds() {
+            let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Removed)), None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Discarded("account removed".to_string()),
+                "{method}"
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_is_no_longer_a_publisher_gets_no_review_email() {
+        for (kind, payload, method, is_review) in account_kinds() {
+            if !is_review {
+                continue;
+            }
+            let admin = Account::restore(
+                AccountId::new(),
+                EmailAddress::new("pat@example.com").unwrap(),
+                Role::Admin,
+                AccountStatus::Invited,
+            );
+            let f = publisher_fixture(kind, payload, Some(admin), None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Discarded("account no longer a publisher".to_string()),
+                "{method}"
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn already_registered_warns_staff_too() {
+        for role in [Role::Admin, Role::Owner] {
+            let (kind, payload, method, _) = account_kinds().remove(0);
+            assert_eq!(method, "already_registered");
+            let staff = Account::restore(
+                AccountId::new(),
+                EmailAddress::new("pat@example.com").unwrap(),
+                role,
+                AccountStatus::Active,
+            );
+            let f = publisher_fixture(kind, payload, Some(staff), None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Delivered,
+                "{role:?}"
+            );
+            let sent = f.mailer.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{role:?}");
+            assert_eq!(sent[0].0, "already_registered");
+            assert_eq!(sent[0].2, "pat@example.com");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_account_is_dead_for_every_account_email() {
+        for (kind, payload, method, _) in account_kinds() {
+            let f = publisher_fixture(kind, payload, None, None);
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Dead("account not found".to_string()),
+                "{method}"
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_account_lookup_is_retryable() {
+        let (kind, payload, _, _) = account_kinds().remove(1);
+        let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+        *f.datastore.lookup_fails.lock().unwrap() = true;
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Retryable("account lookup failed".to_string())
+        );
+        assert!(f.mailer.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_review_email_with_a_newer_one_is_discarded_and_not_sent() {
+        let newer = OutboxMessageId::new();
+        for (kind, payload, method, reviews) in account_kinds() {
+            if !reviews {
+                continue;
+            }
+            let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+            *f.outbox.newer.lock().unwrap() = Some((OutboxKind::PublisherSuspended, newer));
+
+            assert_eq!(
+                f.handler.deliver(&f.message).await,
+                DeliveryResult::Discarded(format!(
+                    "superseded by publisher_suspended {}",
+                    newer.as_uuid()
+                )),
+                "{method}"
+            );
+            assert!(f.mailer.sent.lock().unwrap().is_empty());
+            assert_eq!(
+                *f.outbox.queries.lock().unwrap(),
+                vec![(
+                    f.message.subject_id,
+                    vec![
+                        OutboxKind::PublisherVerified,
+                        OutboxKind::PublisherRejected,
+                        OutboxKind::PublisherSuspended,
+                        OutboxKind::PublisherReinstated,
+                    ],
+                    7
+                )]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_review_email_with_no_newer_one_is_sent() {
+        let (kind, payload, _, _) = account_kinds().remove(3);
+        let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Delivered
+        );
+        assert_eq!(f.outbox.queries.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn already_registered_is_never_superseded_and_never_asks() {
+        let (kind, payload, _, _) = account_kinds().remove(0);
+        let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+        *f.outbox.newer.lock().unwrap() =
+            Some((OutboxKind::PublisherSuspended, OutboxMessageId::new()));
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Delivered
+        );
+        assert!(f.outbox.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_account_checks_come_before_the_superseded_check() {
+        let (kind, payload, _, _) = account_kinds().remove(1);
+        let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Removed)), None);
+        *f.outbox.newer.lock().unwrap() =
+            Some((OutboxKind::PublisherSuspended, OutboxMessageId::new()));
+
+        assert_eq!(
+            f.handler.deliver(&f.message).await,
+            DeliveryResult::Discarded("account removed".to_string())
+        );
+        assert!(f.outbox.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_superseded_check_is_retryable_and_sends_nothing() {
+        let (kind, payload, _, _) = account_kinds().remove(1);
+        let f = publisher_fixture(kind, payload, Some(publisher(AccountStatus::Active)), None);
+        // A store that fails the check, in place of the fake's answer.
+        #[derive(Clone)]
+        struct FailingOutbox;
+        impl OutboxDatastorePort for FailingOutbox {
+            async fn claim_due(
+                &self,
+                _: u32,
+                _: TimeDelta,
+                _: &[OutboxKind],
+            ) -> Result<Vec<ClaimedMessage>, anyhow::Error> {
+                unimplemented!()
+            }
+            async fn complete(
+                &self,
+                _: &OutboxMessageId,
+                _: &ClaimId,
+                _: &Completion,
+            ) -> Result<(), CompleteError> {
+                unimplemented!()
+            }
+            async fn find_newer(
+                &self,
+                _: Uuid,
+                _: &[OutboxKind],
+                _: i64,
+            ) -> Result<Option<(OutboxKind, OutboxMessageId)>, anyhow::Error> {
+                Err(anyhow::anyhow!("connection reset by peer"))
+            }
+        }
+        let handler = AccessDelivery::new(
+            f.datastore.clone(),
+            f.mailer.clone(),
+            FakeCodec(Some(AccessOutbox::PublisherVerified {
+                account_id: f.account_id,
+            })),
+            FixedTokens(f.token.clone()),
+            FailingOutbox,
+        );
+
+        assert_eq!(
+            handler.deliver(&f.message).await,
+            DeliveryResult::Retryable("superseded check failed".to_string())
+        );
         assert!(f.mailer.sent.lock().unwrap().is_empty());
     }
 }

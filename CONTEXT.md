@@ -177,6 +177,10 @@ _Avoid_: event, job, task, notification
 **Delivered / Discarded / Dead**:
 An Outbox Message's end. Delivered means the email provider accepted it. Discarded means that by the time it was due, the rules said not to send it. Dead means it could not be delivered and will not be tried again.
 
+**Review Email**:
+The Outbox Message that tells a Publisher an Admin Verified, rejected, Suspended or Reinstated them. It is recorded in the same step as the review, in the order the reviews of one Profile happen. One that is still unsent when a newer Review Email for the same Account is recorded is Discarded as superseded, so a Publisher never hears a stale decision after the current one. One already Delivered cannot be recalled: then both arrive, in order.
+_Avoid_: notification, review notice
+
 ### Access
 
 **Account**:
@@ -248,15 +252,15 @@ An Admin lifting a Suspension. The Profile returns to the Review Status it had b
 _Avoid_: restore (that is for a Deleted Newsletter), unsuspend, unban
 
 **Verification Token**:
-The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Presenting it, with the password the Publisher chooses then, makes the Account Active. Sign-up takes no password, so whoever signs up with an address cannot hold its login.
+The secret mailed to an Unverified Publisher to prove they own their Email Address. It is used once, expires, and is stored hashed like an Invite Token. Like an Invite Token it is derived from the id of the Outbox Message that owes its email, when sign-up or resend records that message (only its digest is stored), and derived again when the email is sent. Presenting it, with the password the Publisher chooses then, makes the Account Active. Sign-up takes no password, so whoever signs up with an address cannot hold its login.
 _Avoid_: activation code, verification link (the link only carries the token), Confirmation Token (that is for Subscriptions)
 
 **Verification Request Limit**:
-How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email, and the caller is told nothing different. A new address still gets its Account.
+How many verification emails an Email Address can ask for within a rolling period. Sign-up and resend share it. An address over it gets no email (no Outbox Message is recorded), and the caller is told nothing different. A new address still gets its Account, with a token no email carries. Below it, every sign-up records an Outbox Message: a verification email for a new or Unverified address, and an already-registered email for any other Account. That email is sent to any Account that is not Removed, whatever its Role, so a Publisher, an Admin or the Owner is warned; for a Removed Account it is Discarded.
 _Avoid_: resend limit
 
 **Review Reason**:
-The text an Admin gives when rejecting or suspending a Publisher, required and at most 1000 characters. It is mailed to the Publisher and kept in the Audit Event. In code, `Reason`.
+The text an Admin gives when rejecting or suspending a Publisher, required and at most 1000 characters. It is mailed to the Publisher in the Review Email, copied into its Outbox Message as written, and kept in the Audit Event. In code, `Reason`.
 _Avoid_: Removal Reason (that is for ending a Subscription), note, comment
 
 **Credential**:

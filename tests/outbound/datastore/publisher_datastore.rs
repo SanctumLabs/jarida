@@ -5,20 +5,22 @@
 
 use crate::conf::test_db::{TestDb, spawn_db};
 use crate::conf::test_invites::invite_message;
+use crate::conf::test_verifications::verification_message;
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use claims::{assert_matches, assert_none, assert_ok, assert_some};
 use jarida_lib::domain::access::entities::account::Account;
 use jarida_lib::domain::access::entities::publisher_profile::{
     Change, ProfileChanges, PublisherProfile,
 };
+use jarida_lib::domain::access::outbox::AccessOutbox;
 use jarida_lib::domain::access::ports::access_datastore::{
     AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
-    SaveProfileError, TakeOverSignUpError,
+    SaveProfileError, TakeOverSignUpError, VerificationState,
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
     AccountStatus, DisplayName, LegalName, Organisation, PasswordHash, PublisherDescription,
-    ReviewStatus, Role, VerificationToken,
+    Reason, ReviewStatus, Role, VerificationToken,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
@@ -34,6 +36,7 @@ use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::object_key::ObjectKey;
 use jarida_lib::domain::newsletter::values::slug::Slug;
+use jarida_lib::domain::outbox::values::outbox_message::OutboxMessage;
 use jarida_lib::domain::shared::ids::{AccountId, NewsletterId};
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
@@ -113,6 +116,8 @@ struct SignedUp {
     account: Account,
     profile: PublisherProfile,
     token: VerificationToken,
+    /// The id of the verification message, which is also the token's row id.
+    message_id: Uuid,
 }
 
 async fn try_sign_up(
@@ -120,26 +125,49 @@ async fn try_sign_up(
     raw_email: &str,
 ) -> Result<SignedUp, InsertPublisherError> {
     let account = Account::unverified_publisher(email(raw_email));
+    let (message, token) = verification_message(account.id());
+    insert_publisher(store, &account, &token, Some(&message)).await?;
+    Ok(SignedUp {
+        profile: PublisherProfile::new(account.id(), DisplayName::new("Ada Weekly").unwrap()),
+        account,
+        token,
+        message_id: message.id().as_uuid(),
+    })
+}
+
+/// Stores `account` as a new Unverified Publisher with `token`, owing `message` or, over the
+/// limit, nothing.
+async fn insert_publisher(
+    store: &AccessDatastore,
+    account: &Account,
+    token: &VerificationToken,
+    message: Option<&OutboxMessage<AccessOutbox>>,
+) -> Result<(), InsertPublisherError> {
     let profile = PublisherProfile::new(account.id(), DisplayName::new("Ada Weekly").unwrap());
-    let token = VerificationToken::generate();
     store
         .insert_publisher(
-            &account,
+            account,
             &profile,
-            &token,
+            token,
             Utc::now() + TimeDelta::hours(24),
             &account_event(
                 Actor::Account(account.id()),
                 AuditAction::PublisherSignedUp,
                 &account.id(),
             ),
+            message,
         )
-        .await?;
-    Ok(SignedUp {
-        account,
-        profile,
-        token,
-    })
+        .await
+}
+
+/// The `(kind, subject_id, seq)` of the outbox message `id`, if it was recorded.
+async fn outbox_message(pool: &PgPool, id: Uuid) -> Option<(String, Uuid, i64)> {
+    sqlx::query("SELECT kind, subject_id, seq FROM outbox_messages WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .map(|row| (row.get("kind"), row.get("subject_id"), row.get("seq")))
 }
 
 async fn sign_up(store: &AccessDatastore, raw_email: &str) -> SignedUp {
@@ -206,6 +234,7 @@ async fn save(
             profile,
             &account_event(actor, action, &profile.account_id),
             read,
+            None,
         )
         .await
         .expect("Failed to save the profile");
@@ -317,8 +346,16 @@ async fn suspend(
             )
             .with_detail("reason", "spam"),
             read,
+            &suspended_message(profile.account_id),
         )
         .await
+}
+
+fn suspended_message(account_id: AccountId) -> OutboxMessage<AccessOutbox> {
+    OutboxMessage::new(AccessOutbox::PublisherSuspended {
+        account_id,
+        reason: Reason::new("spam").unwrap(),
+    })
 }
 
 async fn count(pool: &PgPool, sql: &str) -> i64 {
@@ -569,13 +606,14 @@ async fn a_verification_token_is_single_use() {
     );
 
     // An Active Account gets no new token, and no event.
-    let late = VerificationToken::generate();
+    let (late_message, late) = verification_message(id);
     store
         .replace_verification_token(
             &id,
             &late,
             Utc::now() + TimeDelta::hours(24),
             &account_event(cli(), AuditAction::PublisherVerificationResent, &id),
+            &late_message,
         )
         .await
         .unwrap();
@@ -588,6 +626,8 @@ async fn a_verification_token_is_single_use() {
         .await,
         0
     );
+    // Nor any email.
+    assert_none!(outbox_message(&db.pool(), late_message.id().as_uuid()).await);
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
@@ -600,7 +640,7 @@ async fn a_token_replaced_after_its_lookup_does_not_verify() {
     let signed_up = sign_up(&store, "ada@example.com").await;
     let id = signed_up.account.id();
     assert_some!(store.find_verification(&signed_up.token).await.unwrap());
-    let fresh = VerificationToken::generate();
+    let (fresh_message, fresh) = verification_message(id);
     store
         .replace_verification_token(
             &id,
@@ -611,6 +651,7 @@ async fn a_token_replaced_after_its_lookup_does_not_verify() {
                 AuditAction::PublisherVerificationResent,
                 &id,
             ),
+            &fresh_message,
         )
         .await
         .unwrap();
@@ -897,7 +938,7 @@ async fn a_resend_replaces_the_usable_token_of_an_unverified_account() {
     let signed_up = sign_up(&store, "ada@example.com").await;
     let id = signed_up.account.id();
 
-    let fresh = VerificationToken::generate();
+    let (fresh_message, fresh) = verification_message(id);
     store
         .replace_verification_token(
             &id,
@@ -908,6 +949,7 @@ async fn a_resend_replaces_the_usable_token_of_an_unverified_account() {
                 AuditAction::PublisherVerificationResent,
                 &id,
             ),
+            &fresh_message,
         )
         .await
         .unwrap();
@@ -1077,6 +1119,7 @@ async fn a_save_from_a_stale_version_is_refused() {
                         )
                         .with_detail("fields", "display_name"),
                         read,
+                        None,
                     )
                     .await
             })
@@ -1122,6 +1165,7 @@ async fn a_save_from_a_stale_version_is_refused() {
                 &stale,
                 &account_event(me, AuditAction::PublisherReviewRequested, &stale.account_id),
                 read,
+                None,
             )
             .await,
         Err(SaveProfileError::Changed)
@@ -1932,8 +1976,8 @@ async fn change_records_never_hold_the_legal_name() {
     try_consume(&store, &signed_up).await.unwrap();
     let mut profile = signed_up.profile.clone();
     verified(&store, &mut profile, &admin).await;
-    let resent = VerificationToken::generate();
     let unverified = sign_up(&store, "grace@example.com").await;
+    let (resent_message, resent) = verification_message(unverified.account.id());
     store
         .replace_verification_token(
             &unverified.account.id(),
@@ -1944,6 +1988,7 @@ async fn change_records_never_hold_the_legal_name() {
                 AuditAction::PublisherVerificationResent,
                 &unverified.account.id(),
             ),
+            &resent_message,
         )
         .await
         .unwrap();
@@ -2164,4 +2209,431 @@ async fn a_removal_waiting_on_a_publish_unpublishes_it() {
         ]
     );
     assert_no_unmatched_changes(&db.pool()).await;
+}
+
+#[tokio::test]
+async fn a_verification_for_delivery_reports_its_account_state_and_digest_match() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.message_id;
+
+    let found = store
+        .find_verification_for_delivery(id, &signed_up.token)
+        .await
+        .unwrap()
+        .expect("the token row should be found by its id");
+    assert_eq!(found.account, signed_up.account);
+    assert_eq!(found.state, VerificationState::Usable);
+    assert!(found.token_matches);
+
+    // Another token is the key having changed: found, and the digest differs.
+    let other = store
+        .find_verification_for_delivery(id, &VerificationToken::generate())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.state, VerificationState::Usable);
+    assert!(!other.token_matches);
+
+    // The account id is not a token id, and neither is an unknown one.
+    for unknown in [signed_up.account.id().as_uuid(), Uuid::new_v4()] {
+        assert_none!(
+            store
+                .find_verification_for_delivery(unknown, &signed_up.token)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_verification_for_delivery_reports_used_replaced_and_expired() {
+    let db = spawn_db().await;
+    let store = store(&db);
+
+    let used = sign_up(&store, "used@example.com").await;
+    let used_id = used.message_id;
+    try_consume(&store, &used).await.unwrap();
+
+    let replaced = sign_up(&store, "replaced@example.com").await;
+    let replaced_id = replaced.message_id;
+    let account_id = replaced.account.id();
+    let (fresh_message, fresh) = verification_message(account_id);
+    store
+        .replace_verification_token(
+            &account_id,
+            &fresh,
+            Utc::now() + TimeDelta::hours(24),
+            &account_event(
+                Actor::Account(account_id),
+                AuditAction::PublisherVerificationResent,
+                &account_id,
+            ),
+            &fresh_message,
+        )
+        .await
+        .unwrap();
+    let fresh_id = fresh_message.id().as_uuid();
+
+    let expired = sign_up(&store, "expired@example.com").await;
+    let expired_id = expired.message_id;
+    let mut tx = begin_audited(&db, expired.account.id(), "publisher.signed_up").await;
+    sqlx::query(
+        "UPDATE verification_tokens SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    for (id, token, state, account) in [
+        (used_id, &used.token, VerificationState::Used, &used.account),
+        (
+            replaced_id,
+            &replaced.token,
+            VerificationState::Replaced,
+            &replaced.account,
+        ),
+        (
+            fresh_id,
+            &fresh,
+            VerificationState::Usable,
+            &replaced.account,
+        ),
+        (
+            expired_id,
+            &expired.token,
+            VerificationState::Expired,
+            &expired.account,
+        ),
+    ] {
+        let found = store
+            .find_verification_for_delivery(id, token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.state, state, "{}", account.email().as_ref());
+        assert!(found.token_matches);
+    }
+
+    // A used token's account has moved on: the lookup reports the Account as it is now.
+    let found = store
+        .find_verification_for_delivery(used_id, &used.token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.account.status(), AccountStatus::Active);
+}
+
+#[tokio::test]
+async fn a_sign_up_records_its_verification_message_under_the_token_id() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let pool = db.pool();
+
+    let signed_up = sign_up(&store, "ada@example.com").await;
+
+    assert_eq!(
+        outbox_message(&pool, signed_up.message_id).await,
+        Some((
+            "publisher_verification".to_string(),
+            signed_up.account.id().as_uuid(),
+            outbox_message(&pool, signed_up.message_id).await.unwrap().2,
+        ))
+    );
+    let token_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM verification_tokens WHERE token_hash = $1")
+            .bind(sha256(signed_up.token.as_ref()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token_id, signed_up.message_id);
+
+    // A sign-up refused because the address is taken records no message.
+    let taken = Account::unverified_publisher(email("ADA@example.com"));
+    let (message, token) = verification_message(taken.id());
+    assert_matches!(
+        insert_publisher(&store, &taken, &token, Some(&message)).await,
+        Err(InsertPublisherError::EmailTaken)
+    );
+    assert_none!(outbox_message(&pool, message.id().as_uuid()).await);
+    assert_eq!(outbox_count(&pool).await, 1);
+}
+
+/// Over the Verification Request Limit a new address still gets its Account and a token, but
+/// owes no email: the token has an id of its own and no outbox row is written.
+#[tokio::test]
+async fn a_sign_up_over_the_limit_records_no_message() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let pool = db.pool();
+    let account = Account::unverified_publisher(email("ada@example.com"));
+
+    insert_publisher(&store, &account, &VerificationToken::generate(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(outbox_count(&pool).await, 0);
+    assert_eq!(
+        count_for(
+            &pool,
+            "SELECT count(*) FROM verification_tokens WHERE account_id = $1",
+            &account.id()
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_resend_records_its_verification_message_under_the_new_token_id() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let pool = db.pool();
+    let signed_up = sign_up(&store, "ada@example.com").await;
+    let id = signed_up.account.id();
+    let (message, fresh) = verification_message(id);
+
+    store
+        .replace_verification_token(
+            &id,
+            &fresh,
+            Utc::now() + TimeDelta::hours(24),
+            &account_event(
+                Actor::Account(id),
+                AuditAction::PublisherVerificationResent,
+                &id,
+            ),
+            &message,
+        )
+        .await
+        .unwrap();
+
+    let (kind, subject, _) = outbox_message(&pool, message.id().as_uuid())
+        .await
+        .expect("the resend recorded its message");
+    assert_eq!(kind, "publisher_verification");
+    assert_eq!(subject, id.as_uuid());
+    let token_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM verification_tokens WHERE token_hash = $1")
+            .bind(sha256(fresh.as_ref()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(token_id, message.id().as_uuid());
+}
+
+#[tokio::test]
+async fn an_already_registered_message_is_recorded_on_its_own() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let admin = owner(&store).await;
+    let message = OutboxMessage::new(AccessOutbox::PublisherAlreadyRegistered {
+        account_id: admin.id(),
+    });
+
+    store.enqueue_access_message(&message).await.unwrap();
+
+    let (kind, subject, _) = outbox_message(&db.pool(), message.id().as_uuid())
+        .await
+        .expect("the message was recorded");
+    assert_eq!(kind, "publisher_already_registered");
+    assert_eq!(subject, admin.id().as_uuid());
+}
+
+/// A review's email commits with the review, and a review refused for a stale version records
+/// none.
+#[tokio::test]
+async fn a_review_records_its_email_only_when_it_is_stored() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let pool = db.pool();
+    let admin = owner(&store).await;
+    let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+    awaiting_review(&store, &mut profile, at(60)).await;
+    let id = publisher.id();
+    let event = || {
+        account_event(
+            Actor::Account(admin.id()),
+            AuditAction::PublisherVerified,
+            &id,
+        )
+    };
+
+    // Decided on the same version as the verify below, which stores first.
+    let mut stale = profile.clone();
+    stale.verify().unwrap();
+    stale.next_version();
+    profile.verify().unwrap();
+    let read = profile.next_version();
+    let verified = OutboxMessage::new(AccessOutbox::PublisherVerified { account_id: id });
+    store
+        .save_profile(&profile, &event(), read, Some(&verified))
+        .await
+        .unwrap();
+    let (kind, subject, _) = outbox_message(&pool, verified.id().as_uuid())
+        .await
+        .expect("the verify recorded its email");
+    assert_eq!(kind, "publisher_verified");
+    assert_eq!(subject, id.as_uuid());
+
+    let refused = OutboxMessage::new(AccessOutbox::PublisherVerified { account_id: id });
+    assert_matches!(
+        store
+            .save_profile(&stale, &event(), read, Some(&refused))
+            .await,
+        Err(SaveProfileError::Changed)
+    );
+    assert_none!(outbox_message(&pool, refused.id().as_uuid()).await);
+
+    let mut suspended = profile.clone();
+    let refused = suspended_message(id);
+    suspended.suspend().unwrap();
+    assert_matches!(
+        store
+            .suspend_publisher(&suspended, &event(), read, &refused)
+            .await,
+        Err(SaveProfileError::Changed)
+    );
+    assert_none!(outbox_message(&pool, refused.id().as_uuid()).await);
+    assert_eq!(outbox_count(&pool).await, 2, "the sign-up and the verify");
+}
+
+/// The profile version the transaction of the Audit Event with `reason` stored: the order the
+/// reviews of one Profile committed in.
+async fn version_stored_with(pool: &PgPool, reason: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (c.new_row ->> 'version')::bigint FROM change_records c \
+         JOIN audit_events e ON e.transaction_id = c.transaction_id \
+         WHERE c.table_name = 'publisher_profiles' AND e.details ->> 'reason' = $1",
+    )
+    .bind(reason)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Two reviews of one Account really overlap: the first holds the Profile's lock, paused by a
+/// lock a third transaction holds, while the second has started and waits for the Profile. The
+/// second's email must still be recorded after the first's, so the outbox's `seq` order is the
+/// order the reviews committed in, which the superseded rule relies on. Run twice, so each of
+/// `save_profile` and `suspend_publisher` is the second review once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_emails_follow_the_profile_lock() {
+    for second_is_a_suspension in [false, true] {
+        let db = spawn_db().await;
+        let store = store(&db);
+        let pool = db.pool();
+        let admin = owner(&store).await;
+        let (publisher, mut profile) = active_publisher(&store, "ada@example.com").await;
+        verified(&store, &mut profile, &admin).await;
+        let id = publisher.id();
+        insert_newsletter(&db, id, "Ada Weekly", NewsletterStatus::Published).await;
+        if second_is_a_suspension {
+            suspend(&store, &mut profile, &admin).await.unwrap();
+        }
+        let by_admin = |action, reason: &str| {
+            account_event(Actor::Account(admin.id()), action, &id).with_detail("reason", reason)
+        };
+
+        // First: suspend, paused on a Newsletter row; or reinstate, paused writing its Change
+        // Record. Either holds the Profile's lock while paused.
+        let mut holder = pool.begin().await.unwrap();
+        let pause = if second_is_a_suspension {
+            // Blocks only Change Records: audit_events has no record_change() insert trigger.
+            sqlx::query("LOCK TABLE change_records IN SHARE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            "UPDATE publisher_profiles"
+        } else {
+            sqlx::query("SELECT 1 FROM newsletters WHERE owner_id = $1 FOR UPDATE")
+                .bind(id.as_uuid())
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            "FROM newsletters WHERE owner_id"
+        };
+        let mut reviewed = profile.clone();
+        let read = reviewed.next_version();
+        let (first_message, first) = if second_is_a_suspension {
+            reviewed.reinstate(Utc::now()).unwrap();
+            let message = OutboxMessage::new(AccessOutbox::PublisherReinstated { account_id: id });
+            let event = by_admin(AuditAction::PublisherReinstated, "first");
+            let (store, reviewed, sent) = (store.clone(), reviewed.clone(), message.clone());
+            let task = tokio::spawn(async move {
+                store
+                    .save_profile(&reviewed, &event, read, Some(&sent))
+                    .await
+            });
+            (message, task)
+        } else {
+            reviewed.suspend().unwrap();
+            let message = suspended_message(id);
+            let event = by_admin(AuditAction::PublisherSuspended, "first");
+            let (store, reviewed, sent) = (store.clone(), reviewed.clone(), message.clone());
+            let task = tokio::spawn(async move {
+                store
+                    .suspend_publisher(&reviewed, &event, read, &sent)
+                    .await
+                    .map(|_| ())
+            });
+            (message, task)
+        };
+        wait_until_blocked(&db, pause, &first).await;
+
+        // Second: decided on the Profile the first review is storing, so it commits after it.
+        let mut next = reviewed;
+        let read = next.next_version();
+        let (second_message, second) = if second_is_a_suspension {
+            next.suspend().unwrap();
+            let message = suspended_message(id);
+            let event = by_admin(AuditAction::PublisherSuspended, "second");
+            let (store, sent) = (store.clone(), message.clone());
+            let task = tokio::spawn(async move {
+                store
+                    .suspend_publisher(&next, &event, read, &sent)
+                    .await
+                    .map(|_| ())
+            });
+            (message, task)
+        } else {
+            next.reinstate(Utc::now()).unwrap();
+            let message = OutboxMessage::new(AccessOutbox::PublisherReinstated { account_id: id });
+            let event = by_admin(AuditAction::PublisherReinstated, "second");
+            let (store, sent) = (store.clone(), message.clone());
+            let task =
+                tokio::spawn(
+                    async move { store.save_profile(&next, &event, read, Some(&sent)).await },
+                );
+            (message, task)
+        };
+        wait_until_blocked(&db, "FROM publisher_profiles WHERE account_id", &second).await;
+        assert!(
+            !first.is_finished(),
+            "the first review stopped holding the lock"
+        );
+
+        holder.commit().await.unwrap();
+        assert_ok!(first.await.unwrap());
+        assert_ok!(second.await.unwrap());
+
+        let seq = |message: &OutboxMessage<AccessOutbox>| {
+            let pool = pool.clone();
+            let id = message.id().as_uuid();
+            async move { outbox_message(&pool, id).await.unwrap().2 }
+        };
+        let (first_seq, second_seq) = (seq(&first_message).await, seq(&second_message).await);
+        assert!(
+            version_stored_with(&pool, "first").await < version_stored_with(&pool, "second").await,
+            "the first review committed first"
+        );
+        assert!(
+            first_seq < second_seq,
+            "second is a suspension: {second_is_a_suspension}; seq {first_seq} then {second_seq}, \
+             but the reviews committed in the other order"
+        );
+    }
 }

@@ -8,6 +8,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::publisher_profile::{
     ProfileChanges, PublisherProfile, ReviewRefused, WrongStatus,
 };
+use crate::domain::access::outbox::AccessOutbox;
 use crate::domain::access::ports::access_datastore::{
     AccessDatastorePort, ConsumeVerificationError, InsertPublisherError, RequestOutcome,
     SaveProfileError,
@@ -18,7 +19,6 @@ use crate::domain::access::ports::dto::publisher::{
     ReviewError, ReviewQueueError, SignUp, SignUpError, VerifyEmailError,
 };
 use crate::domain::access::ports::password_hasher::PasswordHasherPort;
-use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::access::values::{
     AccountStatus, Password, Reason, ReviewStatus, Role, VerificationExpiry,
@@ -26,6 +26,8 @@ use crate::domain::access::values::{
 };
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
+use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
@@ -33,36 +35,36 @@ use chrono::{DateTime, Utc};
 /// Canonical implementation of the [PublisherServicePort], through which Publisher sign-up is
 /// consumed.
 #[derive(Debug, Clone)]
-pub struct PublisherService<D, H, N>
+pub struct PublisherService<D, H, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
-    N: PublisherNotifierPort,
+    K: MessageTokensPort,
 {
     datastore: D,
     hasher: H,
-    notifier: N,
+    message_tokens: K,
     request_limit: VerificationRequestLimit,
     verification_expiry: VerificationExpiry,
 }
 
-impl<D, H, N> PublisherService<D, H, N>
+impl<D, H, K> PublisherService<D, H, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
-    N: PublisherNotifierPort,
+    K: MessageTokensPort,
 {
     pub fn new(
         datastore: D,
         hasher: H,
-        notifier: N,
+        message_tokens: K,
         request_limit: VerificationRequestLimit,
         verification_expiry: VerificationExpiry,
     ) -> Self {
         Self {
             datastore,
             hasher,
-            notifier,
+            message_tokens,
             request_limit,
             verification_expiry,
         }
@@ -99,12 +101,27 @@ where
         account.role() == Role::Publisher && account.status() == AccountStatus::Unverified
     }
 
-    /// Replace the Unverified Publisher's Verification Token with a new one, then send it. The
-    /// token is stored before the email is sent, so a failed send leaves a token that a resend
-    /// replaces. A failed send is logged, not returned: the caller must not learn whether the
-    /// address has an Account.
-    async fn renew_and_send(&self, account: &Account) -> Result<(), anyhow::Error> {
-        let token = VerificationToken::generate();
+    /// The outbox message that owes `account`'s verification email, and the Verification Token
+    /// derived from its id. The token is stored under the message's id with only its digest, so
+    /// the relay finds it and derives the same token again when it sends.
+    fn verification_message(
+        &self,
+        account: &Account,
+    ) -> Result<(OutboxMessage<AccessOutbox>, VerificationToken), anyhow::Error> {
+        let message = OutboxMessage::new(AccessOutbox::PublisherVerification {
+            account_id: account.id(),
+        });
+        let derived = self.message_tokens.derive(&message.id());
+        let token = VerificationToken::new(derived.as_str())
+            .map_err(|_| anyhow::anyhow!("the derived verification token is not well formed"))?;
+        Ok((message, token))
+    }
+
+    /// Replace the Unverified Publisher's Verification Token with a new one, and record the
+    /// email that carries it, in one write. The relay sends it after the commit, so the caller
+    /// never waits for the email provider.
+    async fn renew(&self, account: &Account) -> Result<(), anyhow::Error> {
+        let (message, token) = self.verification_message(account)?;
         let expires_at = self.verification_expiry.expires_at(&Utc::now());
         let event = AuditEvent::now(
             Actor::Account(account.id()),
@@ -112,10 +129,8 @@ where
             Resource::account(&account.id()),
         );
         self.datastore
-            .replace_verification_token(&account.id(), &token, expires_at, &event)
-            .await?;
-        self.send_verification(account.email(), &token).await;
-        Ok(())
+            .replace_verification_token(&account.id(), &token, expires_at, &event, &message)
+            .await
     }
 
     /// The caller's own Profile. Every Publisher Account has one, so its absence is a failure.
@@ -167,7 +182,7 @@ where
         reason: Option<&Reason>,
         transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
     ) -> Result<PreparedReview, ReviewError> {
-        let (account, mut profile) = self.find_reviewed(caller, id).await?;
+        let (_, mut profile) = self.find_reviewed(caller, id).await?;
         if viewed.is_some_and(|v| v != profile.version) {
             return Err(ReviewError::Changed);
         }
@@ -178,14 +193,15 @@ where
             event = event.with_detail("reason", reason.as_ref());
         }
         Ok(PreparedReview {
-            account,
             profile,
             event,
             read_version,
         })
     }
 
-    /// A review transition stored with [AccessDatastorePort::save_profile].
+    /// A review transition stored with [AccessDatastorePort::save_profile], with the email it
+    /// owes the Publisher, `owed`, recorded in the same write.
+    #[allow(clippy::too_many_arguments)]
     async fn review(
         &self,
         caller: &AuthenticatedAccount,
@@ -194,39 +210,38 @@ where
         action: AuditAction,
         reason: Option<&Reason>,
         transition: impl FnOnce(&mut PublisherProfile) -> Result<(), WrongStatus>,
-    ) -> Result<(Account, PublisherProfile), ReviewError> {
+        owed: AccessOutbox,
+    ) -> Result<PublisherProfile, ReviewError> {
         let review = self
             .prepare_review(caller, id, viewed, action, reason, transition)
             .await?;
+        let message = OutboxMessage::new(owed);
         self.datastore
-            .save_profile(&review.profile, &review.event, review.read_version)
+            .save_profile(
+                &review.profile,
+                &review.event,
+                review.read_version,
+                Some(&message),
+            )
             .await
             .map_err(|e| refused_save(e, viewed))?;
-        Ok((review.account, review.profile))
-    }
-
-    async fn send_verification(&self, email: &EmailAddress, token: &VerificationToken) {
-        // The notifier returns without awaiting delivery, so this costs the same as no send.
-        if let Err(e) = self.notifier.send_verification(email, token).await {
-            tracing::error!(error = ?e, "failed to send a verification email");
-        }
+        Ok(review.profile)
     }
 }
 
 /// A review transition ready to store.
 struct PreparedReview {
-    account: Account,
     profile: PublisherProfile,
     event: AuditEvent,
     /// The version the Profile was read at.
     read_version: u64,
 }
 
-impl<D, H, N> PublisherServicePort for PublisherService<D, H, N>
+impl<D, H, K> PublisherServicePort for PublisherService<D, H, K>
 where
     D: AccessDatastorePort,
     H: PasswordHasherPort,
-    N: PublisherNotifierPort,
+    K: MessageTokensPort,
 {
     #[tracing::instrument(name = "Sign up publisher", skip_all)]
     async fn sign_up(&self, req: &SignUp) -> Result<(), SignUpError> {
@@ -237,7 +252,13 @@ where
             // when it asked for too many links already.
             let account = Account::unverified_publisher(req.email.clone());
             let profile = PublisherProfile::new(account.id(), req.display_name.clone());
-            let token = VerificationToken::generate();
+            // Over the limit, the token is drawn at random and never mailed: no message owes it.
+            let (message, token) = if limited {
+                (None, VerificationToken::generate())
+            } else {
+                let (message, token) = self.verification_message(&account)?;
+                (Some(message), token)
+            };
             let event = AuditEvent::now(
                 Actor::Account(account.id()),
                 AuditAction::PublisherSignedUp,
@@ -246,16 +267,19 @@ where
             let expires_at = self.verification_expiry.expires_at(&Utc::now());
             match self
                 .datastore
-                .insert_publisher(&account, &profile, &token, expires_at, &event)
+                .insert_publisher(
+                    &account,
+                    &profile,
+                    &token,
+                    expires_at,
+                    &event,
+                    message.as_ref(),
+                )
                 .await
             {
-                Ok(()) => {
-                    if !limited {
-                        self.send_verification(account.email(), &token).await;
-                    }
-                }
-                // A concurrent sign-up of the same address stored its Account first, and sent
-                // its own link.
+                Ok(()) => {}
+                // A concurrent sign-up of the same address stored its Account first, and
+                // recorded its own link.
                 Err(InsertPublisherError::EmailTaken) => {
                     tracing::debug!("the address signed up concurrently");
                 }
@@ -268,14 +292,14 @@ where
             return Ok(());
         }
         if Self::is_unverified_publisher(&existing) {
-            self.renew_and_send(&existing).await?;
-        } else if let Err(e) = self
-            // The notifier returns without awaiting delivery, so this costs the same as no send.
-            .notifier
-            .send_already_registered(&req.email)
-            .await
-        {
-            tracing::error!(error = ?e, "failed to send an already registered email");
+            self.renew(&existing).await?;
+        } else {
+            // Every branch writes something, so how long sign-up takes says little about
+            // whether the address has an Account; the handler answers before it ends anyway.
+            let message = OutboxMessage::new(AccessOutbox::PublisherAlreadyRegistered {
+                account_id: existing.id(),
+            });
+            self.datastore.enqueue_access_message(&message).await?;
         }
         Ok(())
     }
@@ -328,7 +352,7 @@ where
         if let Some(account) = account.filter(Self::is_unverified_publisher)
             && !limited
         {
-            self.renew_and_send(&account).await?;
+            self.renew(&account).await?;
         }
         Ok(())
     }
@@ -372,7 +396,7 @@ where
             .with_detail("fields", update.changed_fields.join(","));
             match self
                 .datastore
-                .save_profile(&profile, &event, read_version)
+                .save_profile(&profile, &event, read_version, None)
                 .await
             {
                 Ok(()) => return Ok(profile),
@@ -407,7 +431,7 @@ where
             Resource::account(&caller.account.id()),
         );
         self.datastore
-            .save_profile(&profile, &event, read_version)
+            .save_profile(&profile, &event, read_version, None)
             .await?;
         Ok(profile)
     }
@@ -447,18 +471,16 @@ where
         id: &AccountId,
         viewed: u64,
     ) -> Result<PublisherProfile, ReviewError> {
-        let (account, profile) = self
-            .review(
-                caller,
-                id,
-                Some(viewed),
-                AuditAction::PublisherVerified,
-                None,
-                |p| p.verify(),
-            )
-            .await?;
-        log_failed_send(self.notifier.send_verified(account.email()).await);
-        Ok(profile)
+        self.review(
+            caller,
+            id,
+            Some(viewed),
+            AuditAction::PublisherVerified,
+            None,
+            |p| p.verify(),
+            AccessOutbox::PublisherVerified { account_id: *id },
+        )
+        .await
     }
 
     #[tracing::instrument(name = "Reject publisher", skip_all)]
@@ -469,18 +491,19 @@ where
         reason: &Reason,
         viewed: u64,
     ) -> Result<PublisherProfile, ReviewError> {
-        let (account, profile) = self
-            .review(
-                caller,
-                id,
-                Some(viewed),
-                AuditAction::PublisherRejected,
-                Some(reason),
-                |p| p.reject(),
-            )
-            .await?;
-        log_failed_send(self.notifier.send_rejected(account.email(), reason).await);
-        Ok(profile)
+        self.review(
+            caller,
+            id,
+            Some(viewed),
+            AuditAction::PublisherRejected,
+            Some(reason),
+            |p| p.reject(),
+            AccessOutbox::PublisherRejected {
+                account_id: *id,
+                reason: reason.clone(),
+            },
+        )
+        .await
     }
 
     #[tracing::instrument(name = "Suspend publisher", skip_all)]
@@ -500,18 +523,25 @@ where
                 PublisherProfile::suspend,
             )
             .await?;
+        let message = OutboxMessage::new(AccessOutbox::PublisherSuspended {
+            account_id: *id,
+            reason: reason.clone(),
+        });
         let unpublished = self
             .datastore
-            .suspend_publisher(&review.profile, &review.event, review.read_version)
+            .suspend_publisher(
+                &review.profile,
+                &review.event,
+                review.read_version,
+                &message,
+            )
             .await
             .map_err(|e| refused_save(e, None))?;
-        let (account, profile) = (review.account, review.profile);
         tracing::info!(
             unpublished = unpublished.len(),
             "suspended a publisher and unpublished their newsletters"
         );
-        log_failed_send(self.notifier.send_suspended(account.email(), reason).await);
-        Ok(profile)
+        Ok(review.profile)
     }
 
     #[tracing::instrument(name = "Reinstate publisher", skip_all)]
@@ -521,18 +551,16 @@ where
         id: &AccountId,
     ) -> Result<PublisherProfile, ReviewError> {
         let now = Utc::now();
-        let (account, profile) = self
-            .review(
-                caller,
-                id,
-                None,
-                AuditAction::PublisherReinstated,
-                None,
-                |p| p.reinstate(now),
-            )
-            .await?;
-        log_failed_send(self.notifier.send_reinstated(account.email()).await);
-        Ok(profile)
+        self.review(
+            caller,
+            id,
+            None,
+            AuditAction::PublisherReinstated,
+            None,
+            |p| p.reinstate(now),
+            AccessOutbox::PublisherReinstated { account_id: *id },
+        )
+        .await
     }
 }
 
@@ -555,14 +583,6 @@ fn is_staff(caller: &AuthenticatedAccount) -> bool {
     caller.account.role().is_staff()
 }
 
-/// A review action's change is stored before the Publisher is told, so a failed send is logged:
-/// the change stands either way.
-fn log_failed_send(sent: Result<(), anyhow::Error>) {
-    if let Err(e) = sent {
-        tracing::error!(error = ?e, "failed to send a publisher review email");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::PublisherService;
@@ -576,7 +596,7 @@ mod tests {
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
         RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-        StoredVerification, TakeOverSignUpError, UnpublishCause,
+        StoredVerification, TakeOverSignUpError, UnpublishCause, VerificationDelivery,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -591,7 +611,6 @@ mod tests {
         ReviewQueueError, SignUp, VerifyEmailError,
     };
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
-    use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::ports::publisher_service::PublisherServicePort;
     use crate::domain::access::service::AccessService;
     use crate::domain::access::values::{
@@ -611,12 +630,14 @@ mod tests {
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};
-    use claims::{assert_err, assert_matches, assert_ok};
+    use claims::{assert_matches, assert_ok};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
     struct StoredVerificationToken {
+        /// The id of the outbox message that owes its email, or an id of its own when none does.
+        id: uuid::Uuid,
         account_id: AccountId,
         token: VerificationToken,
         expires_at: DateTime<Utc>,
@@ -655,6 +676,8 @@ mod tests {
         /// Whether a concurrent resend replaces the Account's tokens just before the next
         /// verification is consumed.
         resend_before_next_consume: bool,
+        /// The outbox messages recorded, oldest first.
+        outbox: Vec<(OutboxMessageId, AccessOutbox)>,
     }
 
     fn same_email(a: &EmailAddress, b: &EmailAddress) -> bool {
@@ -796,6 +819,45 @@ mod tests {
                 .any(|a| a.id() == *id && a.status() == AccountStatus::Removed)
         }
 
+        /// The outbox messages recorded so far, oldest first.
+        fn messages(&self) -> Vec<(OutboxMessageId, AccessOutbox)> {
+            self.state.lock().unwrap().outbox.clone()
+        }
+
+        /// The emails owed so far, oldest first.
+        fn sent(&self) -> Vec<AccessOutbox> {
+            self.messages().into_iter().map(|(_, m)| m).collect()
+        }
+
+        /// The Verification Token the latest verification email carries: the one derived from
+        /// its message id.
+        fn last_token(&self) -> VerificationToken {
+            let id = self
+                .messages()
+                .into_iter()
+                .rev()
+                .find_map(|(id, m)| {
+                    matches!(m, AccessOutbox::PublisherVerification { .. }).then_some(id)
+                })
+                .expect("a verification email was recorded");
+            verification_token_of(&id)
+        }
+
+        /// The ids the Verification Tokens are stored under, oldest first.
+        fn token_ids(&self) -> Vec<uuid::Uuid> {
+            self.state
+                .lock()
+                .unwrap()
+                .tokens
+                .iter()
+                .map(|t| t.id)
+                .collect()
+        }
+
+        fn record(state: &mut State, message: &OutboxMessage<AccessOutbox>) {
+            state.outbox.push((message.id(), message.payload().clone()));
+        }
+
         fn request_count(&self) -> usize {
             self.state.lock().unwrap().requests.len()
         }
@@ -813,6 +875,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_verification_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &VerificationToken,
+        ) -> Result<Option<VerificationDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Verification Tokens for delivery")
+        }
+
         async fn find_invite_for_delivery(
             &self,
             _: uuid::Uuid,
@@ -1028,6 +1098,7 @@ mod tests {
             token: &VerificationToken,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
+            message: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), InsertPublisherError> {
             let mut state = self.state.lock().unwrap();
             if state
@@ -1041,6 +1112,7 @@ mod tests {
             state.created_at.push((account.id(), Utc::now()));
             state.profiles.push(profile.clone());
             state.tokens.push(StoredVerificationToken {
+                id: message.map_or_else(uuid::Uuid::new_v4, |m| m.id().as_uuid()),
                 account_id: account.id(),
                 token: token.clone(),
                 expires_at,
@@ -1048,6 +1120,9 @@ mod tests {
                 replaced: false,
             });
             state.audit.push(event.clone());
+            if let Some(message) = message {
+                Self::record(&mut state, message);
+            }
             Ok(())
         }
 
@@ -1142,6 +1217,7 @@ mod tests {
             token: &VerificationToken,
             expires_at: DateTime<Utc>,
             event: &AuditEvent,
+            message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), anyhow::Error> {
             let mut state = self.state.lock().unwrap();
             let unverified = state
@@ -1156,12 +1232,22 @@ mod tests {
                 old.replaced = true;
             }
             state.tokens.push(StoredVerificationToken {
+                id: message.id().as_uuid(),
                 account_id: *id,
                 token: token.clone(),
                 expires_at,
                 used: false,
                 replaced: false,
             });
+            Self::record(&mut state, message);
+            Ok(())
+        }
+
+        async fn enqueue_access_message(
+            &self,
+            message: &OutboxMessage<AccessOutbox>,
+        ) -> Result<(), anyhow::Error> {
+            Self::record(&mut self.state.lock().unwrap(), message);
             Ok(())
         }
 
@@ -1238,11 +1324,15 @@ mod tests {
             profile: &PublisherProfile,
             event: &AuditEvent,
             expected_version: u64,
+            message: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), SaveProfileError> {
             let mut state = self.state.lock().unwrap();
             Self::check_version(&mut state, &profile.account_id, expected_version)?;
             Self::store_profile(&mut state, profile);
             state.audit.push(event.clone());
+            if let Some(message) = message {
+                Self::record(&mut state, message);
+            }
             Ok(())
         }
 
@@ -1251,11 +1341,13 @@ mod tests {
             profile: &PublisherProfile,
             event: &AuditEvent,
             expected_version: u64,
+            message: &OutboxMessage<AccessOutbox>,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             let mut state = self.state.lock().unwrap();
             Self::check_version(&mut state, &profile.account_id, expected_version)?;
             Self::store_profile(&mut state, profile);
             state.audit.push(event.clone());
+            Self::record(&mut state, message);
             let mut unpublished = Vec::new();
             for (owner, newsletter) in state.newsletters.iter_mut() {
                 if *owner == profile.account_id && newsletter.status == NewsletterStatus::Published
@@ -1330,106 +1422,38 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Sent {
-        Verification(EmailAddress, VerificationToken),
-        AlreadyRegistered(EmailAddress),
-        Verified(EmailAddress),
-        Rejected(EmailAddress, Reason),
-        Suspended(EmailAddress, Reason),
-        Reinstated(EmailAddress),
-    }
-
+    /// Derives a well-formed token from the message id alone, so a test can recompute the token
+    /// of any message the datastore recorded.
     #[derive(Debug, Clone, Default)]
-    struct RecordingNotifier {
-        sent: Arc<Mutex<Vec<Sent>>>,
-        failing: Arc<Mutex<bool>>,
-    }
+    struct FakeMessageTokens;
 
-    impl RecordingNotifier {
-        fn sent(&self) -> Vec<Sent> {
-            self.sent.lock().unwrap().clone()
-        }
-
-        fn last_token(&self) -> VerificationToken {
-            self.sent()
-                .into_iter()
-                .rev()
-                .find_map(|s| match s {
-                    Sent::Verification(_, token) => Some(token),
-                    _ => None,
-                })
-                .expect("a verification email was sent")
-        }
-
-        fn set_failing(&self, failing: bool) {
-            *self.failing.lock().unwrap() = failing;
-        }
-
-        fn record(&self, sent: Sent) -> Result<(), anyhow::Error> {
-            if *self.failing.lock().unwrap() {
-                return Err(anyhow::anyhow!("the mail server is down"));
-            }
-            self.sent.lock().unwrap().push(sent);
-            Ok(())
+    impl MessageTokensPort for FakeMessageTokens {
+        fn derive(&self, id: &OutboxMessageId) -> DerivedToken {
+            let simple = id.as_uuid().simple().to_string();
+            DerivedToken::new(format!("{simple}{simple}"))
         }
     }
 
-    impl PublisherNotifierPort for RecordingNotifier {
-        async fn send_verification(
-            &self,
-            email: &EmailAddress,
-            token: &VerificationToken,
-        ) -> Result<(), anyhow::Error> {
-            self.record(Sent::Verification(email.clone(), token.clone()))
-        }
-
-        async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-            self.record(Sent::AlreadyRegistered(email.clone()))
-        }
-
-        async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-            self.record(Sent::Verified(email.clone()))
-        }
-
-        async fn send_rejected(
-            &self,
-            email: &EmailAddress,
-            reason: &Reason,
-        ) -> Result<(), anyhow::Error> {
-            self.record(Sent::Rejected(email.clone(), reason.clone()))
-        }
-
-        async fn send_suspended(
-            &self,
-            email: &EmailAddress,
-            reason: &Reason,
-        ) -> Result<(), anyhow::Error> {
-            self.record(Sent::Suspended(email.clone(), reason.clone()))
-        }
-
-        async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-            self.record(Sent::Reinstated(email.clone()))
-        }
+    /// The Verification Token the fake derives for `id`.
+    fn verification_token_of(id: &OutboxMessageId) -> VerificationToken {
+        VerificationToken::new(FakeMessageTokens.derive(id).as_str()).unwrap()
     }
 
     const PASSWORD: &str = "correct horse battery";
 
     struct Fixture {
-        service: PublisherService<InMemoryAccessDatastore, PlainHasher, RecordingNotifier>,
+        service: PublisherService<InMemoryAccessDatastore, PlainHasher, FakeMessageTokens>,
         datastore: InMemoryAccessDatastore,
         hasher: PlainHasher,
-        notifier: RecordingNotifier,
     }
 
     fn fixture() -> Fixture {
         let datastore = InMemoryAccessDatastore::default();
         let hasher = PlainHasher::default();
-        let notifier = RecordingNotifier::default();
         let service = PublisherService::new(
             datastore.clone(),
             hasher.clone(),
-            notifier.clone(),
+            FakeMessageTokens,
             VerificationRequestLimit::new(3, 60).unwrap(),
             VerificationExpiry::from_hours(24).unwrap(),
         );
@@ -1437,7 +1461,6 @@ mod tests {
             service,
             datastore,
             hasher,
-            notifier,
         }
     }
 
@@ -1463,7 +1486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_up_creates_an_unverified_publisher_and_sends_a_link() {
+    async fn sign_up_creates_an_unverified_publisher_and_records_its_link() {
         let f = fixture();
 
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
@@ -1479,13 +1502,30 @@ mod tests {
         assert_eq!(profiles[0].account_id, account.id());
         assert_eq!(profiles[0].display_name, DisplayName::new("Grace").unwrap());
         assert_eq!(
-            f.notifier.sent(),
-            vec![Sent::Verification(email(), f.notifier.last_token())]
+            f.datastore.sent(),
+            vec![AccessOutbox::PublisherVerification {
+                account_id: account.id()
+            }]
         );
         let audit = f.datastore.audit();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action(), AuditAction::PublisherSignedUp);
         assert_eq!(audit[0].actor(), &Actor::Account(account.id()));
+    }
+
+    /// The token is stored under the id of the message that owes its email, and derived from
+    /// that id, so the relay finds it and derives it again when it sends.
+    #[tokio::test]
+    async fn the_verification_token_is_stored_under_its_message_id_and_derived_from_it() {
+        let f = signed_up().await;
+        let (id, _) = f.datastore.messages()[0].clone();
+
+        assert_eq!(f.datastore.token_ids(), vec![id.as_uuid()]);
+        assert_ok!(
+            f.service
+                .verify_email(&verification_token_of(&id), &chosen())
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1502,7 +1542,7 @@ mod tests {
         let id = f.datastore.accounts()[0].id();
 
         f.service
-            .verify_email(&f.notifier.last_token(), &chosen())
+            .verify_email(&f.datastore.last_token(), &chosen())
             .await
             .unwrap();
 
@@ -1510,8 +1550,10 @@ mod tests {
         assert_eq!(hash.as_ref(), format!("hash:{PASSWORD}"));
     }
 
+    /// The service records the already-registered email for any existing Account, staff
+    /// included; the relay sends it to any Account that is not Removed, so the Owner is warned.
     #[tokio::test]
-    async fn sign_up_with_an_existing_admin_email_creates_nothing_and_warns_that_address() {
+    async fn signing_up_an_owner_email_creates_nothing_and_records_an_already_registered_message() {
         let f = fixture();
         f.datastore
             .with_account(&Account::owner(email()), "another password!");
@@ -1522,7 +1564,12 @@ mod tests {
         assert!(f.datastore.profiles().is_empty());
         assert_eq!(f.datastore.token_count(), 0);
         assert!(f.datastore.audit().is_empty());
-        assert_eq!(f.notifier.sent(), vec![Sent::AlreadyRegistered(email())]);
+        assert_eq!(
+            f.datastore.sent(),
+            vec![AccessOutbox::PublisherAlreadyRegistered {
+                account_id: f.datastore.accounts()[0].id()
+            }]
+        );
     }
 
     #[tokio::test]
@@ -1560,7 +1607,7 @@ mod tests {
         // The token is a high-entropy secret, so looking it up first reveals nothing; hashing
         // first would give anyone an unauthenticated password hash per request.
         let f = signed_up().await;
-        let good = f.notifier.last_token();
+        let good = f.datastore.last_token();
 
         assert_matches!(
             f.service
@@ -1580,7 +1627,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_of_an_account_no_longer_unverified_costs_no_hash() {
         let f = signed_up().await;
-        let token = f.notifier.last_token();
+        let token = f.datastore.last_token();
         // The Account became Active by another path while the token was still stored.
         let mut account = f.datastore.accounts()[0].clone();
         account.verify_email().unwrap();
@@ -1604,7 +1651,7 @@ mod tests {
         let f = signed_up().await;
 
         f.service
-            .verify_email(&f.notifier.last_token(), &chosen())
+            .verify_email(&f.datastore.last_token(), &chosen())
             .await
             .unwrap();
 
@@ -1614,7 +1661,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_use_of_the_token_changes_nothing() {
         let f = signed_up().await;
-        let token = f.notifier.last_token();
+        let token = f.datastore.last_token();
         f.service.verify_email(&token, &chosen()).await.unwrap();
         let id = f.datastore.accounts()[0].id();
         let other = Password::new("an attacker's password").unwrap();
@@ -1638,7 +1685,11 @@ mod tests {
             assert_ok!(f.service.sign_up(&sign_up_request()).await);
         }
 
-        assert_eq!(f.notifier.sent(), vec![Sent::AlreadyRegistered(email()); 3]);
+        let account_id = f.datastore.accounts()[0].id();
+        assert_eq!(
+            f.datastore.sent(),
+            vec![AccessOutbox::PublisherAlreadyRegistered { account_id }; 3]
+        );
     }
 
     #[tokio::test]
@@ -1652,7 +1703,7 @@ mod tests {
             assert_ok!(f.service.sign_up(&sign_up_request()).await);
         }
 
-        assert_eq!(f.notifier.sent().len(), 3);
+        assert_eq!(f.datastore.sent().len(), 3);
     }
 
     #[tokio::test]
@@ -1663,13 +1714,13 @@ mod tests {
         for _ in 0..3 {
             f.service.sign_up(&sign_up_request()).await.unwrap();
         }
-        let sent = f.notifier.sent().len();
+        let sent = f.datastore.sent().len();
         let tokens = f.datastore.token_count();
 
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
         assert_ok!(f.service.resend_verification(&email()).await);
 
-        assert_eq!(f.notifier.sent().len(), sent);
+        assert_eq!(f.datastore.sent().len(), sent);
         assert_eq!(f.datastore.token_count(), tokens);
     }
 
@@ -1683,7 +1734,9 @@ mod tests {
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
 
         assert_eq!(f.datastore.accounts().len(), 1);
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
+        // Its token is stored under an id of its own, which no message will ever have.
+        assert_eq!(f.datastore.token_count(), 1);
     }
 
     #[tokio::test]
@@ -1744,25 +1797,29 @@ mod tests {
                 &VerificationToken::generate(),
                 Utc::now() + TimeDelta::hours(1),
                 &event,
+                &OutboxMessage::new(AccessOutbox::PublisherVerification {
+                    account_id: owner.id(),
+                }),
             )
             .await
             .unwrap();
 
         assert_eq!(f.datastore.token_count(), 0);
         assert!(f.datastore.audit().is_empty());
+        assert!(f.datastore.sent().is_empty());
     }
 
     #[tokio::test]
     async fn sign_up_with_an_unverified_publisher_email_resends_the_link() {
         let f = signed_up().await;
-        let first = f.notifier.last_token();
+        let first = f.datastore.last_token();
 
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
 
         assert_eq!(f.datastore.accounts().len(), 1);
         assert_eq!(f.datastore.profiles().len(), 1);
-        assert_eq!(f.notifier.sent().len(), 2);
-        assert_ne!(f.notifier.last_token(), first);
+        assert_eq!(f.datastore.sent().len(), 2);
+        assert_ne!(f.datastore.last_token(), first);
         // The first link stopped working.
         assert_matches!(
             f.service.verify_email(&first, &chosen()).await,
@@ -1775,13 +1832,13 @@ mod tests {
     #[tokio::test]
     async fn sign_up_with_an_abandoned_address_sends_a_fresh_link_that_works() {
         let f = signed_up().await;
-        let first = f.notifier.last_token();
+        let first = f.datastore.last_token();
         f.datastore.expire_tokens();
 
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
 
         assert_eq!(f.datastore.accounts().len(), 1);
-        let fresh = f.notifier.last_token();
+        let fresh = f.datastore.last_token();
         assert_ne!(fresh, first);
         assert_ok!(f.service.verify_email(&fresh, &chosen()).await);
         assert_eq!(f.datastore.accounts()[0].status(), AccountStatus::Active);
@@ -1821,12 +1878,12 @@ mod tests {
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
         assert_ok!(f.service.resend_verification(&email()).await);
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
-        assert_eq!(f.notifier.sent().len(), 3);
+        assert_eq!(f.datastore.sent().len(), 3);
 
         assert_ok!(f.service.resend_verification(&email()).await);
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
 
-        assert_eq!(f.notifier.sent().len(), 3);
+        assert_eq!(f.datastore.sent().len(), 3);
         assert_eq!(f.datastore.token_count(), 3);
     }
 
@@ -1839,21 +1896,21 @@ mod tests {
         assert_ok!(f.service.sign_up(&sign_up_request()).await);
 
         assert_eq!(f.datastore.accounts().len(), 1);
-        assert_eq!(f.notifier.sent().len(), 3);
+        assert_eq!(f.datastore.sent().len(), 3);
     }
 
     #[tokio::test]
     async fn resend_sends_a_fresh_link_to_an_unverified_publisher() {
         let f = signed_up().await;
-        let first = f.notifier.last_token();
+        let first = f.datastore.last_token();
 
         assert_ok!(f.service.resend_verification(&email()).await);
 
-        assert_eq!(f.notifier.sent().len(), 2);
-        assert_ne!(f.notifier.last_token(), first);
+        assert_eq!(f.datastore.sent().len(), 2);
+        assert_ne!(f.datastore.last_token(), first);
         assert_ok!(
             f.service
-                .verify_email(&f.notifier.last_token(), &chosen())
+                .verify_email(&f.datastore.last_token(), &chosen())
                 .await
         );
     }
@@ -1866,7 +1923,7 @@ mod tests {
 
         assert_ok!(f.service.resend_verification(&email()).await);
 
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
         assert_eq!(f.datastore.token_count(), 0);
     }
 
@@ -1876,14 +1933,14 @@ mod tests {
 
         assert_ok!(f.service.resend_verification(&email()).await);
 
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
         assert!(f.datastore.accounts().is_empty());
     }
 
     #[tokio::test]
     async fn verify_email_activates_the_account_once() {
         let f = signed_up().await;
-        let token = f.notifier.last_token();
+        let token = f.datastore.last_token();
 
         assert_ok!(f.service.verify_email(&token, &chosen()).await);
 
@@ -1912,7 +1969,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_replaced_after_it_was_looked_up_does_not_verify() {
         let f = signed_up().await;
-        let token = f.notifier.last_token();
+        let token = f.datastore.last_token();
         f.datastore.resend_before_next_consume();
         let audit = f.datastore.audit().len();
 
@@ -1949,7 +2006,7 @@ mod tests {
 
         assert_matches!(
             f.service
-                .verify_email(&f.notifier.last_token(), &chosen())
+                .verify_email(&f.datastore.last_token(), &chosen())
                 .await,
             Err(VerifyEmailError::Expired)
         );
@@ -1979,35 +2036,10 @@ mod tests {
         );
 
         f.service
-            .verify_email(&f.notifier.last_token(), &chosen())
+            .verify_email(&f.datastore.last_token(), &chosen())
             .await
             .unwrap();
         assert_ok!(access.login(&login).await);
-    }
-
-    #[tokio::test]
-    async fn a_failed_send_does_not_roll_back_sign_up() {
-        let f = fixture();
-        f.notifier.set_failing(true);
-
-        assert_ok!(f.service.sign_up(&sign_up_request()).await);
-
-        assert_eq!(f.datastore.accounts().len(), 1);
-        assert_eq!(f.datastore.token_count(), 1);
-        assert!(f.notifier.sent().is_empty());
-
-        f.notifier.set_failing(false);
-        assert_ok!(f.service.resend_verification(&email()).await);
-        assert_ok!(
-            f.service
-                .verify_email(&f.notifier.last_token(), &chosen())
-                .await
-        );
-        assert_err!(
-            f.service
-                .verify_email(&VerificationToken::generate(), &chosen())
-                .await
-        );
     }
 
     // ---- Profile and review ----
@@ -2117,6 +2149,8 @@ mod tests {
             event.details().get("fields").map(String::as_str),
             Some("legal_name,website")
         );
+        // An edit owes the Publisher no email.
+        assert!(f.datastore.sent().is_empty());
     }
 
     #[tokio::test]
@@ -2199,7 +2233,7 @@ mod tests {
         assert_eq!(actions(&f), vec![AuditAction::PublisherReviewRequested]);
         assert_eq!(audit[0].actor(), &Actor::Account(me.account.id()));
         // Submitting for review sends nothing.
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
     }
 
     #[tokio::test]
@@ -2374,10 +2408,15 @@ mod tests {
         assert_eq!(f.datastore.profile(&first.account.id()), verified);
         assert_eq!(f.datastore.profile(&second.account.id()), rejected);
         assert_eq!(
-            f.notifier.sent(),
+            f.datastore.sent(),
             vec![
-                Sent::Verified(publisher_email(1)),
-                Sent::Rejected(publisher_email(2), reason()),
+                AccessOutbox::PublisherVerified {
+                    account_id: first.account.id()
+                },
+                AccessOutbox::PublisherRejected {
+                    account_id: second.account.id(),
+                    reason: reason()
+                },
             ]
         );
         let audit = f.datastore.audit();
@@ -2466,8 +2505,11 @@ mod tests {
             NewsletterStatus::Published
         );
         assert_eq!(
-            f.notifier.sent(),
-            vec![Sent::Suspended(publisher_email(1), reason())]
+            f.datastore.sent(),
+            vec![AccessOutbox::PublisherSuspended {
+                account_id: id,
+                reason: reason()
+            }]
         );
         let audit = f.datastore.audit();
         assert_eq!(
@@ -2510,10 +2552,13 @@ mod tests {
             NewsletterStatus::Unpublished
         );
         assert_eq!(
-            f.notifier.sent(),
+            f.datastore.sent(),
             vec![
-                Sent::Suspended(publisher_email(1), reason()),
-                Sent::Reinstated(publisher_email(1)),
+                AccessOutbox::PublisherSuspended {
+                    account_id: id,
+                    reason: reason()
+                },
+                AccessOutbox::PublisherReinstated { account_id: id },
             ]
         );
         assert_eq!(actions(&f).last(), Some(&AuditAction::PublisherReinstated));
@@ -2567,7 +2612,7 @@ mod tests {
                 }
             }
         }
-        let attempted = f.notifier.sent().len();
+        let attempted = f.datastore.sent().len();
 
         // A review action racing another change to the status is refused, not retried: a
         // verify or reject because the Profile is no longer the one viewed.
@@ -2587,7 +2632,7 @@ mod tests {
             f.service.suspend(&admin, &id, &reason()).await,
             Err(ReviewError::WrongStatus)
         );
-        assert_eq!(f.notifier.sent().len(), attempted);
+        assert_eq!(f.datastore.sent().len(), attempted);
     }
 
     #[tokio::test]
@@ -2665,7 +2710,7 @@ mod tests {
         );
         assert_eq!(f.datastore.profiles(), before);
         assert!(f.datastore.audit().is_empty());
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
     }
 
     fn new_legal_name() -> LegalName {
@@ -2743,7 +2788,7 @@ mod tests {
         assert_eq!(stored.legal_name, Some(new_legal_name()));
         assert_eq!(stored.review_status, ReviewStatus::Suspended);
         assert!(stored.re_review_pending);
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
         // Reinstating again now sees the change and awaits re-review.
         let reinstated = f.service.reinstate(&admin, &id).await.unwrap();
         assert_eq!(reinstated.review_status, ReviewStatus::AwaitingReReview);
@@ -2766,7 +2811,7 @@ mod tests {
         let stored = f.datastore.profile(&id);
         assert_eq!(stored.review_status, ReviewStatus::AwaitingReReview);
         assert_eq!(stored.legal_name, Some(new_legal_name()));
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
         assert!(f.datastore.audit().is_empty());
     }
 
@@ -2800,7 +2845,7 @@ mod tests {
         assert_eq!(stored.review_status, ReviewStatus::AwaitingReview);
         assert_eq!(stored.legal_name, Some(new_legal_name()));
         assert_eq!(f.datastore.audit().len(), before);
-        assert!(f.notifier.sent().is_empty());
+        assert!(f.datastore.sent().is_empty());
         // Verifying the version now shown succeeds.
         let shown = f.datastore.profile(&id).version;
         let verified = f.service.verify(&admin, &id, shown).await.unwrap();

@@ -6,5 +6,4 @@ pub mod authentication_service;
 pub mod dto;
 pub mod outbox_codec;
 pub mod password_hasher;
-pub mod publisher_notifier;
 pub mod publisher_service;

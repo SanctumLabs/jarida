@@ -1,5 +1,4 @@
 use crate::domain::access::ports::access_mailer::AccessMailerPort;
-use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
@@ -60,60 +59,92 @@ impl AccessMailerPort for EmailSender {
             }
         }
     }
-}
-
-impl PublisherNotifierPort for EmailSender {
     async fn send_verification(
         &self,
+        key: &OutboxMessageId,
         email: &EmailAddress,
         token: &VerificationToken,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_verification(email, token).await,
-            EmailSender::Resend(sender) => sender.send_verification(email, token).await,
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_verification(sender, key, email, token).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_verification(sender, key, email, token).await
+            }
         }
     }
 
-    async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+    async fn send_already_registered(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_already_registered(email).await,
-            EmailSender::Resend(sender) => sender.send_already_registered(email).await,
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_already_registered(sender, key, email).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_already_registered(sender, key, email).await
+            }
         }
     }
 
-    async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+    async fn send_verified(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_verified(email).await,
-            EmailSender::Resend(sender) => sender.send_verified(email).await,
+            EmailSender::Log(sender) => AccessMailerPort::send_verified(sender, key, email).await,
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_verified(sender, key, email).await
+            }
         }
     }
 
     async fn send_rejected(
         &self,
+        key: &OutboxMessageId,
         email: &EmailAddress,
         reason: &Reason,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_rejected(email, reason).await,
-            EmailSender::Resend(sender) => sender.send_rejected(email, reason).await,
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_rejected(sender, key, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_rejected(sender, key, email, reason).await
+            }
         }
     }
 
     async fn send_suspended(
         &self,
+        key: &OutboxMessageId,
         email: &EmailAddress,
         reason: &Reason,
-    ) -> Result<(), anyhow::Error> {
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_suspended(email, reason).await,
-            EmailSender::Resend(sender) => sender.send_suspended(email, reason).await,
+            EmailSender::Log(sender) => {
+                AccessMailerPort::send_suspended(sender, key, email, reason).await
+            }
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_suspended(sender, key, email, reason).await
+            }
         }
     }
 
-    async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
+    async fn send_reinstated(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
         match self {
-            EmailSender::Log(sender) => sender.send_reinstated(email).await,
-            EmailSender::Resend(sender) => sender.send_reinstated(email).await,
+            EmailSender::Log(sender) => AccessMailerPort::send_reinstated(sender, key, email).await,
+            EmailSender::Resend(sender) => {
+                AccessMailerPort::send_reinstated(sender, key, email).await
+            }
         }
     }
 }

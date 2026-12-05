@@ -1,5 +1,4 @@
 use crate::domain::access::ports::access_mailer::AccessMailerPort;
-use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
@@ -68,6 +67,68 @@ impl AccessMailerPort for LogEmailSender {
         );
         Ok(())
     }
+
+    async fn send_verification(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        _token: &VerificationToken,
+    ) -> Result<(), SendError> {
+        tracing::info!(
+            message_id = %key.as_uuid(),
+            recipient_domain = %domain_of(email),
+            "email.provider is log, so the verification email was not sent; the link is \
+             withheld because it carries a credential"
+        );
+        Ok(())
+    }
+
+    async fn send_already_registered(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        self.log_publisher_email_for(key, "already-registered", email);
+        Ok(())
+    }
+
+    async fn send_verified(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        self.log_publisher_email_for(key, "verified", email);
+        Ok(())
+    }
+
+    async fn send_rejected(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        _reason: &Reason,
+    ) -> Result<(), SendError> {
+        self.log_publisher_email_for(key, "rejection", email);
+        Ok(())
+    }
+
+    async fn send_suspended(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+        _reason: &Reason,
+    ) -> Result<(), SendError> {
+        self.log_publisher_email_for(key, "suspension", email);
+        Ok(())
+    }
+
+    async fn send_reinstated(
+        &self,
+        key: &OutboxMessageId,
+        email: &EmailAddress,
+    ) -> Result<(), SendError> {
+        self.log_publisher_email_for(key, "reinstatement", email);
+        Ok(())
+    }
 }
 
 /// The domain of `email`, the only part of an address the log records.
@@ -76,66 +137,20 @@ fn domain_of(email: &EmailAddress) -> &str {
 }
 
 impl LogEmailSender {
-    fn log_publisher_email(&self, what: &str, email: &EmailAddress) {
+    /// Logs a Publisher email sent through the outbox: the message id and the recipient's domain,
+    /// never the address or the Admin's reason.
+    fn log_publisher_email_for(&self, key: &OutboxMessageId, what: &str, email: &EmailAddress) {
         tracing::info!(
+            message_id = %key.as_uuid(),
             recipient_domain = %domain_of(email),
             "email.provider is log, so the {what} email was not sent"
         );
     }
 }
 
-impl PublisherNotifierPort for LogEmailSender {
-    async fn send_verification(
-        &self,
-        email: &EmailAddress,
-        _token: &VerificationToken,
-    ) -> Result<(), anyhow::Error> {
-        tracing::info!(
-            recipient_domain = %domain_of(email),
-            "email.provider is log, so the verification email was not sent; the link is \
-             withheld because it carries a credential"
-        );
-        Ok(())
-    }
-
-    async fn send_already_registered(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        self.log_publisher_email("already-registered", email);
-        Ok(())
-    }
-
-    async fn send_verified(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        self.log_publisher_email("verified", email);
-        Ok(())
-    }
-
-    async fn send_rejected(
-        &self,
-        email: &EmailAddress,
-        _reason: &Reason,
-    ) -> Result<(), anyhow::Error> {
-        self.log_publisher_email("rejection", email);
-        Ok(())
-    }
-
-    async fn send_suspended(
-        &self,
-        email: &EmailAddress,
-        _reason: &Reason,
-    ) -> Result<(), anyhow::Error> {
-        self.log_publisher_email("suspension", email);
-        Ok(())
-    }
-
-    async fn send_reinstated(&self, email: &EmailAddress) -> Result<(), anyhow::Error> {
-        self.log_publisher_email("reinstatement", email);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::LogEmailSender;
-    use crate::domain::access::ports::publisher_notifier::PublisherNotifierPort;
     use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::shared::values::email::EmailAddress;
     use std::io::Write;
@@ -201,7 +216,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_log_sender_logs_without_the_token() {
+    async fn the_access_mailer_logs_each_publisher_email_without_address_token_or_reason() {
+        use crate::domain::access::ports::access_mailer::AccessMailerPort;
+        use crate::domain::outbox::values::ids::OutboxMessageId;
+
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
@@ -211,22 +229,37 @@ mod tests {
         let token = VerificationToken::generate();
         let sender = sender();
         let email = EmailAddress::new("ada@example.com").unwrap();
-        let reason = Reason::new("because").unwrap();
+        let reason = Reason::new("a private reason").unwrap();
+        let keys: Vec<OutboxMessageId> = (0..6).map(|_| OutboxMessageId::new()).collect();
 
-        sender.send_verification(&email, &token).await.unwrap();
-        sender.send_already_registered(&email).await.unwrap();
-        sender.send_verified(&email).await.unwrap();
-        sender.send_rejected(&email, &reason).await.unwrap();
-        sender.send_suspended(&email, &reason).await.unwrap();
-        sender.send_reinstated(&email).await.unwrap();
+        AccessMailerPort::send_verification(&sender, &keys[0], &email, &token)
+            .await
+            .unwrap();
+        AccessMailerPort::send_already_registered(&sender, &keys[1], &email)
+            .await
+            .unwrap();
+        AccessMailerPort::send_verified(&sender, &keys[2], &email)
+            .await
+            .unwrap();
+        AccessMailerPort::send_rejected(&sender, &keys[3], &email, &reason)
+            .await
+            .unwrap();
+        AccessMailerPort::send_suspended(&sender, &keys[4], &email, &reason)
+            .await
+            .unwrap();
+        AccessMailerPort::send_reinstated(&sender, &keys[5], &email)
+            .await
+            .unwrap();
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        for key in &keys {
+            assert!(logged.contains(&key.as_uuid().to_string()), "{logged}");
+        }
         assert!(logged.contains("example.com"), "{logged}");
         assert!(!logged.contains("ada@"), "{logged}");
-        for output in [logged, format!("{sender:?}"), format!("{token:?}")] {
-            assert!(!output.contains(token.as_ref()), "{output}");
-            assert!(!output.contains("token="), "{output}");
-        }
+        assert!(!logged.contains(token.as_ref()), "{logged}");
+        assert!(!logged.contains("token="), "{logged}");
+        assert!(!logged.contains("a private reason"), "{logged}");
     }
 
     #[tokio::test]

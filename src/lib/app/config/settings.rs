@@ -294,18 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn every_environment_caps_pending_publisher_emails_at_64() {
-        for environment in [Environment::Local, Environment::Docker] {
-            let email = load(environment).unwrap().email;
-            assert_eq!(email.max_pending_sends().unwrap().get(), 64);
-        }
-        let email = load_production(HTTPS_UNSUBSCRIBE, HTTPS_INVITE)
-            .unwrap()
-            .email;
-        assert_eq!(email.max_pending_sends().unwrap().get(), 64);
-    }
-
-    #[test]
     fn every_environment_gives_publishers_the_default_verification_rules() {
         for environment in [Environment::Local, Environment::Docker] {
             let publishers = load(environment).unwrap().publishers;

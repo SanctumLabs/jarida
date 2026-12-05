@@ -1,7 +1,8 @@
+use super::environment::Environment;
+use anyhow::bail;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_aux::field_attributes::deserialize_number_from_string;
-use std::num::NonZeroUsize;
 
 /// How email reaches Subscribers.
 #[derive(Debug, Deserialize, Clone)]
@@ -11,23 +12,17 @@ pub struct EmailSettings {
     pub sender: String,
     /// Required when `provider` is `resend`.
     pub resend: Option<ResendSettings>,
-    /// How many Publisher emails may be in delivery at once. They are sent after the request
-    /// that caused them has answered; one made while this many are still being delivered is
-    /// dropped and logged, never waited for. At least 1.
-    #[serde(deserialize_with = "deserialize_number_from_string")]
-    pub max_pending_sends: u32,
 }
 
 impl EmailSettings {
-    /// How many Publisher emails may be in delivery at once.
-    ///
-    /// # Errors
-    /// Returns an error if `max_pending_sends` is 0.
-    pub fn max_pending_sends(&self) -> anyhow::Result<NonZeroUsize> {
-        usize::try_from(self.max_pending_sends)
-            .ok()
-            .and_then(NonZeroUsize::new)
-            .ok_or_else(|| anyhow::anyhow!("email.max_pending_sends must be at least 1"))
+    /// Returns `provider`, or an error naming `email.provider` when it is `log` in production:
+    /// the log provider sends nothing, so every outbox row would end delivered with no email
+    /// sent, and it writes Confirmation links, token included, to the log.
+    pub fn validated_provider(&self, environment: Environment) -> anyhow::Result<EmailProvider> {
+        if environment == Environment::Production && self.provider == EmailProvider::Log {
+            bail!("email.provider must not be log in production: it sends no email");
+        }
+        Ok(self.provider)
     }
 }
 
@@ -55,27 +50,48 @@ pub struct ResendSettings {
 mod tests {
     use super::*;
 
-    fn settings(max_pending_sends: u32) -> EmailSettings {
+    fn settings(provider: EmailProvider) -> EmailSettings {
         EmailSettings {
-            provider: EmailProvider::Log,
+            provider,
             sender: "Jarida <newsletter@example.com>".to_string(),
             resend: None,
-            max_pending_sends,
         }
     }
 
     #[test]
-    fn at_least_one_publisher_email_may_be_pending() {
-        for capacity in [1, 64] {
+    fn production_refuses_the_log_provider() {
+        let error = settings(EmailProvider::Log)
+            .validated_provider(Environment::Production)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("email.provider"), "{error}");
+        assert!(error.contains("production"), "{error}");
+    }
+
+    #[test]
+    fn production_accepts_resend() {
+        assert_eq!(
+            settings(EmailProvider::Resend)
+                .validated_provider(Environment::Production)
+                .unwrap(),
+            EmailProvider::Resend
+        );
+    }
+
+    #[test]
+    fn other_environments_accept_the_log_provider() {
+        for environment in [
+            Environment::Local,
+            Environment::Docker,
+            Environment::Staging,
+        ] {
             assert_eq!(
-                settings(capacity).max_pending_sends().unwrap().get(),
-                capacity as usize
+                settings(EmailProvider::Log)
+                    .validated_provider(environment)
+                    .unwrap(),
+                EmailProvider::Log,
+                "{environment:?}"
             );
         }
-        let err = settings(0).max_pending_sends().unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "email.max_pending_sends must be at least 1"
-        );
     }
 }

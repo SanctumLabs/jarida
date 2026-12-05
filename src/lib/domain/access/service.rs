@@ -637,7 +637,7 @@ mod tests {
         AcceptInviteStoreError, AccessDatastorePort, ConsumeVerificationError, InsertOwnerError,
         InsertPublisherError, InviteDelivery, RemoveAccountStoreError, RequestOutcome,
         RotateOutcome, SaveInviteError, SaveProfileError, StartSessionError, StoredRefreshToken,
-        StoredVerification, TakeOverSignUpError, UnpublishCause,
+        StoredVerification, TakeOverSignUpError, UnpublishCause, VerificationDelivery,
     };
     use crate::domain::access::ports::access_tokens::{
         AccessClaims, AccessTokensPort, InvalidAccessToken,
@@ -942,6 +942,14 @@ mod tests {
     }
 
     impl AccessDatastorePort for InMemoryAccessDatastore {
+        async fn find_verification_for_delivery(
+            &self,
+            _: uuid::Uuid,
+            _: &VerificationToken,
+        ) -> Result<Option<VerificationDelivery>, anyhow::Error> {
+            unimplemented!("the services do not read Verification Tokens for delivery")
+        }
+
         async fn find_invite_for_delivery(
             &self,
             _: uuid::Uuid,
@@ -1409,6 +1417,7 @@ mod tests {
             _token: &VerificationToken,
             _expires_at: DateTime<Utc>,
             _event: &AuditEvent,
+            _message: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), InsertPublisherError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
@@ -1450,6 +1459,16 @@ mod tests {
             _token: &VerificationToken,
             _expires_at: DateTime<Utc>,
             _event: &AuditEvent,
+            _message: &OutboxMessage<AccessOutbox>,
+        ) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!(
+                "publishers are tested in publisher_service"
+            ))
+        }
+
+        async fn enqueue_access_message(
+            &self,
+            _message: &OutboxMessage<AccessOutbox>,
         ) -> Result<(), anyhow::Error> {
             Err(anyhow::anyhow!(
                 "publishers are tested in publisher_service"
@@ -1488,6 +1507,7 @@ mod tests {
             _profile: &PublisherProfile,
             _event: &AuditEvent,
             _expected_version: u64,
+            _message: Option<&OutboxMessage<AccessOutbox>>,
         ) -> Result<(), SaveProfileError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }
@@ -1497,6 +1517,7 @@ mod tests {
             _profile: &PublisherProfile,
             _event: &AuditEvent,
             _expected_version: u64,
+            _message: &OutboxMessage<AccessOutbox>,
         ) -> Result<Vec<NewsletterId>, SaveProfileError> {
             Err(anyhow::anyhow!("publishers are tested in publisher_service").into())
         }

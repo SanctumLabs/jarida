@@ -28,10 +28,11 @@ impl From<ParseSignUpHttpRequestError> for ApiError {
 ///
 /// The sign-up runs detached from the request, and the `202` is sent without waiting for it.
 /// Each case does different work after the address is looked up (a new address inserts an
-/// Account in a transaction, an Unverified one replaces its token, any other writes nothing),
-/// so a response that waited would take longer or shorter by case and tell a caller who times it
-/// whether the address has an Account. A failure therefore never reaches the caller: it is
-/// logged, without the address. The domain has no runtime to spawn on, so this lives here.
+/// Account in a transaction, an Unverified one replaces its token, any other only records its
+/// already-registered email), so a response that waited would take longer or shorter by case
+/// and tell a caller who times it whether the address has an Account. A failure therefore never
+/// reaches the caller: it is logged, without the address. The domain has no runtime to spawn on,
+/// so this lives here.
 ///
 /// Each detached sign-up holds a permit from [`PendingSignUps`], shared with resend. When none
 /// is free the sign-up is dropped, logged without the address, and answered the same `202`.

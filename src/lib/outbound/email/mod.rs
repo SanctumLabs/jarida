@@ -1,4 +1,4 @@
-use crate::domain::access::values::{InviteToken, VerificationToken};
+use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
@@ -66,6 +66,52 @@ const VERIFIED_SUBJECT: &str = "Your Jarida publisher profile is verified";
 const REJECTED_SUBJECT: &str = "Your Jarida publisher profile was not verified";
 const SUSPENDED_SUBJECT: &str = "Your Jarida publisher account is suspended";
 const REINSTATED_SUBJECT: &str = "Your Jarida publisher account is reinstated";
+
+/// The HTML and text parts of the verification email. The link carries the token, a credential,
+/// so the caller builds it only to place it in the message.
+fn verification_parts(link: &str) -> (String, String) {
+    let html = format!(
+        "<p>Thank you for signing up to publish on Jarida.</p>\
+         <p>To verify your email address and choose a password, open \
+         <a href=\"{link}\">this link</a>.</p>"
+    );
+    let text = format!(
+        "Thank you for signing up to publish on Jarida.\n\n\
+         To verify your email address and choose a password, open {link}"
+    );
+    (html, text)
+}
+
+/// The body of the already-registered email. There is no self-service password reset yet, so it
+/// does not promise one.
+const ALREADY_REGISTERED_MESSAGE: &str = "Someone tried to sign up with your address; if it was \
+                                          you, log in; if you can't, contact the service operator.";
+
+const VERIFIED_MESSAGE: &str =
+    "An admin verified your publisher profile. You can now publish newsletters.";
+
+/// The body of the reinstated email. It stands on its own: when a quick suspend and reinstate
+/// leaves only this email (the outbox abandons the superseded suspension), the reader never saw a
+/// suspension email.
+const REINSTATED_MESSAGE: &str = "Your publisher account is active again. You can sign in and \
+                                  publish newsletters.";
+
+const REJECTED_INTRO: &str = "An admin did not verify your publisher profile. Their reason:";
+const SUSPENDED_INTRO: &str = "An admin suspended your publisher account. Their reason:";
+
+/// The HTML and text parts of an email that is one fixed sentence.
+fn plain_parts(message: &str) -> (String, String) {
+    (format!("<p>{message}</p>"), message.to_string())
+}
+
+/// The HTML and text parts of an email that gives `intro` and then the Admin's `reason`, escaped
+/// in the HTML.
+fn reason_parts(intro: &str, reason: &Reason) -> (String, String) {
+    (
+        format!("<p>{intro}</p><p>{}</p>", escape_html(reason.as_ref())),
+        format!("{intro}\n\n{}", reason.as_ref()),
+    )
+}
 
 #[cfg(test)]
 mod tests {

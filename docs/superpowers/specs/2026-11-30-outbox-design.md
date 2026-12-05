@@ -221,7 +221,7 @@ The handler loads current state and decides. "Dead" below means the row ends `de
 | `confirmation_request` | the Subscription is no longer Pending (Confirmed, Expired, or Ended: Unsubscribed, Removed or Closed), or its Newsletter is Deleted (*user decision*). An Unpublished Newsletter still gets the email: Confirm works while it is Unpublished, and Issues resume on republish | the Subscription doesn't exist |
 | `admin_invite` | the Invite is revoked, accepted or expired, or a resend replaced it | the Invite doesn't exist; the derived token's digest doesn't match |
 | `publisher_verification` | the token is used, replaced or expired, or the Account is no longer Unverified | the token row doesn't exist; the digest doesn't match |
-| `publisher_already_registered` | the Account is Removed, or no longer has the Publisher role (*user decision*) | the Account doesn't exist |
+| `publisher_already_registered` | the Account is Removed. Its role is not checked: a Publisher, an Admin or the Owner gets it, as before the outbox (*ruling R9, open to the user's reversal*) | the Account doesn't exist |
 | `publisher_verified`, `_rejected`, `_suspended`, `_reinstated` (the review emails) | the Account is Removed, or no longer has the Publisher role, for example after an Admin invite took an Abandoned Sign-up over (*user decision*); or a newer review email for the same Account has been recorded (*user decision*, see below) | the Account doesn't exist |
 
 Nothing in the codebase deletes Subscriptions, Invites, Accounts or token rows today, so the "doesn't exist" cases are defensive.
@@ -295,7 +295,7 @@ Then reword **Subscribe**, **Invite** and the Publisher email terms to say their
   - with Resend answering 503, Subscribe and invite are 2xx, and the row is `pending` with `attempts ≥ 1`;
   - with Resend healthy, every kind ends `delivered`, and the request's `Idempotency-Key` equals the row id;
   - `409 concurrent_idempotent_requests` leaves the row `pending` for a retry, and `409 invalid_idempotent_request` ends it `dead` with reason "idempotency conflict";
-  - verify then suspend with the first send failing: "suspended" is delivered, "verified" ends `discarded` with a "superseded by" reason, and only one request reaches the email service per row;
+  - verify then suspend with the first send failing: "suspended" is delivered, "verified" ends `discarded` with a "superseded by" reason, every request for the "verified" email is answered 503 (HttpClient retries a 503 within one send, so its first attempt can make several requests), none of them gets a 2xx, and no request for it follows once it is superseded; "suspended" gets exactly one 2xx;
   - the existing Publisher end-to-end flow still passes with emails delivered by the relay;
   - Postgres unreachable during a tick stops neither the relay nor the HTTP server.
 
