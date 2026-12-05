@@ -10,7 +10,7 @@ use crate::domain::newsletter::values::email::EmailAddress;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
-use crate::domain::outbox::values::OutboxMessage;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use chrono::{DateTime, Utc};
 
 /// What Subscribe and Confirm need to know about a Newsletter: whether it accepts them, and what

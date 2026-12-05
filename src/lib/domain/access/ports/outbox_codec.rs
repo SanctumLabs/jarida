@@ -1,5 +1,6 @@
 use crate::domain::access::outbox::AccessOutbox;
-use crate::domain::outbox::values::{EncodedPayload, OutboxKind};
+use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// `AccessOutboxCodecPort` turns an [`AccessOutbox`] into the payload the outbox stores, and
 /// back. The format is the adapter's concern; the domain never reads it.

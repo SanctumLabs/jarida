@@ -5,7 +5,7 @@ use std::fmt::Write;
 /// hexadecimal characters: the form in which the token is stored and looked up.
 ///
 /// The tokens carry 244 random bits, so a fast hash is enough; argon2 is for passwords.
-pub(crate) fn digest(raw: &str) -> String {
+pub fn digest(raw: &str) -> String {
     Sha256::digest(raw.as_bytes())
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {

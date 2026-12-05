@@ -11,21 +11,27 @@ use crate::domain::access::ports::access_datastore::{
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
 use crate::domain::access::values::{
-    AccountStatus, Country, DisplayName, InviteToken, LegalName, Organisation, PasswordHash,
-    PublisherDescription, RefreshToken, ReviewStatus, Role, VerificationToken, Website,
+    AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, Role, VerificationToken,
 };
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
-use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
+use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::database::utils::is_unique_violation_of;
+use crate::outbound::datastore::audit;
+use crate::outbound::datastore::models::account_model::AccountRow;
+use crate::outbound::datastore::models::profile_model::{
+    ProfileRow, profile_version, stored_version,
+};
 use crate::outbound::datastore::outbox_datastore::insert_outbox_message;
-use crate::outbound::datastore::{audit, tokens};
 use crate::outbound::outbox::access_codec::JsonAccessCodec;
+use crate::outbound::tokens::token_utils::digest;
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -66,113 +72,6 @@ pub struct AccessDatastore {
     client: PostgresClient,
 }
 
-/// An `accounts` row.
-struct AccountRow {
-    id: Uuid,
-    email: String,
-    role: String,
-    status: String,
-}
-
-impl TryFrom<AccountRow> for Account {
-    type Error = anyhow::Error;
-
-    fn try_from(row: AccountRow) -> Result<Self, Self::Error> {
-        let context = || format!("account {} is stored with invalid data", row.id);
-        Ok(Account::restore(
-            AccountId::from(row.id),
-            EmailAddress::new(&row.email).with_context(context)?,
-            Role::try_from(row.role.as_str()).with_context(context)?,
-            AccountStatus::try_from(row.status.as_str()).with_context(context)?,
-        ))
-    }
-}
-
-/// A `publisher_profiles` row.
-struct ProfileRow {
-    account_id: Uuid,
-    display_name: String,
-    legal_name: Option<String>,
-    organisation: Option<String>,
-    website: Option<String>,
-    description: Option<String>,
-    country: Option<String>,
-    review_status: String,
-    status_before_suspend: Option<String>,
-    re_review_pending: bool,
-    review_requested_at: Option<DateTime<Utc>>,
-    version: i64,
-}
-
-impl TryFrom<ProfileRow> for PublisherProfile {
-    type Error = anyhow::Error;
-
-    fn try_from(row: ProfileRow) -> Result<Self, Self::Error> {
-        let context = || {
-            format!(
-                "the profile of account {} is stored with invalid data",
-                row.account_id
-            )
-        };
-        Ok(PublisherProfile {
-            account_id: AccountId::from(row.account_id),
-            display_name: DisplayName::new(&row.display_name).with_context(context)?,
-            legal_name: row
-                .legal_name
-                .as_deref()
-                .map(LegalName::new)
-                .transpose()
-                .with_context(context)?,
-            organisation: row
-                .organisation
-                .as_deref()
-                .map(Organisation::new)
-                .transpose()
-                .with_context(context)?,
-            website: row
-                .website
-                .as_deref()
-                .map(Website::new)
-                .transpose()
-                .with_context(context)?,
-            description: row
-                .description
-                .as_deref()
-                .map(PublisherDescription::new)
-                .transpose()
-                .with_context(context)?,
-            country: row
-                .country
-                .as_deref()
-                .map(Country::new)
-                .transpose()
-                .with_context(context)?,
-            review_status: ReviewStatus::try_from(row.review_status.as_str())
-                .with_context(context)?,
-            status_before_suspend: row
-                .status_before_suspend
-                .as_deref()
-                .map(ReviewStatus::try_from)
-                .transpose()
-                .with_context(context)?,
-            re_review_pending: row.re_review_pending,
-            review_requested_at: row.review_requested_at,
-            version: profile_version(row.version).with_context(context)?,
-        })
-    }
-}
-
-/// A Profile's version as stored. The column is a `bigint` with a check that it is not
-/// negative.
-fn stored_version(version: u64) -> Result<i64, anyhow::Error> {
-    i64::try_from(version).with_context(|| format!("profile version {version} is too large"))
-}
-
-/// A Profile's version as read from storage.
-fn profile_version(stored: i64) -> Result<u64, anyhow::Error> {
-    u64::try_from(stored).with_context(|| format!("profile version {stored} is negative"))
-}
-
 impl AccessDatastore {
     /// Records the outbox `message` on `tx`, so it commits with the writes it describes.
     async fn record_message(
@@ -204,7 +103,7 @@ impl AccessDatastore {
             VALUES ($1, $2, $3, $4, $5)"#,
             message.id().as_uuid(),
             account.as_uuid(),
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             invited_by.as_uuid(),
             expires_at,
         )
@@ -220,14 +119,6 @@ impl AccessDatastore {
     /// * `client` - A configured [`PostgresClient`] instance.
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
-    }
-
-    async fn begin(&self) -> Result<Transaction<'static, Postgres>, anyhow::Error> {
-        self.client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")
     }
 
     /// Locks an Account's row until `tx` ends and reads its stored status, if it is stored.
@@ -419,7 +310,7 @@ impl AccessDatastore {
             Uuid::new_v4(),
             session_id,
             account_id,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             expires_at,
         )
         .execute(&mut **tx)
@@ -626,7 +517,7 @@ impl AccessDatastore {
             r#"INSERT INTO verification_tokens (id, token_hash, account_id, expires_at)
             VALUES ($1, $2, $3, $4)"#,
             Uuid::new_v4(),
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             id.as_uuid(),
             expires_at,
         )
@@ -724,7 +615,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), InsertOwnerError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
 
         Self::insert_account(&mut tx, account).await.map_err(|e| {
@@ -761,7 +652,7 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
         message: &OutboxMessage<AccessOutbox>,
     ) -> Result<(), SaveInviteError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // The caller read the Account before this transaction. If its status changed since (its
         // Invite was accepted, or it was removed), storing it as Invited would undo that.
@@ -814,7 +705,7 @@ impl AccessDatastorePort for AccessDatastore {
         message: &OutboxMessage<AccessOutbox>,
     ) -> Result<(), TakeOverSignUpError> {
         let id = account.id();
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // A resend and a verification lock the Account's row too, so neither can commit a live
         // token or an activation between these checks and the takeover.
@@ -905,7 +796,7 @@ impl AccessDatastorePort for AccessDatastore {
         id: &AccountId,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::revoke_usable_invites(&mut tx, id).await?;
         tx.commit()
@@ -934,7 +825,7 @@ impl AccessDatastorePort for AccessDatastore {
             JOIN accounts a ON a.id = i.account_id
             WHERE i.id = $1"#,
             id,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
         )
         .fetch_optional(self.client.pool())
         .await
@@ -972,7 +863,7 @@ impl AccessDatastorePort for AccessDatastore {
             JOIN accounts a ON a.id = i.account_id
             WHERE i.token_hash = $1
               AND i.used_at IS NULL AND i.revoked_at IS NULL AND $2 < i.expires_at"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             now,
         )
         .fetch_optional(self.client.pool())
@@ -1006,7 +897,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), AcceptInviteStoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Accounts before invites, as every other write that touches both.
         Self::lock_account(&mut tx, &account.id()).await?;
@@ -1058,7 +949,7 @@ impl AccessDatastorePort for AccessDatastore {
         account: &Account,
         event: &AuditEvent,
     ) -> Result<(), RemoveAccountStoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Lock every Active Owner, so concurrent removals count them one at a time.
         let owners = sqlx::query_scalar!(
@@ -1106,7 +997,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         // Makes a concurrent login wait, so its Session is either started before this, and
         // revoked below, or refused after it for checking the old password.
         Self::lock_account(&mut tx, id).await?;
@@ -1199,7 +1090,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), StartSessionError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // A reset or removal that commits while this waits for the locks changes the rows it
         // waited on, and Postgres checks the conditions again against the committed rows.
@@ -1252,7 +1143,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM refresh_tokens t
             JOIN sessions s ON s.id = t.session_id
             WHERE t.token_hash = $1"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
         )
         .fetch_optional(self.client.pool())
         .await
@@ -1274,8 +1165,8 @@ impl AccessDatastorePort for AccessDatastore {
         new: &RefreshToken,
         expires_at: DateTime<Utc>,
     ) -> Result<RotateOutcome, anyhow::Error> {
-        let mut tx = self.begin().await?;
-        let old_hash = tokens::digest(old.as_ref());
+        let mut tx = self.client.begin_transaction().await?;
+        let old_hash = digest(old.as_ref());
 
         // Lock the Session first, as revoking it does, so a rotation and a revocation of one
         // Session run one at a time, and so do two rotations.
@@ -1331,7 +1222,7 @@ impl AccessDatastorePort for AccessDatastore {
         id: &SessionId,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         let context = || format!("failed to revoke session {}", id.as_uuid());
         sqlx::query!(
@@ -1392,7 +1283,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), InsertPublisherError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // The event's Actor is the new Account, which its foreign key needs stored first. The
         // transaction is tagged before that write, so its Change Record names the Actor too.
@@ -1430,7 +1321,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM verification_tokens t
             JOIN accounts a ON a.id = t.account_id
             WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.replaced_at IS NULL"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
         )
         .fetch_optional(self.client.pool())
         .await
@@ -1463,7 +1354,7 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), ConsumeVerificationError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
 
         // Guarded on the stored status: a concurrent use of the token that verified the Account
@@ -1493,7 +1384,7 @@ impl AccessDatastorePort for AccessDatastore {
             FROM verification_tokens
             WHERE token_hash = $1 AND account_id = $2
             FOR UPDATE"#,
-            tokens::digest(token.as_ref()),
+            digest(token.as_ref()),
             account.id().as_uuid(),
         )
         .fetch_optional(&mut *tx)
@@ -1526,22 +1417,6 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(())
     }
 
-    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
-    async fn delete_verification_requests_before(
-        &self,
-        before: DateTime<Utc>,
-    ) -> Result<u64, anyhow::Error> {
-        let deleted = sqlx::query!(
-            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
-            before,
-        )
-        .execute(self.client.pool())
-        .await
-        .context("failed to delete old verification requests")?
-        .rows_affected();
-        Ok(deleted)
-    }
-
     #[tracing::instrument(name = "Record a verification request in the database", skip_all)]
     async fn record_verification_request(
         &self,
@@ -1551,7 +1426,7 @@ impl AccessDatastorePort for AccessDatastore {
         max: usize,
     ) -> Result<RequestOutcome, anyhow::Error> {
         let max = i64::try_from(max).context("the verification request limit is too large")?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Requests for one address run one at a time, whether or not it has any rows yet, so
         // the count below cannot miss a concurrent request's insert. The lock ends with the
@@ -1605,6 +1480,22 @@ impl AccessDatastorePort for AccessDatastore {
         Ok(RequestOutcome::Allowed)
     }
 
+    #[tracing::instrument(name = "Delete old verification requests in the database", skip_all)]
+    async fn delete_verification_requests_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, anyhow::Error> {
+        let deleted = sqlx::query!(
+            r#"DELETE FROM verification_requests WHERE requested_at < $1"#,
+            before,
+        )
+        .execute(self.client.pool())
+        .await
+        .context("failed to delete old verification requests")?
+        .rows_affected();
+        Ok(deleted)
+    }
+
     #[tracing::instrument(
         name = "Replace a verification token in the database",
         skip_all,
@@ -1617,7 +1508,7 @@ impl AccessDatastorePort for AccessDatastore {
         expires_at: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), anyhow::Error> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Waits for, and is waited for by, a verification of the Account.
         let stored = Self::lock_account(&mut tx, id).await?;
@@ -1802,7 +1693,7 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
         expected_version: u64,
     ) -> Result<(), SaveProfileError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::lock_profile_at(&mut tx, profile, expected_version).await?;
         Self::update_profile(&mut tx, profile).await?;
@@ -1823,7 +1714,7 @@ impl AccessDatastorePort for AccessDatastore {
         event: &AuditEvent,
         expected_version: u64,
     ) -> Result<Vec<NewsletterId>, SaveProfileError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
         Self::lock_profile_at(&mut tx, profile, expected_version).await?;
         Self::update_profile(&mut tx, profile).await?;
@@ -1839,12 +1730,4 @@ impl AccessDatastorePort for AccessDatastore {
             .context("failed to commit the suspension")?;
         Ok(unpublished)
     }
-}
-
-fn is_unique_violation_of(err: &sqlx::Error, constraint: &str) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err)
-            if db_err.is_unique_violation() && db_err.constraint() == Some(constraint)
-    )
 }

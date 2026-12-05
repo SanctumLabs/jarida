@@ -10,7 +10,9 @@ use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
-use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::DeliveryResult;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use chrono::Utc;
 
 /// Delivers the newsletter context's outbox messages: a Confirmation Request goes out only while
@@ -145,10 +147,12 @@ mod tests {
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
     use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
-    use crate::domain::outbox::values::{
-        ClaimId, ClaimedMessage, DeliveryResult, EncodedPayload, OutboxKind, OutboxMessage,
-        OutboxMessageId, SendError,
-    };
+    use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+    use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+    use crate::domain::outbox::values::enums::{DeliveryResult, SendError};
+    use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+    use crate::domain::outbox::values::outbox_kind::OutboxKind;
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
     use chrono::{DateTime, TimeDelta, Utc};
     use std::sync::{Arc, Mutex};
 

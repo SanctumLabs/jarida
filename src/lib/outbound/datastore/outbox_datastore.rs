@@ -3,9 +3,11 @@ use chrono::TimeDelta;
 use uuid::Uuid;
 
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
-use crate::domain::outbox::values::{
-    ClaimId, ClaimedMessage, Completion, EncodedPayload, OutboxKind, OutboxMessageId,
-};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+use crate::domain::outbox::values::enums::Completion;
+use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::infra::database::postgres_client::PostgresClient;
 
 /// A PostgreSQL-backed implementation of the [`OutboxDatastorePort`] trait, over `outbox_messages`.

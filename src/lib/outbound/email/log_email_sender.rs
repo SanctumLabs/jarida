@@ -5,7 +5,8 @@ use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
-use crate::domain::outbox::values::{OutboxMessageId, SendError};
+use crate::domain::outbox::values::enums::SendError;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::outbound::email::{confirmation_link, confirmation_subject};
 
@@ -171,7 +172,7 @@ mod tests {
     #[tokio::test]
     async fn the_access_mailer_logs_the_message_and_domain_but_not_the_token() {
         use crate::domain::access::ports::access_mailer::AccessMailerPort;
-        use crate::domain::outbox::values::OutboxMessageId;
+        use crate::domain::outbox::values::ids::OutboxMessageId;
 
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
@@ -235,7 +236,7 @@ mod tests {
         use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
         use crate::domain::newsletter::values::newsletter_name::NewsletterName;
         use crate::domain::newsletter::values::subscriber_name::SubscriberName;
-        use crate::domain::outbox::values::OutboxMessageId;
+        use crate::domain::outbox::values::ids::OutboxMessageId;
 
         let subscriber = Subscriber::new(
             SubscriberName::new("le guin").unwrap(),

@@ -1,5 +1,5 @@
 //! End to end: an Owner manages Newsletters over HTTP while the public subscribes, against a real
-//! Postgres and, for images, a real MinIO, through the composed server. Status-code mapping and
+//! Postgres and, for images, a real Object Storage, through the composed server. Status-code mapping and
 //! request validation are covered by the handlers' in-process tests.
 
 use crate::conf::test_app::{TestApp, spawn_app, spawn_app_with_storage};
@@ -9,8 +9,7 @@ use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
-const UNMATCHED_CHANGES: &str =
-    include_str!("../../../scripts/database/audit/unmatched_changes.sql");
+const UNMATCHED_CHANGES: &str = include_str!("../../scripts/database/audit/unmatched_changes.sql");
 
 const OWNER_EMAIL: &str = "owner@example.com";
 const OWNER_PASSWORD: &str = "correct horse battery";

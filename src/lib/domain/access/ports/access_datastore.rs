@@ -8,7 +8,7 @@ use crate::domain::access::values::{
 };
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
-use crate::domain::outbox::values::OutboxMessage;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};

@@ -1,5 +1,6 @@
 use crate::domain::newsletter::outbox::NewsletterOutbox;
-use crate::domain::outbox::values::{EncodedPayload, OutboxKind};
+use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// `NewsletterOutboxCodecPort` turns a [`NewsletterOutbox`] into the payload the outbox stores, and
 /// back. The format is the adapter's concern; the domain never reads it.

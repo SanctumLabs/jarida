@@ -1,0 +1,44 @@
+type: http_request
+model: http_request
+id: rq_LzjqXSqut4
+createdAt: 2026-11-20T07:42:45.677635
+updatedAt: 2026-11-20T07:43:59.078596
+workspaceId: wk_HyRHACDA3C
+folderId: fl_Pibqnyzj6c
+authentication: {}
+authenticationType: null
+body:
+  text: |-
+    {
+      "description": "Weekly newsletter on interesting things happening around the world for interesting people"
+    }
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: PATCH
+name: Update newsletter
+sortPriority: 0.003
+url: ${[ NEWSLETTER_API_BASE_URL ]}/5e6ff0c0-c7ba-4bf9-a641-6ca957956cce
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

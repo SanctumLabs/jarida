@@ -1,0 +1,41 @@
+type: http_request
+model: http_request
+id: rq_GwB6E9BoBn
+createdAt: 2026-11-14T13:38:33.175800
+updatedAt: 2026-11-20T07:40:04.438601
+workspaceId: wk_HyRHACDA3C
+folderId: fl_gcGuxVcBXy
+authentication: {}
+authenticationType: null
+body:
+  text: ''
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: GET
+name: List Accounts
+sortPriority: 2000.0
+url: ${[ ADMIN_BASE_URL ]}/accounts
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

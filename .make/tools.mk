@@ -18,3 +18,10 @@ tools.check.slqxcli: ## Checks if sqlx-cli tooling is installed locally.
 		exit 1; \
 	fi
 
+.PHONY: admin.create.owner
+admin.create.owner: ## Creates a new admin owner. e.g. make admin.create.owner EMAIL=test@example.com
+	cargo run --bin jarida_server -- admin create-owner --email $(EMAIL)
+
+.PHONY: admin.reset.pass
+admin.reset.pass: ## Resets an account password
+	cargo run --bin jarida_server -- admin reset-password --email $(EMAIL)

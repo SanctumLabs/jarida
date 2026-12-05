@@ -1,5 +1,5 @@
 use crate::domain::outbox::ports::message_tokens::{DerivedToken, MessageTokensPort};
-use crate::domain::outbox::values::OutboxMessageId;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 use hmac::{Hmac, KeyInit, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;

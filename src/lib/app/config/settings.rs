@@ -485,21 +485,21 @@ mod tests {
     }
 
     #[test]
-    fn local_and_docker_point_storage_at_minio() {
+    fn local_and_docker_point_storage_at_ministack() {
         for (environment, endpoint) in [
-            (Environment::Local, "http://127.0.0.1:9000"),
-            (Environment::Docker, "http://minio:9000"),
+            (Environment::Local, "http://127.0.0.1:4566"),
+            (Environment::Docker, "http://ministack:4566"),
         ] {
             let storage = load(environment).unwrap().storage;
             assert_eq!(storage.endpoint.as_deref(), Some(endpoint));
             assert_eq!(storage.bucket, "jarida-media");
             assert!(storage.force_path_style);
             assert_eq!(storage.upload_expiry_minutes, 15);
-            assert_eq!(storage.access_key_id.expose_secret(), "minioadmin");
-            assert_eq!(storage.secret_access_key.expose_secret(), "minioadmin");
+            assert_eq!(storage.access_key_id.expose_secret(), "test");
+            assert_eq!(storage.secret_access_key.expose_secret(), "test");
             assert_eq!(
                 storage.validated_cdn_base_url().unwrap(),
-                "http://127.0.0.1:9000/jarida-media"
+                "http://127.0.0.1:4566/jarida-media"
             );
         }
     }

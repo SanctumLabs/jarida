@@ -3,7 +3,7 @@
 use jarida_lib::domain::access::outbox::AccessOutbox;
 use jarida_lib::domain::access::values::InviteToken;
 use jarida_lib::domain::outbox::ports::message_tokens::MessageTokensPort;
-use jarida_lib::domain::outbox::values::OutboxMessage;
+use jarida_lib::domain::outbox::values::outbox_message::OutboxMessage;
 use jarida_lib::domain::shared::ids::AccountId;
 use jarida_lib::outbound::tokens::hmac_message_tokens::HmacMessageTokens;
 use secrecy::SecretString;

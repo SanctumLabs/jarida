@@ -1,7 +1,9 @@
 //! Routes each claimed outbox message to the context handler that owns its kind.
 
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
-use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::DeliveryResult;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// The one delivery handler the relay runs: it owns every kind its context handlers own, and
 /// hands a message to the handler whose `kinds()` hold its kind. Each later context adds a
@@ -41,9 +43,11 @@ impl<N: DeliveryHandlerPort, A: DeliveryHandlerPort> DeliveryHandlerPort for Ema
 mod tests {
     use super::EmailDelivery;
     use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
-    use crate::domain::outbox::values::{
-        ClaimId, ClaimedMessage, DeliveryResult, EncodedPayload, OutboxKind, OutboxMessageId,
-    };
+    use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+    use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+    use crate::domain::outbox::values::enums::DeliveryResult;
+    use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+    use crate::domain::outbox::values::outbox_kind::OutboxKind;
     use uuid::Uuid;
 
     /// Owns `kinds` and answers every message `Discarded` with its own `name`, so a test sees

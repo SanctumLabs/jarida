@@ -2,7 +2,7 @@ type: folder
 model: folder
 id: fl_46NRQub8kq
 createdAt: 2026-10-19T07:20:55.262824
-updatedAt: 2026-10-19T07:20:55.262824
+updatedAt: 2026-11-20T07:32:15.472678
 workspaceId: wk_HyRHACDA3C
 folderId: null
 authentication: {}
@@ -10,7 +10,7 @@ authenticationType: null
 description: ''
 headers: []
 name: Subscriptions
-sortPriority: -1792394455261.0
+sortPriority: 4000.0
 settingSendCookies:
   enabled: false
   value: true

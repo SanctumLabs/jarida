@@ -1,5 +1,5 @@
-use crate::infra::clients::object_storage::client::{ObjectMeta, ObjectStorage, PresignedRequest};
-use crate::infra::clients::object_storage::error::ObjectStorageError;
+use crate::infra::storage::client::{ObjectMeta, ObjectStorage, PresignedRequest};
+use crate::infra::storage::error::ObjectStorageError;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
 };
@@ -16,7 +16,8 @@ pub struct S3Config {
     pub endpoint: Option<String>,
     pub region: String,
     pub bucket: String,
-    /// Address the bucket in the path (`/bucket/key`) instead of the host, as MinIO needs.
+    /// Address the bucket in the path (`/bucket/key`) instead of the host, as Ministack and other
+    /// self-hosted stores need.
     pub force_path_style: bool,
     pub access_key_id: SecretString,
     pub secret_access_key: SecretString,
@@ -37,7 +38,7 @@ impl fmt::Debug for S3Config {
     }
 }
 
-/// [`ObjectStorage`] over the AWS SDK, for AWS S3, MinIO and other S3-compatible stores.
+/// [`ObjectStorage`] over the AWS SDK, for AWS S3, Ministack and other S3-compatible stores.
 #[derive(Clone)]
 pub struct S3ObjectStorage {
     client: aws_sdk_s3::Client,

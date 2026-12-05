@@ -1,4 +1,4 @@
-use crate::domain::outbox::values::OutboxMessageId;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 use std::fmt;
 
 /// A secret derived from an outbox message id: the invite or verification token an email carries.
