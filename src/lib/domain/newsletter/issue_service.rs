@@ -131,7 +131,8 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
         {
             Ok(()) => Ok(issue),
             Err(SaveIssueError::StandingChanged) => Err(CreateIssueError::Forbidden),
-            Err(SaveIssueError::StatusChanged) => {
+            Err(SaveIssueError::NewsletterDeleted) => Err(CreateIssueError::NewsletterDeleted),
+            Err(SaveIssueError::Changed) => {
                 Err(anyhow!("a new issue cannot have changed status before it was stored").into())
             }
             Err(SaveIssueError::Unknown(e)) => Err(e.into()),
@@ -147,7 +148,7 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
     ) -> Result<Issue, EditIssueError> {
         for _ in 0..ATTEMPTS {
             let (newsletter, mut issue) = self.writable(caller, newsletter_id, id).await?;
-            let read_status = issue.status();
+            let read = issue.clone();
             let changed = issue
                 .edit(changes.clone())
                 .map_err(|e| EditIssueError::NotDraft(e.0))?;
@@ -160,7 +161,7 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
                 .datastore
                 .update(
                     &issue,
-                    read_status,
+                    &read,
                     newsletter.owner_id(),
                     expected_standing(caller),
                     &audit,
@@ -169,8 +170,12 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
             {
                 Ok(()) => return Ok(issue),
                 Err(SaveIssueError::StandingChanged) => return Err(EditIssueError::Forbidden),
-                // Read again: it may have been sent, or edited by someone else.
-                Err(SaveIssueError::StatusChanged) => {}
+                Err(SaveIssueError::NewsletterDeleted) => {
+                    return Err(EditIssueError::NewsletterDeleted);
+                }
+                // Read again: it may have been sent, or edited by someone else, whose change this
+                // edit's own fields are then applied on top of.
+                Err(SaveIssueError::Changed) => {}
                 Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
             }
         }
@@ -201,7 +206,10 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
             {
                 Ok(()) => return Ok(()),
                 Err(SaveIssueError::StandingChanged) => return Err(EditIssueError::Forbidden),
-                Err(SaveIssueError::StatusChanged) => {}
+                Err(SaveIssueError::NewsletterDeleted) => {
+                    return Err(EditIssueError::NewsletterDeleted);
+                }
+                Err(SaveIssueError::Changed) => {}
                 Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
             }
         }
@@ -276,6 +284,9 @@ mod tests {
         stored_standing: Option<ReviewStatus>,
         /// What each write was passed as `expected_standing`.
         standings: Vec<Option<ReviewStatus>>,
+        /// Applied to the stored Issue just before the next update compares it, as if another
+        /// editor's write landed between this edit's read and its write.
+        concurrent_edit: Option<IssueChanges>,
     }
 
     #[derive(Clone, Default)]
@@ -323,18 +334,22 @@ mod tests {
         async fn update(
             &self,
             issue: &Issue,
-            read_status: IssueStatus,
+            read: &Issue,
             _owner: &AccountId,
             expected_standing: Option<&PublisherStanding>,
             event: &AuditEvent,
         ) -> Result<(), SaveIssueError> {
             self.write(expected_standing)?;
             let mut state = self.state.lock().unwrap();
+            if let Some(changes) = state.concurrent_edit.take() {
+                let stored = state.issues.iter_mut().find(|i| i.id() == issue.id());
+                stored.unwrap().edit(changes).unwrap();
+            }
             let stored = state
                 .issues
                 .iter_mut()
-                .find(|i| i.id() == issue.id() && i.status() == read_status)
-                .ok_or(SaveIssueError::StatusChanged)?;
+                .find(|i| **i == *read)
+                .ok_or(SaveIssueError::Changed)?;
             *stored = issue.clone();
             state.events.push(event.clone());
             Ok(())
@@ -354,7 +369,7 @@ mod tests {
                 .issues
                 .retain(|i| !(i.id() == issue.id() && i.status() == IssueStatus::Draft));
             if state.issues.len() == before {
-                return Err(SaveIssueError::StatusChanged);
+                return Err(SaveIssueError::Changed);
             }
             state.events.push(event.clone());
             Ok(())
@@ -654,6 +669,34 @@ mod tests {
             state.events[1].details().get("fields").map(String::as_str),
             Some("subject")
         );
+    }
+
+    /// Two editors read the same Draft and change different fields. The one whose write lands
+    /// second is refused, reads again, and applies only its own change, so both changes stay.
+    #[tokio::test]
+    async fn a_concurrent_edit_is_not_reverted() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = newsletter_of(&f, &me);
+        let issue = f
+            .service
+            .create(&me, &newsletter, request("First"))
+            .await
+            .unwrap();
+        f.store.state.lock().unwrap().concurrent_edit = Some(IssueChanges {
+            subject: None,
+            body: Some(IssueBody::new("Their body").unwrap()),
+        });
+
+        let edited = f
+            .service
+            .edit(&me, &newsletter, issue.id(), new_subject("My subject"))
+            .await
+            .unwrap();
+
+        assert_eq!(edited.subject().as_ref(), "My subject");
+        assert_eq!(edited.body().as_ref(), "Their body");
+        assert_eq!(f.store.issues(), vec![edited]);
     }
 
     #[tokio::test]

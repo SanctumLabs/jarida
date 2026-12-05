@@ -6,7 +6,6 @@ use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
-use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::shared::ids::AccountId;
 
 /// Why an Issue write was not stored. Nothing is persisted with any of these.
@@ -17,9 +16,14 @@ pub enum SaveIssueError {
     #[error("the publisher's standing changed")]
     StandingChanged,
 
-    /// The Issue's stored status is not the one the caller read, or it is gone.
+    /// The stored Issue is not the one the caller read (another write landed first), or it is
+    /// gone.
     #[error("the issue changed meanwhile")]
-    StatusChanged,
+    Changed,
+
+    /// The Newsletter was Deleted or Purged after the caller read it.
+    #[error("the newsletter was deleted")]
+    NewsletterDeleted,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -31,6 +35,10 @@ pub enum SaveIssueError {
 /// The datastore re-checks it against the stored Publisher Profile of `owner` (the Newsletter's
 /// owning Account), under the same lock that Newsletter writes take, so the write cannot land
 /// after a suspension the caller did not see. A staff write passes `None`.
+///
+/// Every write also MUST return [SaveIssueError::NewsletterDeleted] if the Issue's Newsletter is
+/// Deleted or Purged, checked under a lock that a Newsletter Delete waits for, so no write lands
+/// after a Delete the caller did not see.
 pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
     /// Stores a new Issue.
     ///
@@ -45,17 +53,18 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SaveIssueError>> + Send;
 
-    /// Stores the current state of an Issue the caller read with status `read_status`.
+    /// Stores `issue`, the caller's change to `read`, the Issue as they read it.
     ///
     /// # Errors
     ///
     /// - MUST return [SaveIssueError::StandingChanged] as described on the trait.
-    /// - MUST return [SaveIssueError::StatusChanged] unless the stored status equals
-    ///   `read_status`, atomically with writing.
+    /// - MUST return [SaveIssueError::Changed] unless the stored Issue still has `read`'s
+    ///   status, Subject and Body, atomically with writing. Two edits from the same read cannot
+    ///   both land, so neither silently reverts the other; the loser reads again.
     fn update(
         &self,
         issue: &Issue,
-        read_status: IssueStatus,
+        read: &Issue,
         owner: &AccountId,
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
@@ -66,7 +75,7 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
     /// # Errors
     ///
     /// - MUST return [SaveIssueError::StandingChanged] as described on the trait.
-    /// - MUST return [SaveIssueError::StatusChanged] unless the stored Issue is still a Draft,
+    /// - MUST return [SaveIssueError::Changed] unless the stored Issue is still a Draft,
     ///   atomically with deleting.
     fn delete(
         &self,

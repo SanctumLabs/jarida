@@ -14,17 +14,24 @@ pub enum IssueBodyError {
 
     #[error("body must be at most {MAX_BODY_BYTES} bytes long")]
     TooLong,
+
+    #[error("body must not contain a NUL character")]
+    ContainsNul,
 }
 
 impl IssueBody {
-    /// Must not be blank, and at most [`MAX_BODY_BYTES`] bytes. Kept exactly as written:
-    /// whitespace is meaningful in Markdown.
+    /// Must not be blank, must be at most [`MAX_BODY_BYTES`] bytes, and must not contain NUL,
+    /// which Postgres `text` cannot store. Kept exactly as written: whitespace and other control
+    /// characters such as tabs are meaningful in Markdown.
     pub fn new(raw: &str) -> Result<Self, IssueBodyError> {
         if raw.trim().is_empty() {
             return Err(IssueBodyError::Empty);
         }
         if raw.len() > MAX_BODY_BYTES {
             return Err(IssueBodyError::TooLong);
+        }
+        if raw.contains('\0') {
+            return Err(IssueBodyError::ContainsNul);
         }
         Ok(Self(raw.to_string()))
     }
@@ -54,6 +61,11 @@ mod tests {
             IssueBody::new(&"a".repeat(MAX_BODY_BYTES + 1)),
             IssueBodyError::TooLong
         );
+    }
+
+    #[test]
+    fn nul_is_refused() {
+        assert_err_eq!(IssueBody::new("hello\0world"), IssueBodyError::ContainsNul);
     }
 
     #[test]

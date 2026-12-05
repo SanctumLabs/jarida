@@ -12,7 +12,6 @@ use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
 use crate::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
-use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::shared::ids::AccountId;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::outbound::datastore::audit;
@@ -34,9 +33,10 @@ impl IssueDatastore {
     }
 
     /// Begins a transaction, re-checks `expected_standing` against `owner`'s Profile (locking
-    /// it), and records `event`.
+    /// it), checks that the Newsletter is not Deleted (locking it), and records `event`.
     async fn begin(
         &self,
+        newsletter_id: &NewsletterId,
         owner: &AccountId,
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
@@ -47,6 +47,20 @@ impl IssueDatastore {
             if stored != Some(expected.review_status) {
                 return Err(SaveIssueError::StandingChanged);
             }
+        }
+        // FOR SHARE conflicts with the row lock a Newsletter Delete's UPDATE takes, so a Delete
+        // either committed before this read or waits for this transaction. The Issue's foreign
+        // key alone takes FOR KEY SHARE, which a status-only UPDATE does not wait for.
+        let status = sqlx::query_scalar!(
+            r#"SELECT status FROM newsletters WHERE id = $1 FOR SHARE"#,
+            newsletter_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to lock newsletter {}", newsletter_id.as_uuid()))?;
+        match status.as_deref() {
+            None | Some("deleted" | "purged") => return Err(SaveIssueError::NewsletterDeleted),
+            Some(_) => {}
         }
         audit::record(&mut tx, event).await?;
         Ok(tx)
@@ -76,7 +90,9 @@ impl IssueDatastorePort for IssueDatastore {
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<(), SaveIssueError> {
-        let mut tx = self.begin(owner, expected_standing, event).await?;
+        let mut tx = self
+            .begin(issue.newsletter_id(), owner, expected_standing, event)
+            .await?;
         sqlx::query!(
             r#"INSERT INTO issues (id, newsletter_id, subject, body, status, created_at, created_by)
             VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
@@ -102,21 +118,23 @@ impl IssueDatastorePort for IssueDatastore {
     async fn update(
         &self,
         issue: &Issue,
-        read_status: IssueStatus,
+        read: &Issue,
         owner: &AccountId,
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<(), SaveIssueError> {
-        let mut tx = self.begin(owner, expected_standing, event).await?;
+        let mut tx = self
+            .begin(issue.newsletter_id(), owner, expected_standing, event)
+            .await?;
         let rendition = issue.rendition();
         let updated = sqlx::query!(
             r#"UPDATE issues SET
                 subject = $3, body = $4, status = $5, sent_at = $6, sent_by = $7,
                 cancelled_at = $8, cancelled_by = $9, rendered_html = $10, rendered_text = $11,
                 updated_at = now()
-            WHERE id = $1 AND status = $2"#,
+            WHERE id = $1 AND status = $2 AND subject = $12 AND body = $13"#,
             issue.id().as_uuid(),
-            read_status.as_str(),
+            read.status().as_str(),
             issue.subject().as_ref(),
             issue.body().as_ref(),
             issue.status().as_str(),
@@ -126,13 +144,15 @@ impl IssueDatastorePort for IssueDatastore {
             issue.cancelled().map(|s| s.by.as_uuid()),
             rendition.map(|r| r.html()),
             rendition.map(|r| r.text()),
+            read.subject().as_ref(),
+            read.body().as_ref(),
         )
         .execute(&mut *tx)
         .await
         .with_context(|| format!("failed to update issue {}", issue.id().as_uuid()))?
         .rows_affected();
         if updated == 0 {
-            return Err(SaveIssueError::StatusChanged);
+            return Err(SaveIssueError::Changed);
         }
         Self::commit(tx, issue).await
     }
@@ -149,7 +169,9 @@ impl IssueDatastorePort for IssueDatastore {
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<(), SaveIssueError> {
-        let mut tx = self.begin(owner, expected_standing, event).await?;
+        let mut tx = self
+            .begin(issue.newsletter_id(), owner, expected_standing, event)
+            .await?;
         let deleted = sqlx::query!(
             r#"DELETE FROM issues WHERE id = $1 AND status = 'draft'"#,
             issue.id().as_uuid(),
@@ -159,7 +181,7 @@ impl IssueDatastorePort for IssueDatastore {
         .with_context(|| format!("failed to delete issue {}", issue.id().as_uuid()))?
         .rows_affected();
         if deleted == 0 {
-            return Err(SaveIssueError::StatusChanged);
+            return Err(SaveIssueError::Changed);
         }
         Self::commit(tx, issue).await
     }

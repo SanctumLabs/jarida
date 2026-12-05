@@ -14,7 +14,6 @@ use jarida_lib::domain::newsletter::ports::issue_datastore::{IssueDatastorePort,
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
 use jarida_lib::domain::newsletter::values::description::Description;
 use jarida_lib::domain::newsletter::values::issue_body::IssueBody;
-use jarida_lib::domain::newsletter::values::issue_status::IssueStatus;
 use jarida_lib::domain::newsletter::values::issue_subject::IssueSubject;
 use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::rendition::Rendition;
@@ -121,7 +120,7 @@ async fn insert(f: &Fixture, issue: &Issue) {
         .unwrap();
 }
 
-async fn update(f: &Fixture, issue: &Issue, read: IssueStatus) -> Result<(), SaveIssueError> {
+async fn update(f: &Fixture, issue: &Issue, read: &Issue) -> Result<(), SaveIssueError> {
     f.store
         .update(
             issue,
@@ -176,26 +175,29 @@ async fn an_issue_reads_back_whole_in_every_status() {
         Some(issue.clone())
     );
 
+    let read = issue.clone();
     issue
         .edit(IssueChanges {
             subject: Some(IssueSubject::new("First, edited").unwrap()),
             body: None,
         })
         .unwrap();
-    update(&f, &issue, IssueStatus::Draft).await.unwrap();
+    update(&f, &issue, &read).await.unwrap();
 
+    let read = issue.clone();
     let rendition = Rendition::new("<h1>Hello</h1>".into(), "Hello".into()).unwrap();
     issue
         .begin_sending(rendition, stamp(f.owner, Utc::now()))
         .unwrap();
-    update(&f, &issue, IssueStatus::Draft).await.unwrap();
+    update(&f, &issue, &read).await.unwrap();
     assert_eq!(
         f.store.find(f.newsletter.id(), issue.id()).await.unwrap(),
         Some(issue.clone())
     );
 
+    let read = issue.clone();
     issue.cancel(stamp(f.owner, Utc::now())).unwrap();
-    update(&f, &issue, IssueStatus::Sending).await.unwrap();
+    update(&f, &issue, &read).await.unwrap();
     assert_eq!(
         f.store.find(f.newsletter.id(), issue.id()).await.unwrap(),
         Some(issue)
@@ -216,12 +218,111 @@ async fn an_update_from_a_stale_status_is_refused_and_stores_nothing() {
         })
         .unwrap();
 
-    let result = update(&f, &issue, IssueStatus::Sending).await;
+    let mut stale = stored.clone();
+    stale
+        .begin_sending(
+            Rendition::new("<p>x</p>".into(), "x".into()).unwrap(),
+            stamp(f.owner, Utc::now()),
+        )
+        .unwrap();
+    let result = update(&f, &issue, &stale).await;
 
-    assert_matches!(result, Err(SaveIssueError::StatusChanged));
+    assert_matches!(result, Err(SaveIssueError::Changed));
     assert_eq!(
         f.store.find(f.newsletter.id(), issue.id()).await.unwrap(),
         Some(stored)
+    );
+    assert_no_unmatched_changes(&f.db.pool()).await;
+}
+
+/// Two editors read the same Draft and change different fields. The second write is refused,
+/// so it cannot store its stale copy of the first editor's field.
+#[tokio::test]
+async fn two_updates_from_the_same_read_cannot_both_land() {
+    let f = fixture().await;
+    let read = draft(&f, "First", Utc::now());
+    insert(&f, &read).await;
+    let mut theirs = read.clone();
+    theirs
+        .edit(IssueChanges {
+            subject: None,
+            body: Some(IssueBody::new("Their body").unwrap()),
+        })
+        .unwrap();
+    let mut mine = read.clone();
+    mine.edit(IssueChanges {
+        subject: Some(IssueSubject::new("My subject").unwrap()),
+        body: None,
+    })
+    .unwrap();
+
+    update(&f, &theirs, &read).await.unwrap();
+    let result = update(&f, &mine, &read).await;
+
+    assert_matches!(result, Err(SaveIssueError::Changed));
+    assert_eq!(
+        f.store.find(f.newsletter.id(), read.id()).await.unwrap(),
+        Some(theirs)
+    );
+    assert_no_unmatched_changes(&f.db.pool()).await;
+}
+
+/// A write checks the Newsletter under a lock a Delete waits for: once the Newsletter is
+/// Deleted, no create, edit or delete of its Issues lands.
+#[tokio::test]
+async fn no_write_lands_after_the_newsletter_is_deleted() {
+    let f = fixture().await;
+    let issue = draft(&f, "First", Utc::now());
+    insert(&f, &issue).await;
+    let mut newsletter = f.newsletter.clone();
+    let read_status = newsletter.status();
+    newsletter
+        .delete(f.owner, Utc::now().trunc_subsecs(6))
+        .unwrap();
+    NewsletterDatastore::new(client(&f.db))
+        .update(
+            &newsletter,
+            read_status,
+            None,
+            Utc::now() - chrono::TimeDelta::days(30),
+            &AuditEvent::now(
+                Actor::Account(f.owner),
+                AuditAction::NewsletterDeleted,
+                Resource::newsletter(newsletter.id()),
+            ),
+        )
+        .await
+        .unwrap();
+    let mut edited = issue.clone();
+    edited
+        .edit(IssueChanges {
+            subject: Some(IssueSubject::new("Edited").unwrap()),
+            body: None,
+        })
+        .unwrap();
+
+    assert_matches!(
+        f.store
+            .insert(
+                &draft(&f, "Second", Utc::now()),
+                &f.owner,
+                None,
+                &event(&f, AuditAction::IssueCreated, &issue),
+            )
+            .await,
+        Err(SaveIssueError::NewsletterDeleted)
+    );
+    assert_matches!(
+        update(&f, &edited, &issue).await,
+        Err(SaveIssueError::NewsletterDeleted)
+    );
+    assert_matches!(
+        delete(&f, &issue).await,
+        Err(SaveIssueError::NewsletterDeleted)
+    );
+    assert_eq!(
+        f.store.find(f.newsletter.id(), issue.id()).await.unwrap(),
+        Some(issue)
     );
     assert_no_unmatched_changes(&f.db.pool()).await;
 }
@@ -233,19 +334,17 @@ async fn only_a_draft_is_deleted() {
     let mut sending = draft(&f, "Sending", Utc::now());
     insert(&f, &draft_issue).await;
     insert(&f, &sending).await;
+    let read = sending.clone();
     sending
         .begin_sending(
             Rendition::new("<p>x</p>".into(), "x".into()).unwrap(),
             stamp(f.owner, Utc::now()),
         )
         .unwrap();
-    update(&f, &sending, IssueStatus::Draft).await.unwrap();
+    update(&f, &sending, &read).await.unwrap();
 
     delete(&f, &draft_issue).await.unwrap();
-    assert_matches!(
-        delete(&f, &sending).await,
-        Err(SaveIssueError::StatusChanged)
-    );
+    assert_matches!(delete(&f, &sending).await, Err(SaveIssueError::Changed));
 
     assert_none!(
         f.store
