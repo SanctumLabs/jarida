@@ -16,18 +16,3 @@ updates:
       - "cargo"
     assignees:
       - dependabot
-
-  # Keeps the pinned actions in the workflows and the local composite action current.
-  - package-ecosystem: github-actions
-    directories:
-      - "/"
-      - "/.github/actions/setup-rust"
-    open-pull-requests-limit: 5
-    schedule:
-      interval: "weekly"
-      day: "friday"
-      time: "09:00"
-      timezone: "Africa/Nairobi"
-    labels:
-      - "dependencies"
-      - "github-actions"
