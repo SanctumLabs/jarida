@@ -17,10 +17,14 @@ use crate::domain::access::ports::dto::login_request::{
 };
 use crate::domain::access::values::RefreshToken;
 use crate::domain::access::values::{AccountStatus, Role};
-use crate::domain::newsletter::entities::id::NewsletterId;
+use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
+use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::dto::confirm_request::{ConfirmError, ConfirmRequest};
+use crate::domain::newsletter::ports::dto::issue::{
+    CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+};
 use crate::domain::newsletter::ports::dto::newsletter::{
     ConfirmImageError, CreateNewsletter, CreateNewsletterError, DeleteNewsletterError,
     GetNewsletterError, ImageUploadError, ListNewslettersError, Page, PublishNewsletterError,
@@ -28,6 +32,7 @@ use crate::domain::newsletter::ports::dto::newsletter::{
     UpdateNewsletterError,
 };
 use crate::domain::newsletter::ports::dto::subscribe_request::{SubscribeError, SubscribeRequest};
+use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::domain::newsletter::ports::newsletter_images::ImageUpload;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
@@ -367,6 +372,7 @@ pub(crate) async fn send_admin_subscriptions(
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
+        web::Data::new(UnusedIssueService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -483,6 +489,58 @@ macro_rules! unimplemented_newsletter_admin_operations {
 /// A [`NewsletterServicePort`] for tests of other resources: every method is `unimplemented!()`.
 #[derive(Debug, Clone)]
 pub(crate) struct UnusedNewsletterService;
+
+/// An [`IssueServicePort`] for tests that never reach an Issue route.
+#[derive(Debug, Clone)]
+pub(crate) struct UnusedIssueService;
+
+impl IssueServicePort for UnusedIssueService {
+    async fn create(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _req: CreateIssue,
+    ) -> Result<Issue, CreateIssueError> {
+        unimplemented!()
+    }
+
+    async fn edit(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+        _changes: IssueChanges,
+    ) -> Result<Issue, EditIssueError> {
+        unimplemented!()
+    }
+
+    async fn delete(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+    ) -> Result<(), EditIssueError> {
+        unimplemented!()
+    }
+
+    async fn get(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+    ) -> Result<Issue, GetIssueError> {
+        unimplemented!()
+    }
+
+    async fn list(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _page: Page,
+    ) -> Result<Vec<Issue>, GetIssueError> {
+        unimplemented!()
+    }
+}
 
 impl NewsletterServicePort for UnusedNewsletterService {
     unimplemented_newsletter_admin_operations!();
@@ -1150,6 +1208,7 @@ pub(crate) async fn send(
         web::Data::new(service.clone()),
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
+        web::Data::new(UnusedIssueService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1175,6 +1234,7 @@ pub(crate) async fn send_newsletters(
         web::Data::new(StubAccessService::owner(Outcome::Succeeds)),
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
+        web::Data::new(UnusedIssueService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1216,6 +1276,7 @@ pub(crate) async fn get_public(
         web::Data::new(UnusedAccessService),
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
+        web::Data::new(UnusedIssueService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1888,6 +1949,7 @@ where
         web::Data::new(access),
         web::Data::new(newsletters),
         web::Data::new(publishers),
+        web::Data::new(UnusedIssueService),
         pending,
         ip_limit,
     )))
@@ -1988,5 +2050,38 @@ pub(crate) fn owned_fixture(name: &str, status: NewsletterStatus, owner: Account
         newsletter.deleted().copied(),
         None,
         None,
+    )
+}
+
+/// Sends `request` to `/api/v1` with `issues` behind the Issue routes and `access` deciding who
+/// the caller is; every other service is unused.
+pub(crate) async fn send_issues_as<A, I>(
+    access: &A,
+    issues: &I,
+    request: actix_web::test::TestRequest,
+) -> (u16, serde_json::Value)
+where
+    A: AuthenticationServicePort + AdminServicePort,
+    I: IssueServicePort,
+{
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(UnusedSubscriptionService),
+        web::Data::new(access.clone()),
+        web::Data::new(UnusedNewsletterService),
+        web::Data::new(UnusedPublisherService),
+        web::Data::new(issues.clone()),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
     )
 }

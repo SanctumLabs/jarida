@@ -283,7 +283,7 @@ mod tests {
     fn send_freezes_the_rendition_and_stamps_the_moment() {
         let mut issue = draft();
         let sent = stamp(1);
-        issue.begin_sending(rendition(), sent.clone()).unwrap();
+        issue.begin_sending(rendition(), sent).unwrap();
         assert_eq!(issue.status(), Sending);
         assert_eq!(issue.sent(), Some(&sent));
         assert_eq!(issue.rendition(), Some(&rendition()));

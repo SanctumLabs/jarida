@@ -1,5 +1,6 @@
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
+use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::inbound::http::auth::guard::publishers_only;
 use crate::inbound::http::publisher::newsletters_api::PublisherNewslettersApiV1;
@@ -24,13 +25,14 @@ impl PublisherApiV1 {
         A: AuthenticationServicePort,
         N: NewsletterServicePort,
         P: PublisherServicePort,
+        I: IssueServicePort,
     >() -> impl HttpServiceFactory + 'static {
         scope("publisher")
             .wrap(from_fn(publishers_only::<A, _>))
             .route("/profile", get().to(get_profile::<P>))
             .route("/profile", patch().to(update_profile::<P>))
             .route("/profile/review", post().to(request_review::<P>))
-            .service(PublisherNewslettersApiV1::routes::<N>())
+            .service(PublisherNewslettersApiV1::routes::<N, I>())
     }
 }
 
