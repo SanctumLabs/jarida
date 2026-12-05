@@ -1,5 +1,6 @@
 pub mod confirmation_mailer;
 pub mod dto;
+pub mod issue_datastore;
 pub mod newsletter_datastore;
 pub mod newsletter_images;
 pub mod newsletter_service;

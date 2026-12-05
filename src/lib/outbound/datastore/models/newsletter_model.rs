@@ -83,7 +83,7 @@ impl Holder {
 }
 
 /// A stamp is a time and an Account, or neither: the database checks it.
-fn stamp(at: Option<DateTime<Utc>>, by: Option<Uuid>) -> anyhow::Result<Option<Stamp>> {
+pub(crate) fn stamp(at: Option<DateTime<Utc>>, by: Option<Uuid>) -> anyhow::Result<Option<Stamp>> {
     match (at, by) {
         (Some(at), Some(by)) => Ok(Some(Stamp {
             at,
