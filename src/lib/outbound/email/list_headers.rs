@@ -26,7 +26,9 @@ pub enum ListHeadersError {
 }
 
 impl ListHeaders {
-    /// `unsubscribe_url` is the one-click URL carrying the Subscription's Unsubscribe Token.
+    /// `unsubscribe_url` is the one-click URL carrying the Subscription's Unsubscribe Token. It
+    /// must be `https`: RFC 8058 §3.1 requires it, and over plain HTTP the token would travel
+    /// in the clear.
     /// `list_id` is the bare identifier (`<uuid>.lists.example.com`), without angle brackets.
     ///
     /// Both are refused if they could break out of their header: a line break would inject
@@ -38,9 +40,7 @@ impl ListHeaders {
                     .chars()
                     .all(|c| c.is_ascii_graphic() && c != '<' && c != '>')
         };
-        if !header_safe(unsubscribe_url)
-            || !(unsubscribe_url.starts_with("https://") || unsubscribe_url.starts_with("http://"))
-        {
+        if !header_safe(unsubscribe_url) || !unsubscribe_url.starts_with("https://") {
             return Err(ListHeadersError::UnsubscribeUrl);
         }
         // RFC 2919: dot-atom text, with at least one dot.
@@ -98,6 +98,7 @@ mod tests {
         for url in [
             "",
             "api.example.com/unsubscribe",
+            "http://api.example.com/api/v1/subscriptions/unsubscribe/one-click?token=a.b",
             "mailto:unsubscribe@example.com",
             "https://example.com/u?t=a\r\nBcc: victim@example.com",
             "https://example.com/u?t=a>, <https://evil.example.com",

@@ -46,6 +46,9 @@ aws-sdk-s3 = { version = "1.159.0", default-features = false, features = ["rt-to
 hmac = "0.13"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 ammonia = "4.2.6"
+actix-multipart = { version = "0.7", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+serde_urlencoded = "0.7.1"
 
 [dev-dependencies]
 #testcontainers = "0.28.0"
