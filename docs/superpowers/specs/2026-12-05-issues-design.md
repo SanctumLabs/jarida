@@ -13,7 +13,7 @@ Everything else in this document is ordinary.
 
 ## Language (CONTEXT.md changes)
 
-- **Issue** (*recommended over "Post"; user decision*): one piece of writing a Newsletter sends to its Subscribers. It has a Subject and a Body. CONTEXT.md already says "Newsletter Issues" in Unsubscribe Token and in the Confirmation Request delivery rule. _Avoid_: post, edition, email, campaign, broadcast.
+- **Issue** (*user decision, 2026-12-05: Issue, not Post*): one piece of writing a Newsletter sends to its Subscribers. It has a Subject and a Body. CONTEXT.md already says "Newsletter Issues" in Unsubscribe Token and in the Confirmation Request delivery rule. _Avoid_: post, edition, email, campaign, broadcast.
 - **Send** (an Issue): to make an Issue go to the Newsletter's Subscribers. Deliberately not "Publish", which already means making a Newsletter Published; one verb with two meanings is the ambiguity AGENTS.md forbids. _Avoid_: publish, release, blast.
 - **Issue Status**: **Draft** (editable, sent to no one), **Sending** (Send happened; its emails are being recorded and delivered), **Sent** (every email owed for it has been recorded in the outbox), **Cancelled** (stopped while Sending; emails not yet delivered are Discarded). Sent and Cancelled are final.
 - **Audience**: the Subscriptions an Issue is owed to: those to its Newsletter that were Confirmed at or before the moment of Send. Fixed at Send. A Subscriber who Confirms a minute later gets the next Issue, not this one.
@@ -181,7 +181,7 @@ PR 3 must not merge without PR 2.
 
 ## Open questions for the user
 
-- **Q1** Term: Issue (recommended) or Post?
+- ~~Q1~~ Decided 2026-12-05: Issue, with the verb Send.
 - **Q2** The largest list you expect in year one, and whether your email service has (or will have) a batch endpoint, 429 with `Retry-After`, and header pass-through. Under ~50 000 the single-transaction fan-out would do and this design is over-built.
 - **Q3** Whose postal address goes in the footer: the platform's, or a new required field on the Publisher Profile?
 - **Q4** May staff Send an Issue on a Publisher's Newsletter, or only write and Cancel?
