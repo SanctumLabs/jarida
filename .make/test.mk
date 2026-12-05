@@ -8,6 +8,11 @@ TEST_LOG ?= true
 .PHONY: test
 test: test.unit test.integration ## Runs unit and integration tests, e.g. make test
 
+.PHONY: check.tests
+check.tests: ## Runs a check on the project tests, e.g. make check.tests
+	@echo "Running a check on tests in the project"
+	cargo check --tests
+
 .PHONY: test.unit
 test.unit: ## Runs the in-process tests (lib, bins and doc tests). Needs no database or Docker, e.g. make test.unit
 	@echo "Running unit tests"

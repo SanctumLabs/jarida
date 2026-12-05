@@ -15,7 +15,8 @@ use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::subscriber_name::SubscriberName;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
-use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
+use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::database::utils::is_unique_constraint_violation;
 use crate::outbound::datastore::audit;
@@ -429,12 +430,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
-        let mut tx = self
-            .client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Recorded first, so the writes below carry the Subscriber as their actor. It takes no
         // row locks, so it does not disturb the lock order.
@@ -500,12 +496,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
     ) -> Result<(), SubscribeError> {
         let subscriber = subscription.subscriber();
 
-        let mut tx = self
-            .client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Recorded first, so the writes below carry the Subscriber as their actor. It takes no
         // row locks, so it does not disturb the lock order.
@@ -591,12 +582,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
         subscription: &Subscription,
         event: &AuditEvent,
     ) -> Result<(), ConfirmError> {
-        let mut tx = self
-            .client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Recorded first, so the write below carries the Subscriber as its actor. It takes no row
         // locks, so it does not disturb the lock order.
@@ -814,12 +800,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
             )
         })?;
 
-        let mut tx = self
-            .client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")?;
+        let mut tx = self.client.begin_transaction().await?;
 
         // Recorded first, so the write below carries the event's actor. It takes no row locks,
         // so it does not disturb the lock order.

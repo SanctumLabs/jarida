@@ -569,30 +569,6 @@ impl AccessDatastorePort for AccessDatastore {
         hash: &PasswordHash,
         event: &AuditEvent,
     ) -> Result<(), InsertOwnerError> {
-        // let result = self
-        //     .client
-        //     .execute_in_transaction(|tx| {
-        //         Box::pin(async move {
-        //             audit::record(tx, event).await?;
-        //
-        //             Self::insert_account(tx, account).await.map_err(|e| {
-        //                 if is_unique_violation_of(&e, ACCOUNTS_EMAIL_KEY) {
-        //                     tracing::debug!("an account with the email address already exists");
-        //                     InsertOwnerError::EmailTaken
-        //                 } else {
-        //                     anyhow!(e)
-        //                         .context(format!(
-        //                             "failed to insert account {}",
-        //                             account.id().as_uuid()
-        //                         ))
-        //                         .into()
-        //                 }
-        //             })?;
-        //             Self::save_password(tx, &account.id(), hash).await?;
-        //         })
-        //     })
-        //     .await?;
-
         let mut tx = self.client.begin_transaction().await?;
         audit::record(&mut tx, event).await?;
 
