@@ -3,7 +3,8 @@ An Issue: one piece of writing a Newsletter sends to its Subscribers.
 
 An Issue is written as a Draft, and only a Draft can be edited or deleted. Send moves it to
 Sending, freezing its Rendition; it becomes Sent once every Issue Email owed for it is recorded,
-or Cancelled if stopped first. Sent and Cancelled are final. Who may do each of these is decided
+or Cancelled if stopped first: by an Account, or by the fan-out when the Newsletter stops being
+Published mid-Send. Sent and Cancelled are final. Who may do each of these is decided
 by the service, not here.
 */
 
@@ -15,7 +16,19 @@ use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_subject::IssueSubject;
 use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::rendition::Rendition;
+use crate::domain::shared::ids::AccountId;
+use chrono::{DateTime, Utc};
 use thiserror::Error;
+
+/// When an Issue was Cancelled, and by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancellation {
+    pub at: DateTime<Utc>,
+    /// The Account that Cancelled it; `None` when the fan-out Cancelled it because its
+    /// Newsletter stopped being Published (Unpublished, Deleted, or its Publisher Suspended)
+    /// while it was Sending.
+    pub by: Option<AccountId>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -28,7 +41,7 @@ pub struct Issue {
     /// The moment of Send, and who Sent it. Its time decides the Audience. Set from Sending on.
     sent: Option<Stamp>,
     /// Set exactly while Cancelled.
-    cancelled: Option<Stamp>,
+    cancelled: Option<Cancellation>,
     /// Set from Sending on.
     rendition: Option<Rendition>,
     /// The Postal Address printed in every Issue Email's footer, frozen at Send. Set from
@@ -86,7 +99,7 @@ impl Issue {
         status: IssueStatus,
         created: Stamp,
         sent: Option<Stamp>,
-        cancelled: Option<Stamp>,
+        cancelled: Option<Cancellation>,
         rendition: Option<Rendition>,
         postal_address: Option<PostalAddress>,
         audience_count: u64,
@@ -156,7 +169,10 @@ impl Issue {
     pub fn cancel(&mut self, cancelled: Stamp) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Sending)?;
         self.status = IssueStatus::Cancelled;
-        self.cancelled = Some(cancelled);
+        self.cancelled = Some(Cancellation {
+            at: cancelled.at,
+            by: Some(cancelled.by),
+        });
         self.version = self.version.next();
         Ok(())
     }
@@ -205,7 +221,7 @@ impl Issue {
         self.sent.as_ref()
     }
 
-    pub fn cancelled(&self) -> Option<&Stamp> {
+    pub fn cancelled(&self) -> Option<&Cancellation> {
         self.cancelled.as_ref()
     }
 

@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::Context;
 use uuid::Uuid;
 
-use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId, SubscriptionId};
 use crate::domain::newsletter::outbox::NewsletterOutbox;
-use crate::domain::newsletter::ports::issue_fanout::{ChunkOutcome, FanoutClaim, IssueFanoutPort};
+use crate::domain::newsletter::ports::issue_fanout::{
+    ChunkOutcome, FanoutClaim, FanoutEvents, IssueFanoutPort,
+};
 use crate::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use crate::domain::outbox::values::ids::OutboxMessageId;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
@@ -27,6 +28,23 @@ pub struct IssueFanoutDatastore<C> {
 impl<C: NewsletterOutboxCodecPort> IssueFanoutDatastore<C> {
     pub fn new(client: PostgresClient, codec: C) -> Self {
         Self { client, codec }
+    }
+
+    /// Ends the fan-out of `issue_id`: nothing is left to claim.
+    async fn finish(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        issue_id: Uuid,
+    ) -> Result<(), anyhow::Error> {
+        sqlx::query!(
+            r#"UPDATE issue_fanouts
+            SET finished_at = now(), claim_id = NULL, locked_until = NULL
+            WHERE issue_id = $1"#,
+            issue_id,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to end the fan-out of issue {issue_id}"))?;
+        Ok(())
     }
 }
 
@@ -75,17 +93,22 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
         claim: &FanoutClaim,
         chunk_size: u32,
         lease: Duration,
-        finished: &AuditEvent,
+        events: &FanoutEvents,
     ) -> Result<ChunkOutcome, anyhow::Error> {
         let issue_id = claim.issue_id.as_uuid();
         let mut tx = self.client.begin_transaction().await?;
-        // Locks the fan-out against another worker, and the Issue against a Cancel, until commit.
+        // Locks the fan-out against another worker, the Issue against a Cancel, and the
+        // Newsletter against an Unpublish (which waits for this chunk), until commit.
         let Some(fanout) = sqlx::query!(
-            r#"SELECT f.cursor_id, f.sent_at, f.newsletter_id, i.status
-            FROM issue_fanouts f JOIN issues i ON i.id = f.issue_id
+            r#"SELECT f.cursor_id, f.sent_at, f.newsletter_id, i.status,
+                n.status AS newsletter_status
+            FROM issue_fanouts f
+            JOIN issues i ON i.id = f.issue_id
+            JOIN newsletters n ON n.id = f.newsletter_id
             WHERE f.issue_id = $1 AND f.claim_id = $2 AND f.finished_at IS NULL
             FOR UPDATE OF f
-            FOR NO KEY UPDATE OF i"#,
+            FOR NO KEY UPDATE OF i
+            FOR SHARE OF n"#,
             issue_id,
             claim.claim_id,
         )
@@ -97,19 +120,31 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
         };
 
         if fanout.status != "sending" {
-            sqlx::query!(
-                r#"UPDATE issue_fanouts
-                SET finished_at = now(), claim_id = NULL, locked_until = NULL
-                WHERE issue_id = $1"#,
-                issue_id,
-            )
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("failed to stop the fan-out of issue {issue_id}"))?;
+            Self::finish(&mut tx, issue_id).await?;
             tx.commit()
                 .await
                 .context("failed to commit a stopped fan-out")?;
             return Ok(ChunkOutcome::Stopped);
+        }
+
+        if fanout.newsletter_status != "published" {
+            // Nobody may receive it now; Cancel it rather than let it read Sent.
+            audit::record(&mut tx, &events.withdrawn).await?;
+            sqlx::query!(
+                r#"UPDATE issues
+                SET status = 'cancelled', cancelled_at = now(), cancelled_by = NULL,
+                    version = version + 1, updated_at = now()
+                WHERE id = $1 AND status = 'sending'"#,
+                issue_id,
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("failed to withdraw issue {issue_id}"))?;
+            Self::finish(&mut tx, issue_id).await?;
+            tx.commit()
+                .await
+                .context("failed to commit a withdrawn fan-out")?;
+            return Ok(ChunkOutcome::Withdrawn);
         }
 
         // The Audience: Confirmed now, and Confirmed at or before the Send.
@@ -187,7 +222,7 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
 
         // The last chunk: the Issue is Sent. The event tags the transaction first, so the
         // Change Record of the Issue names the fan-out as its Actor.
-        audit::record(&mut tx, finished).await?;
+        audit::record(&mut tx, &events.finished).await?;
         sqlx::query!(
             r#"UPDATE issues SET status = 'sent', version = version + 1, updated_at = now()
             WHERE id = $1 AND status = 'sending'"#,
@@ -196,15 +231,7 @@ impl<C: NewsletterOutboxCodecPort> IssueFanoutPort for IssueFanoutDatastore<C> {
         .execute(&mut *tx)
         .await
         .with_context(|| format!("failed to mark issue {issue_id} sent"))?;
-        sqlx::query!(
-            r#"UPDATE issue_fanouts
-            SET finished_at = now(), claim_id = NULL, locked_until = NULL
-            WHERE issue_id = $1"#,
-            issue_id,
-        )
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("failed to finish the fan-out of issue {issue_id}"))?;
+        Self::finish(&mut tx, issue_id).await?;
         tx.commit()
             .await
             .context("failed to commit the last fan-out chunk")?;

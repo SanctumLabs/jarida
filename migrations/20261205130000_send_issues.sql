@@ -10,6 +10,12 @@ ALTER TABLE issues ADD COLUMN postal_address text NULL;
 ALTER TABLE issues ADD CONSTRAINT issues_postal_address_check
     CHECK ((sent_at IS NULL) = (postal_address IS NULL));
 
+-- The fan-out Cancels an Issue whose Newsletter stopped being Published while it was Sending,
+-- with no Account acting: cancelled_by stays NULL.
+ALTER TABLE issues DROP CONSTRAINT issues_cancelled_stamp_check;
+ALTER TABLE issues ADD CONSTRAINT issues_cancelled_stamp_check
+    CHECK (cancelled_by IS NULL OR cancelled_at IS NOT NULL);
+
 -- The fan-out worker finishes a Send with no Account acting, so its Audit Event names the
 -- process instead (actor_detail).
 ALTER TABLE audit_events DROP CONSTRAINT audit_events_actor_kind_check;

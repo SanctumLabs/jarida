@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT f.cursor_id, f.sent_at, f.newsletter_id, i.status\n            FROM issue_fanouts f JOIN issues i ON i.id = f.issue_id\n            WHERE f.issue_id = $1 AND f.claim_id = $2 AND f.finished_at IS NULL\n            FOR UPDATE OF f\n            FOR NO KEY UPDATE OF i",
+  "query": "SELECT f.cursor_id, f.sent_at, f.newsletter_id, i.status,\n                n.status AS newsletter_status\n            FROM issue_fanouts f\n            JOIN issues i ON i.id = f.issue_id\n            JOIN newsletters n ON n.id = f.newsletter_id\n            WHERE f.issue_id = $1 AND f.claim_id = $2 AND f.finished_at IS NULL\n            FOR UPDATE OF f\n            FOR NO KEY UPDATE OF i\n            FOR SHARE OF n",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "status"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "newsletter_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "status"
+          }
+        }
       }
     ],
     "parameters": {
@@ -58,8 +69,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "4819d18994ca5d5cc2f19d74ac37da8bdef3a1b07c64984678df4b22ab33ecf7"
+  "hash": "5f0fdf82396f63baaa055f9602095997d3c44451436da50e6d38e8b4611496bb"
 }

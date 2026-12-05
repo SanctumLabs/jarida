@@ -13,7 +13,9 @@ use jarida_lib::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
 use jarida_lib::domain::newsletter::issue_fanout::IssueFanout;
 use jarida_lib::domain::newsletter::outbox::NewsletterOutbox;
 use jarida_lib::domain::newsletter::ports::issue_datastore::IssueDatastorePort;
-use jarida_lib::domain::newsletter::ports::issue_fanout::{ChunkOutcome, IssueFanoutPort};
+use jarida_lib::domain::newsletter::ports::issue_fanout::{
+    ChunkOutcome, FanoutEvents, IssueFanoutPort,
+};
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
 use jarida_lib::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use jarida_lib::domain::newsletter::values::description::Description;
@@ -222,6 +224,23 @@ async fn recorded(f: &Fixture, issue: &IssueId) -> Vec<Uuid> {
         .collect()
 }
 
+/// The events a fan-out chunk of `issue` may store.
+fn events(issue: &Issue) -> FanoutEvents {
+    let event = |action| {
+        AuditEvent::now(
+            Actor::System {
+                process: "issue_fanout",
+            },
+            action,
+            Resource::issue(issue.id()),
+        )
+    };
+    FanoutEvents {
+        finished: event(AuditAction::IssueFinishedSending),
+        withdrawn: event(AuditAction::IssueCancelled),
+    }
+}
+
 async fn stored(f: &Fixture, issue: &Issue) -> Issue {
     f.issues.find_by_id(issue.id()).await.unwrap().unwrap()
 }
@@ -302,13 +321,7 @@ async fn a_replayed_chunk_records_and_counts_nothing_twice() {
     }
     let issue = sent_issue(&f).await;
     let claim = f.fanouts.claim(LEASE).await.unwrap().unwrap();
-    let finished = AuditEvent::now(
-        Actor::System {
-            process: "issue_fanout",
-        },
-        AuditAction::IssueFinishedSending,
-        Resource::issue(issue.id()),
-    );
+    let finished = events(&issue);
     assert_eq!(
         f.fanouts
             .record_chunk(&claim, 2, LEASE, &finished)
@@ -363,13 +376,7 @@ async fn a_live_claim_keeps_other_workers_out_and_a_lapsed_one_is_fenced_off() {
         .await
         .unwrap();
     let second = f.fanouts.claim(LEASE).await.unwrap().unwrap();
-    let finished = AuditEvent::now(
-        Actor::System {
-            process: "issue_fanout",
-        },
-        AuditAction::IssueFinishedSending,
-        Resource::issue(issue.id()),
-    );
+    let finished = events(&issue);
 
     assert_eq!(
         f.fanouts
@@ -426,4 +433,52 @@ async fn a_cancelled_issue_stops_its_fan_out() {
     assert!(recorded(&f, issue.id()).await.is_empty());
     assert_eq!(stored(&f, &issue).await.status(), IssueStatus::Cancelled);
     assert_eq!(f.fanouts.claim(LEASE).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_issue_whose_newsletter_is_unpublished_mid_send_is_cancelled_by_the_fan_out() {
+    let f = fixture().await;
+    let before = Utc::now() - TimeDelta::hours(1);
+    for _ in 0..3 {
+        subscription(&f, f.newsletter, "confirmed", Some(before)).await;
+    }
+    let issue = sent_issue(&f).await;
+    let claim = f.fanouts.claim(LEASE).await.unwrap().unwrap();
+    assert_eq!(
+        f.fanouts
+            .record_chunk(&claim, 2, LEASE, &events(&issue))
+            .await
+            .unwrap(),
+        ChunkOutcome::More
+    );
+    sqlx::query("UPDATE newsletters SET status = 'unpublished' WHERE id = $1")
+        .bind(f.newsletter.as_uuid())
+        .execute(&f.db.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        f.fanouts
+            .record_chunk(&claim, 2, LEASE, &events(&issue))
+            .await
+            .unwrap(),
+        ChunkOutcome::Withdrawn
+    );
+
+    // The first chunk stays recorded (delivery Discards it); nothing more is.
+    assert_eq!(recorded(&f, issue.id()).await.len(), 2);
+    let after = stored(&f, &issue).await;
+    assert_eq!(after.status(), IssueStatus::Cancelled);
+    assert_eq!(after.cancelled().unwrap().by, None);
+    assert_eq!(after.version(), issue.version().next());
+    assert_eq!(f.fanouts.claim(LEASE).await.unwrap(), None);
+    let actor_kind: String = sqlx::query_scalar(
+        "SELECT actor_kind FROM audit_events \
+         WHERE action = 'issue.cancelled' AND resource_id = $1",
+    )
+    .bind(issue.id().as_uuid().to_string())
+    .fetch_one(&f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(actor_kind, "system");
 }

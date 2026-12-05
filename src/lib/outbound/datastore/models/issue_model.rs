@@ -1,6 +1,6 @@
 use crate::domain::access::values::PostalAddress;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
-use crate::domain::newsletter::entities::issue::Issue;
+use crate::domain::newsletter::entities::issue::{Cancellation, Issue};
 use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
@@ -57,7 +57,17 @@ impl TryFrom<IssueRow> for Issue {
                 by: AccountId::from(row.created_by),
             },
             stamp(row.sent_at, row.sent_by).with_context(context)?,
-            stamp(row.cancelled_at, row.cancelled_by).with_context(context)?,
+            match (row.cancelled_at, row.cancelled_by) {
+                (Some(at), by) => Some(Cancellation {
+                    at,
+                    by: by.map(AccountId::from),
+                }),
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(anyhow!("cancelled_by is set without cancelled_at"))
+                        .with_context(context);
+                }
+            },
             rendition,
             row.postal_address
                 .as_deref()

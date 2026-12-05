@@ -110,7 +110,7 @@ impl IssueDatastore {
             issue.sent().map(|s| s.at),
             issue.sent().map(|s| s.by.as_uuid()),
             issue.cancelled().map(|s| s.at),
-            issue.cancelled().map(|s| s.by.as_uuid()),
+            issue.cancelled().and_then(|c| c.by.map(|by| by.as_uuid())),
             rendition.map(|r| r.html()),
             rendition.map(|r| r.text()),
             version(issue)?,

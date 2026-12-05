@@ -109,6 +109,9 @@ pub struct IssueResponseDto {
     sent_at: Option<DateTime<Utc>>,
     sent_by: Option<String>,
     cancelled_at: Option<DateTime<Utc>>,
+    /// The Account that Cancelled it; `null` on a Cancelled Issue means the Newsletter stopped
+    /// being Published while it was Sending.
+    cancelled_by: Option<String>,
     audience_count: u64,
     /// Name it in an edit or a Send: either is refused if the Issue has changed since.
     version: u64,
@@ -126,7 +129,10 @@ impl From<&Issue> for IssueResponseDto {
             created_by: issue.created().by.as_uuid().to_string(),
             sent_at: issue.sent().map(|s| s.at),
             sent_by: issue.sent().map(|s| s.by.as_uuid().to_string()),
-            cancelled_at: issue.cancelled().map(|s| s.at),
+            cancelled_at: issue.cancelled().map(|c| c.at),
+            cancelled_by: issue
+                .cancelled()
+                .and_then(|c| c.by.map(|by| by.as_uuid().to_string())),
             audience_count: issue.audience_count(),
             version: issue.version().get(),
         }

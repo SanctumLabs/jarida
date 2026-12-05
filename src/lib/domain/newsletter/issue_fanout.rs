@@ -7,7 +7,9 @@ Audience, a chunk at a time. Send starts it (see [IssueServicePort::send]); a wo
 */
 
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
-use crate::domain::newsletter::ports::issue_fanout::{ChunkOutcome, FanoutClaim, IssueFanoutPort};
+use crate::domain::newsletter::ports::issue_fanout::{
+    ChunkOutcome, FanoutClaim, FanoutEvents, IssueFanoutPort,
+};
 use std::time::Duration;
 
 /// The Actor of the Audit Event that marks an Issue Sent once its fan-out ends.
@@ -45,7 +47,7 @@ impl<F: IssueFanoutPort> IssueFanout<F> {
         loop {
             let outcome = self
                 .fanouts
-                .record_chunk(&claim, self.chunk_size, self.lease, &finished(&claim))
+                .record_chunk(&claim, self.chunk_size, self.lease, &events(&claim))
                 .await?;
             if outcome != ChunkOutcome::More {
                 return Ok(Some(outcome));
@@ -54,22 +56,25 @@ impl<F: IssueFanoutPort> IssueFanout<F> {
     }
 }
 
-fn finished(claim: &FanoutClaim) -> AuditEvent {
-    AuditEvent::now(
-        FANOUT_ACTOR,
-        AuditAction::IssueFinishedSending,
-        Resource::issue(&claim.issue_id),
-    )
-    .with_detail("newsletter_id", claim.newsletter_id.as_uuid().to_string())
+fn events(claim: &FanoutClaim) -> FanoutEvents {
+    let event = |action| {
+        AuditEvent::now(FANOUT_ACTOR, action, Resource::issue(&claim.issue_id))
+            .with_detail("newsletter_id", claim.newsletter_id.as_uuid().to_string())
+    };
+    FanoutEvents {
+        finished: event(AuditAction::IssueFinishedSending),
+        withdrawn: event(AuditAction::IssueCancelled)
+            .with_detail("reason", "newsletter_not_published"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{FANOUT_ACTOR, IssueFanout};
-    use crate::domain::audit::{AuditAction, AuditEvent};
+    use crate::domain::audit::AuditAction;
     use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
     use crate::domain::newsletter::ports::issue_fanout::{
-        ChunkOutcome, FanoutClaim, IssueFanoutPort,
+        ChunkOutcome, FanoutClaim, FanoutEvents, IssueFanoutPort,
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -80,7 +85,7 @@ mod tests {
     struct Scripted {
         claim: Option<FanoutClaim>,
         outcomes: Arc<Mutex<VecDeque<ChunkOutcome>>>,
-        events: Arc<Mutex<Vec<AuditEvent>>>,
+        events: Arc<Mutex<Vec<FanoutEvents>>>,
     }
 
     impl IssueFanoutPort for Scripted {
@@ -93,10 +98,10 @@ mod tests {
             _claim: &FanoutClaim,
             chunk_size: u32,
             _lease: Duration,
-            finished: &AuditEvent,
+            events: &FanoutEvents,
         ) -> Result<ChunkOutcome, anyhow::Error> {
             assert_eq!(chunk_size, 2);
-            self.events.lock().unwrap().push(finished.clone());
+            self.events.lock().unwrap().push(events.clone());
             Ok(self.outcomes.lock().unwrap().pop_front().unwrap())
         }
     }
@@ -125,6 +130,7 @@ mod tests {
         for end in [
             ChunkOutcome::Finished,
             ChunkOutcome::Stopped,
+            ChunkOutcome::Withdrawn,
             ChunkOutcome::Lost,
         ] {
             let port = scripted(&[ChunkOutcome::More, ChunkOutcome::More, end]);
@@ -136,7 +142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_finishing_event_names_the_fan_out_and_the_issue() {
+    async fn the_events_name_the_fan_out_and_the_issue() {
         let port = scripted(&[ChunkOutcome::Finished]);
         let claim = port.claim.clone().unwrap();
         IssueFanout::new(port.clone(), 2, Duration::from_secs(60))
@@ -145,15 +151,23 @@ mod tests {
             .unwrap();
 
         let events = port.events.lock().unwrap();
-        assert_eq!(events[0].actor(), &FANOUT_ACTOR);
-        assert_eq!(events[0].action(), AuditAction::IssueFinishedSending);
+        let FanoutEvents {
+            finished,
+            withdrawn,
+        } = &events[0];
+        assert_eq!(finished.action(), AuditAction::IssueFinishedSending);
+        assert_eq!(withdrawn.action(), AuditAction::IssueCancelled);
         assert_eq!(
-            events[0].resource().id(),
-            claim.issue_id.as_uuid().to_string()
+            withdrawn.details().get("reason").map(String::as_str),
+            Some("newsletter_not_published")
         );
-        assert_eq!(
-            events[0].details().get("newsletter_id"),
-            Some(&claim.newsletter_id.as_uuid().to_string())
-        );
+        for event in [finished, withdrawn] {
+            assert_eq!(event.actor(), &FANOUT_ACTOR);
+            assert_eq!(event.resource().id(), claim.issue_id.as_uuid().to_string());
+            assert_eq!(
+                event.details().get("newsletter_id"),
+                Some(&claim.newsletter_id.as_uuid().to_string())
+            );
+        }
     }
 }

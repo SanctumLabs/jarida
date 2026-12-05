@@ -175,7 +175,7 @@ One piece of writing a Newsletter sends to its Subscribers. It has a Subject (1 
 _Avoid_: post, edition, email, campaign, broadcast
 
 **Issue Status**:
-Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
+Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending, by an Account, or by the System when its Newsletter stops being Published; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
 _Avoid_: published, scheduled, archived
 
 **Send**:
