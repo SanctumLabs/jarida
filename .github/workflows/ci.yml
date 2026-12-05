@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
+      - uses: SanctumLabs/ci-workflows/.github/actions/rustsetup@1.4.2
         with:
           components: rustfmt
           cache: "false"
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
+      - uses: SanctumLabs/ci-workflows/.github/actions/rustsetup@1.4.2
         with:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
+      - uses: SanctumLabs/ci-workflows/.github/actions/rustsetup@1.4.2
       # Lib, bin and doc tests. These run in-process and need no database or Docker.
       - run: cargo test --locked --workspace --lib --bins
       - run: cargo test --locked --workspace --doc
@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
+      - uses: SanctumLabs/ci-workflows/.github/actions/rustsetup@1.4.2
       # Each test starts its own Postgres container through testcontainers, using the runner's
       # Docker daemon.
       - run: cargo test --locked --workspace --test integration
@@ -75,7 +75,7 @@ jobs:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-rust
+      - uses: SanctumLabs/ci-workflows/.github/actions/rustsetup@1.4.2
         with:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@v2
