@@ -177,7 +177,11 @@ async fn request_review(app: &TestApp, publisher: &str, legal_name: &str) -> Val
         Method::PATCH,
         "/publisher/profile",
         Some(publisher),
-        Some(json!({"legal_name": legal_name, "description": "Notes on computing"})),
+        Some(json!({
+            "legal_name": legal_name,
+            "description": "Notes on computing",
+            "postal_address": "1 Ngong Road\nNairobi"
+        })),
         200,
     )
     .await;

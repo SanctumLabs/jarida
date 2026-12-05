@@ -1,5 +1,6 @@
 use crate::domain::access::values::{
-    Country, DisplayName, LegalName, Organisation, PublisherDescription, ReviewStatus, Website,
+    Country, DisplayName, LegalName, Organisation, PostalAddress, PublisherDescription,
+    ReviewStatus, Website,
 };
 use crate::domain::shared::ids::AccountId;
 use chrono::{DateTime, Utc};
@@ -19,6 +20,8 @@ pub struct PublisherProfile {
     pub website: Option<Website>,
     pub description: Option<PublisherDescription>,
     pub country: Option<Country>,
+    /// Printed in the footer of every Issue Email. Required for review, and to Send.
+    pub postal_address: Option<PostalAddress>,
     pub review_status: ReviewStatus,
     /// Where to return to on reinstate. Set only while Suspended.
     pub status_before_suspend: Option<ReviewStatus>,
@@ -50,6 +53,7 @@ pub struct ProfileChanges {
     pub website: Change<Website>,
     pub description: Option<PublisherDescription>,
     pub country: Change<Country>,
+    pub postal_address: Option<PostalAddress>,
 }
 
 /// What an update did.
@@ -105,6 +109,7 @@ impl PublisherProfile {
             website: None,
             description: None,
             country: None,
+            postal_address: None,
             review_status: ReviewStatus::NotSubmitted,
             status_before_suspend: None,
             re_review_pending: false,
@@ -139,12 +144,14 @@ impl PublisherProfile {
         let website = apply(&mut self.website, changes.website);
         let description = set(&mut self.description, changes.description);
         let country = apply(&mut self.country, changes.country);
+        let postal_address = set(&mut self.postal_address, changes.postal_address);
         for (changed, name) in [
             (legal_name, "legal_name"),
             (organisation, "organisation"),
             (website, "website"),
             (description, "description"),
             (country, "country"),
+            (postal_address, "postal_address"),
         ] {
             if changed {
                 changed_fields.push(name);
@@ -174,8 +181,8 @@ impl PublisherProfile {
         }
     }
 
-    /// Asks for review. Allowed from not submitted or rejected, once the legal name and
-    /// description are filled in.
+    /// Asks for review. Allowed from not submitted or rejected, once the legal name, description
+    /// and postal address are filled in.
     pub fn request_review(&mut self, now: DateTime<Utc>) -> Result<(), ReviewRefused> {
         if !matches!(
             self.review_status,
@@ -189,6 +196,9 @@ impl PublisherProfile {
         }
         if self.description.is_none() {
             missing.push("description");
+        }
+        if self.postal_address.is_none() {
+            missing.push("postal_address");
         }
         if !missing.is_empty() {
             return Err(ReviewRefused::Missing(missing));
@@ -295,6 +305,7 @@ mod tests {
             ProfileChanges {
                 legal_name: Some(legal("Ada Lovelace")),
                 description: Some(PublisherDescription::new("Maths news").unwrap()),
+                postal_address: Some(PostalAddress::new("1 Ngong Road, Nairobi").unwrap()),
                 ..Default::default()
             },
             now(),
@@ -349,18 +360,51 @@ mod tests {
     }
 
     #[test]
-    fn requesting_review_needs_legal_name_and_description() {
+    fn requesting_review_needs_legal_name_description_and_postal_address() {
         let mut p = profile();
         assert_eq!(
             p.request_review(now()),
-            Err(ReviewRefused::Missing(vec!["legal_name", "description"]))
+            Err(ReviewRefused::Missing(vec![
+                "legal_name",
+                "description",
+                "postal_address"
+            ]))
         );
         p.update(legal_change("Ada Lovelace"), now());
         assert_eq!(
             p.request_review(now()),
-            Err(ReviewRefused::Missing(vec!["description"]))
+            Err(ReviewRefused::Missing(vec![
+                "description",
+                "postal_address"
+            ]))
+        );
+        p.update(
+            ProfileChanges {
+                description: Some(PublisherDescription::new("Maths news").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
+        assert_eq!(
+            p.request_review(now()),
+            Err(ReviewRefused::Missing(vec!["postal_address"]))
         );
         assert_eq!(p.review_status, NotSubmitted);
+    }
+
+    #[test]
+    fn changing_the_postal_address_never_starts_re_review() {
+        let mut p = verified();
+        let update = p.update(
+            ProfileChanges {
+                postal_address: Some(PostalAddress::new("2 Kenyatta Avenue, Nairobi").unwrap()),
+                ..Default::default()
+            },
+            now(),
+        );
+        assert_eq!(update.changed_fields, ["postal_address"]);
+        assert!(!update.re_review);
+        assert_eq!(p.review_status, Verified);
     }
 
     #[test]

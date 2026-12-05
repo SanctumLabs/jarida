@@ -613,6 +613,7 @@ mod tests {
     use crate::domain::access::ports::password_hasher::PasswordHasherPort;
     use crate::domain::access::ports::publisher_service::PublisherServicePort;
     use crate::domain::access::service::AccessService;
+    use crate::domain::access::values::PostalAddress;
     use crate::domain::access::values::{
         AccessToken, AccountStatus, DisplayName, InviteExpiry, InviteToken, IssuedAccessToken,
         LegalName, LoginRateLimit, Password, PasswordHash, PublisherDescription, Reason,
@@ -2066,6 +2067,7 @@ mod tests {
         let mut profile = PublisherProfile::new(account.id(), DisplayName::new("Grace").unwrap());
         profile.legal_name = Some(LegalName::new("Grace Hopper").unwrap());
         profile.description = Some(PublisherDescription::new("Compilers, mostly.").unwrap());
+        profile.postal_address = Some(PostalAddress::new("1 Ngong Road, Nairobi").unwrap());
         profile.review_status = status;
         if status == ReviewStatus::Suspended {
             profile.status_before_suspend = Some(ReviewStatus::Verified);
@@ -2243,13 +2245,15 @@ mod tests {
         let mut profile = f.datastore.profile(&me.account.id());
         profile.legal_name = None;
         profile.description = None;
+        profile.postal_address = None;
         f.datastore.with_profile(&profile);
 
         let result = f.service.request_review(&me).await;
 
         assert_matches!(
             result,
-            Err(RequestReviewError::Missing(fields)) if fields == vec!["legal_name", "description"]
+            Err(RequestReviewError::Missing(fields))
+                if fields == vec!["legal_name", "description", "postal_address"]
         );
         assert_eq!(f.datastore.profile(&me.account.id()), profile);
         assert!(f.datastore.audit().is_empty());

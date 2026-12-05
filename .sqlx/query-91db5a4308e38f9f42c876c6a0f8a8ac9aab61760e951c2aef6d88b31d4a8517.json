@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT account_id, display_name, legal_name, organisation, website, description,\n                country, review_status, status_before_suspend, re_review_pending,\n                review_requested_at, version\n            FROM publisher_profiles WHERE account_id = $1",
+  "query": "SELECT account_id, display_name, legal_name, organisation, website, description,\n                country, review_status, status_before_suspend, re_review_pending,\n                review_requested_at, version, postal_address\n            FROM publisher_profiles WHERE account_id = $1",
   "describe": {
     "columns": [
       {
@@ -134,6 +134,17 @@
             "name": "version"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "postal_address",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publisher_profiles",
+            "name": "postal_address"
+          }
+        }
       }
     ],
     "parameters": {
@@ -153,8 +164,9 @@
       true,
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "068b4e3a20d468d056bbfaad2277d0c8d7c95f7e7867c5b2d40d95c96e770400"
+  "hash": "91db5a4308e38f9f42c876c6a0f8a8ac9aab61760e951c2aef6d88b31d4a8517"
 }

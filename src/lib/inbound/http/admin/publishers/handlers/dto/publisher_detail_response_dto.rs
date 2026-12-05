@@ -16,6 +16,7 @@ pub struct PublisherDetailResponseDto {
     website: Option<String>,
     description: Option<String>,
     country: Option<String>,
+    postal_address: Option<String>,
     review_status: &'static str,
     /// Set while `suspended`: where reinstating returns to.
     status_before_suspend: Option<&'static str>,
@@ -63,6 +64,7 @@ impl From<&PublisherDetail> for PublisherDetailResponseDto {
             website: text(&profile.website),
             description: text(&profile.description),
             country: text(&profile.country),
+            postal_address: text(&profile.postal_address),
             review_status: profile.review_status.as_str(),
             status_before_suspend: profile.status_before_suspend.map(|s| s.as_str()),
             re_review_pending: profile.re_review_pending,

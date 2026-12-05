@@ -12,6 +12,7 @@ pub struct ProfileResponseDto {
     website: Option<String>,
     description: Option<String>,
     country: Option<String>,
+    postal_address: Option<String>,
     /// `not_submitted`, `awaiting_review`, `verified`, `rejected`, `awaiting_re_review` or
     /// `suspended`.
     review_status: &'static str,
@@ -31,6 +32,7 @@ impl From<&PublisherProfile> for ProfileResponseDto {
             website: text(&profile.website),
             description: text(&profile.description),
             country: text(&profile.country),
+            postal_address: text(&profile.postal_address),
             review_status: profile.review_status.as_str(),
             review_requested_at: profile.review_requested_at,
         }

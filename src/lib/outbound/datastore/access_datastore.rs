@@ -332,8 +332,8 @@ impl AccessDatastore {
             r#"INSERT INTO publisher_profiles
                 (account_id, display_name, legal_name, organisation, website, description,
                  country, review_status, status_before_suspend, re_review_pending,
-                 review_requested_at, version)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+                 review_requested_at, version, postal_address)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"#,
             id,
             profile.display_name.as_ref(),
             profile.legal_name.as_ref().map(AsRef::as_ref),
@@ -346,6 +346,7 @@ impl AccessDatastore {
             profile.re_review_pending,
             profile.review_requested_at,
             stored_version(profile.version)?,
+            profile.postal_address.as_ref().map(AsRef::as_ref),
         )
         .execute(&mut **tx)
         .await
@@ -369,7 +370,7 @@ impl AccessDatastore {
                 display_name = $2, legal_name = $3, organisation = $4, website = $5,
                 description = $6, country = $7, review_status = $8, status_before_suspend = $9,
                 re_review_pending = $10, review_requested_at = $11, version = $12,
-                updated_at = now()
+                postal_address = $13, updated_at = now()
             WHERE account_id = $1"#,
             id,
             profile.display_name.as_ref(),
@@ -383,6 +384,7 @@ impl AccessDatastore {
             profile.re_review_pending,
             profile.review_requested_at,
             stored_version(profile.version)?,
+            profile.postal_address.as_ref().map(AsRef::as_ref),
         )
         .execute(&mut **tx)
         .await
@@ -1635,7 +1637,7 @@ impl AccessDatastorePort for AccessDatastore {
             ProfileRow,
             r#"SELECT account_id, display_name, legal_name, organisation, website, description,
                 country, review_status, status_before_suspend, re_review_pending,
-                review_requested_at, version
+                review_requested_at, version, postal_address
             FROM publisher_profiles WHERE account_id = $1"#,
             id.as_uuid(),
         )
@@ -1659,7 +1661,7 @@ impl AccessDatastorePort for AccessDatastore {
             r#"SELECT a.email, a.created_at,
                 p.account_id, p.display_name, p.legal_name, p.organisation, p.website,
                 p.description, p.country, p.review_status, p.status_before_suspend,
-                p.re_review_pending, p.review_requested_at, p.version
+                p.re_review_pending, p.review_requested_at, p.version, p.postal_address
             FROM publisher_profiles p
             JOIN accounts a ON a.id = p.account_id
             WHERE p.account_id = $1 AND a.role = 'publisher' AND a.status <> 'removed'"#,
@@ -1687,6 +1689,7 @@ impl AccessDatastorePort for AccessDatastore {
             re_review_pending: row.re_review_pending,
             review_requested_at: row.review_requested_at,
             version: row.version,
+            postal_address: row.postal_address,
         })?;
 
         let newsletters = sqlx::query!(
@@ -1741,7 +1744,7 @@ impl AccessDatastorePort for AccessDatastore {
             ProfileRow,
             r#"SELECT p.account_id, p.display_name, p.legal_name, p.organisation, p.website,
                 p.description, p.country, p.review_status, p.status_before_suspend,
-                p.re_review_pending, p.review_requested_at, p.version
+                p.re_review_pending, p.review_requested_at, p.version, p.postal_address
             FROM publisher_profiles p
             JOIN accounts a ON a.id = p.account_id
             WHERE a.role = 'publisher'
