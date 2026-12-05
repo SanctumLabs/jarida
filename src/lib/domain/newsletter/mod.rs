@@ -1,5 +1,7 @@
 pub mod delivery_handler;
 pub mod entities;
+pub mod issue_delivery;
+pub mod issue_fanout;
 pub mod issue_service;
 pub mod newsletter_service;
 pub mod outbox;

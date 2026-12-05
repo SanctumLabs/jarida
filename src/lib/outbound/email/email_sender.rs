@@ -2,6 +2,7 @@ use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
+use crate::domain::newsletter::ports::issue_mailer::{IssueEmail, IssueMailerPort};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::enums::SendError;
@@ -15,7 +16,7 @@ use crate::outbound::email::resend_email_sender::ResendEmailSender;
 #[derive(Debug, Clone)]
 pub enum EmailSender {
     Log(LogEmailSender),
-    Resend(ResendEmailSender),
+    Resend(Box<ResendEmailSender>),
 }
 
 impl ConfirmationMailerPort for EmailSender {
@@ -33,12 +34,27 @@ impl ConfirmationMailerPort for EmailSender {
                 )
                 .await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 ConfirmationMailerPort::send_confirmation_request(
                     sender, key, subscriber, newsletter, token,
                 )
                 .await
             }
+        }
+    }
+}
+
+impl IssueMailerPort for EmailSender {
+    async fn send_issue(
+        &self,
+        key: &OutboxMessageId,
+        subscriber: &Subscriber,
+        email: IssueEmail<'_>,
+    ) -> Result<(), SendError> {
+        match self {
+            EmailSender::Log(sender) => sender.send_issue(key, subscriber, email).await,
+            EmailSender::Resend(sender) => sender.send_issue(key, subscriber, email).await,
         }
     }
 }
@@ -54,7 +70,8 @@ impl AccessMailerPort for EmailSender {
             EmailSender::Log(sender) => {
                 AccessMailerPort::send_invite(sender, key, email, token).await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_invite(sender, key, email, token).await
             }
         }
@@ -69,7 +86,8 @@ impl AccessMailerPort for EmailSender {
             EmailSender::Log(sender) => {
                 AccessMailerPort::send_verification(sender, key, email, token).await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_verification(sender, key, email, token).await
             }
         }
@@ -84,7 +102,8 @@ impl AccessMailerPort for EmailSender {
             EmailSender::Log(sender) => {
                 AccessMailerPort::send_already_registered(sender, key, email).await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_already_registered(sender, key, email).await
             }
         }
@@ -97,7 +116,8 @@ impl AccessMailerPort for EmailSender {
     ) -> Result<(), SendError> {
         match self {
             EmailSender::Log(sender) => AccessMailerPort::send_verified(sender, key, email).await,
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_verified(sender, key, email).await
             }
         }
@@ -113,7 +133,8 @@ impl AccessMailerPort for EmailSender {
             EmailSender::Log(sender) => {
                 AccessMailerPort::send_rejected(sender, key, email, reason).await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_rejected(sender, key, email, reason).await
             }
         }
@@ -129,7 +150,8 @@ impl AccessMailerPort for EmailSender {
             EmailSender::Log(sender) => {
                 AccessMailerPort::send_suspended(sender, key, email, reason).await
             }
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_suspended(sender, key, email, reason).await
             }
         }
@@ -142,7 +164,8 @@ impl AccessMailerPort for EmailSender {
     ) -> Result<(), SendError> {
         match self {
             EmailSender::Log(sender) => AccessMailerPort::send_reinstated(sender, key, email).await,
-            EmailSender::Resend(sender) => {
+            EmailSender::Resend(boxed) => {
+                let sender: &ResendEmailSender = boxed;
                 AccessMailerPort::send_reinstated(sender, key, email).await
             }
         }

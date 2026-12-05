@@ -114,6 +114,16 @@ newsletters:
 # local.yaml and docker.yaml carry development keys, and every other environment sets
 # APP_OUTBOX__TOKEN_KEY (at least 32 bytes), or startup fails. Rotating it invalidates every
 # invite and verification link already sent.
+issues:
+  # Printed in the footer of Issue Emails from staff-owned Newsletters. Required to Send them.
+  # platform_postal_address: "Jarida, PO Box 1, Nairobi, Kenya"
+  # Whether this instance runs the fan-out worker that records an Issue Email per Subscriber.
+  fanout_enabled: true
+  # Issue Emails recorded per fan-out transaction.
+  fanout_chunk_size: 1000
+  fanout_poll_interval_milliseconds: 1000
+  # How long a claim on an Issue lasts without progress before another worker may take it.
+  fanout_lease_seconds: 60
 outbox:
   # Whether this instance runs the relay. If it is off on every instance, emails queue unsent.
   relay_enabled: true

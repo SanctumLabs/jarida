@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE issue_fanouts\n            SET cursor_id = coalesce($2, cursor_id),\n                audience_count = audience_count + $3,\n                locked_until = now() + make_interval(secs => $4::float8)\n            WHERE issue_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7fba297b08595c8390ff43aa55b7b1fbf58e477a5247420bfc133be3c3e1d9bf"
+}

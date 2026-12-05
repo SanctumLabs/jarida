@@ -11,10 +11,12 @@ pub enum OutboxKind {
     PublisherRejected,
     PublisherSuspended,
     PublisherReinstated,
+    /// One Subscriber's copy of a Sent Issue.
+    NewsletterIssue,
 }
 
 impl OutboxKind {
-    pub const ALL: [OutboxKind; 8] = [
+    pub const ALL: [OutboxKind; 9] = [
         OutboxKind::ConfirmationRequest,
         OutboxKind::AdminInvite,
         OutboxKind::PublisherVerification,
@@ -23,6 +25,7 @@ impl OutboxKind {
         OutboxKind::PublisherRejected,
         OutboxKind::PublisherSuspended,
         OutboxKind::PublisherReinstated,
+        OutboxKind::NewsletterIssue,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -35,6 +38,7 @@ impl OutboxKind {
             OutboxKind::PublisherRejected => "publisher_rejected",
             OutboxKind::PublisherSuspended => "publisher_suspended",
             OutboxKind::PublisherReinstated => "publisher_reinstated",
+            OutboxKind::NewsletterIssue => "newsletter_issue",
         }
     }
 
@@ -42,9 +46,13 @@ impl OutboxKind {
         Self::ALL.into_iter().find(|kind| kind.as_str() == s)
     }
 
-    /// Lower is sooner. Every kind is transactional (0); 10 is reserved for bulk Issues.
+    /// Lower is sooner: transactional email (0) overtakes Issue Emails (10), so a large Send
+    /// never holds up a Confirmation Request or an Invite.
     pub fn priority(&self) -> i16 {
-        0
+        match self {
+            OutboxKind::NewsletterIssue => 10,
+            _ => 0,
+        }
     }
 }
 
@@ -57,7 +65,7 @@ mod tests {
         for kind in OutboxKind::ALL {
             assert_eq!(OutboxKind::parse(kind.as_str()), Some(kind));
         }
-        assert_eq!(OutboxKind::parse("newsletter_issue"), None);
+        assert_eq!(OutboxKind::parse("newsletter"), None);
     }
 
     #[test]
@@ -73,15 +81,21 @@ mod tests {
                 "publisher_verified",
                 "publisher_rejected",
                 "publisher_suspended",
-                "publisher_reinstated"
+                "publisher_reinstated",
+                "newsletter_issue"
             ]
         );
     }
 
     #[test]
-    fn every_kind_is_transactional_priority() {
+    fn issue_emails_yield_to_every_transactional_kind() {
         for kind in OutboxKind::ALL {
-            assert_eq!(kind.priority(), 0);
+            let expected = if kind == OutboxKind::NewsletterIssue {
+                10
+            } else {
+                0
+            };
+            assert_eq!(kind.priority(), expected, "{kind:?}");
         }
     }
 }

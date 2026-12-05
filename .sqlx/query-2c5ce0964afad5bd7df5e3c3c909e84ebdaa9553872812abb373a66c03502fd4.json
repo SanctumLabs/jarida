@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO outbox_messages\n                (id, kind, payload, payload_version, subject_id, priority, dedupe_key)\n            SELECT u.id, $1, u.payload::jsonb, u.version, u.subject_id, $2, u.dedupe_key\n            FROM UNNEST($3::uuid[], $4::text[], $5::int2[], $6::uuid[], $7::text[])\n                AS u(id, payload, version, subject_id, dedupe_key)\n            ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int2",
+        "UuidArray",
+        "TextArray",
+        "Int2Array",
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c5ce0964afad5bd7df5e3c3c909e84ebdaa9553872812abb373a66c03502fd4"
+}

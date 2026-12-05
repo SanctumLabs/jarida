@@ -1235,3 +1235,120 @@ async fn publishers_write_draft_issues_in_their_own_newsletters() {
         .expect("Failed to run the detection query.");
     assert!(unmatched.is_empty(), "unmatched changes: {unmatched:?}");
 }
+
+/// GETs Issue `id` of `newsletter` until its status leaves `sending`, and returns it.
+async fn settled_issue(app: &TestApp, publisher: &str, newsletter: &str, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let issue = data(
+            app,
+            Method::GET,
+            &format!("/publisher/newsletters/{newsletter}/issues/{id}"),
+            Some(publisher),
+            None,
+            200,
+        )
+        .await;
+        if issue["status"] != "sending" {
+            return issue;
+        }
+        assert!(Instant::now() < deadline, "the issue is still sending");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_owner_sends_an_issue_to_its_confirmed_subscribers() {
+    let app = spawn_app().await;
+    let Staff { admin, .. } = staff(&app).await;
+    let (ada, _) = verified_publisher(&app, &admin, PUBLISHER_EMAIL, "Ada").await;
+    let newsletter = create(&app, "/publisher", &ada, "Engine Notes").await;
+    let issues = format!("/publisher/newsletters/{newsletter}/issues");
+    let draft = data(
+        &app,
+        Method::POST,
+        &issues,
+        Some(&ada),
+        Some(json!({"subject": "Issue #1", "body": "# Hello\n\nIt *works*."})),
+        201,
+    )
+    .await;
+    let id = draft["id"].as_str().expect("no data.id").to_string();
+    let send_issue = |token: String, version: Value| {
+        let app = &app;
+        let uri = format!("{issues}/{id}/send");
+        async move {
+            status(
+                app,
+                Method::POST,
+                &uri,
+                Some(&token),
+                Some(json!({ "version": version })),
+            )
+            .await
+        }
+    };
+
+    // Not before the Newsletter is Published.
+    assert_eq!(send_issue(ada.clone(), draft["version"].clone()).await, 409);
+    assert_eq!(
+        publisher_action(&app, &ada, &newsletter, "publish").await,
+        200
+    );
+    subscribe_and_confirm(&app, &newsletter).await;
+
+    // Staff may write and Cancel, but not Send.
+    assert_eq!(
+        status(
+            &app,
+            Method::POST,
+            &format!("/admin/newsletters/{newsletter}/issues/{id}/send"),
+            Some(&admin),
+            Some(json!({"version": draft["version"]})),
+        )
+        .await,
+        403
+    );
+    // A version the Issue has moved on from is refused.
+    assert_eq!(send_issue(ada.clone(), json!(7)).await, 409);
+
+    let sending = data(
+        &app,
+        Method::POST,
+        &format!("{issues}/{id}/send"),
+        Some(&ada),
+        Some(json!({"version": draft["version"]})),
+        202,
+    )
+    .await;
+    assert_eq!(sending["status"], "sending");
+    assert_eq!(
+        send_issue(ada.clone(), sending["version"].clone()).await,
+        409
+    );
+
+    let email = app
+        .wait_for_emails(SUBSCRIBER_EMAIL, "Issue #1", 1)
+        .await
+        .pop()
+        .unwrap();
+    assert!(email.starts_with("Hello"), "{email}");
+    assert!(email.contains("1 Ngong Road\nNairobi"), "{email}");
+    assert!(email.contains("Unsubscribe: "), "{email}");
+
+    let sent = settled_issue(&app, &ada, &newsletter, &id).await;
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["audience_count"], 1);
+    // A Sent Issue is past Cancelling.
+    assert_eq!(
+        status(
+            &app,
+            Method::POST,
+            &format!("/admin/newsletters/{newsletter}/issues/{id}/cancel"),
+            Some(&admin),
+            None,
+        )
+        .await,
+        409
+    );
+}

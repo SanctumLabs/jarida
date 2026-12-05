@@ -4,6 +4,7 @@ use crate::app::config::cors_settings::CorsSettings;
 use crate::app::config::database_settings::DatabaseSettings;
 use crate::app::config::email_settings::EmailSettings;
 use crate::app::config::environment::Environment;
+use crate::app::config::issue_settings::IssueSettings;
 use crate::app::config::newsletter_settings::NewsletterSettings;
 use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::password_hashing_settings::PasswordHashingSettings;
@@ -28,6 +29,7 @@ pub struct Settings {
     pub database: DatabaseSettings,
     pub cors: CorsSettings,
     pub email: EmailSettings,
+    pub issues: IssueSettings,
     pub newsletters: NewsletterSettings,
     pub outbox: OutboxSettings,
     pub publishers: PublisherSettings,

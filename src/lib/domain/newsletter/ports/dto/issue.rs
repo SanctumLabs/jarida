@@ -1,6 +1,7 @@
 use crate::domain::newsletter::values::issue_body::IssueBody;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_subject::IssueSubject;
+use crate::domain::newsletter::values::rendition::RenditionTooLarge;
 use thiserror::Error;
 
 /// What writing a new Issue needs.
@@ -46,6 +47,65 @@ pub enum EditIssueError {
     /// written; the caller reads it again and decides.
     #[error("the issue was changed since version {expected}; it is now version {current}")]
     Stale { expected: u64, current: u64 },
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum SendIssueError {
+    /// No such Newsletter, or no such Issue in it.
+    #[error("no such issue")]
+    NotFound,
+
+    /// The caller's Review Status does not allow Publishing, so it does not allow Sending.
+    #[error("your publisher profile does not allow sending")]
+    Forbidden,
+
+    /// Only the Newsletter's owning Account may Send its Issues; staff may write and Cancel.
+    #[error("only the newsletter's owner may send its issues")]
+    NotOwner,
+
+    #[error("the newsletter is deleted")]
+    NewsletterDeleted,
+
+    #[error("the newsletter must be published to send an issue")]
+    NewsletterNotPublished,
+
+    #[error("the issue is {0}; only a draft can be sent")]
+    NotDraft(IssueStatus),
+
+    /// The Issue was changed after the caller read the version they named.
+    #[error("the issue was changed since version {expected}; it is now version {current}")]
+    Stale { expected: u64, current: u64 },
+
+    /// Every Issue Email prints a Postal Address, and there is none to print.
+    #[error("{0}")]
+    MissingPostalAddress(&'static str),
+
+    /// The rendered HTML is over the size mailbox providers clip.
+    #[error(transparent)]
+    TooLarge(#[from] RenditionTooLarge),
+
+    #[error(transparent)]
+    Unknown(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum CancelIssueError {
+    /// No such Newsletter, or no such Issue in it.
+    #[error("no such issue")]
+    NotFound,
+
+    #[error("your publisher profile does not allow changes")]
+    Forbidden,
+
+    #[error("the newsletter is deleted")]
+    NewsletterDeleted,
+
+    /// Only an Issue that is Sending can be Cancelled.
+    #[error("the issue is {0}; only a sending issue can be cancelled")]
+    NotSending(IssueStatus),
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),

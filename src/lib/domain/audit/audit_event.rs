@@ -46,6 +46,9 @@ pub enum AuditAction {
     IssueCreated,
     IssueUpdated,
     IssueDeleted,
+    IssueSent,
+    IssueCancelled,
+    IssueFinishedSending,
 }
 
 impl AuditAction {
@@ -87,6 +90,9 @@ impl AuditAction {
             AuditAction::IssueCreated => "issue.created",
             AuditAction::IssueUpdated => "issue.updated",
             AuditAction::IssueDeleted => "issue.deleted",
+            AuditAction::IssueSent => "issue.sent",
+            AuditAction::IssueCancelled => "issue.cancelled",
+            AuditAction::IssueFinishedSending => "issue.finished_sending",
         }
     }
 }
@@ -275,6 +281,9 @@ mod tests {
             (AuditAction::IssueCreated, "issue.created"),
             (AuditAction::IssueUpdated, "issue.updated"),
             (AuditAction::IssueDeleted, "issue.deleted"),
+            (AuditAction::IssueSent, "issue.sent"),
+            (AuditAction::IssueCancelled, "issue.cancelled"),
+            (AuditAction::IssueFinishedSending, "issue.finished_sending"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);

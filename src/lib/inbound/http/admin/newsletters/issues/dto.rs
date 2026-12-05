@@ -65,6 +65,19 @@ impl UpdateIssueRequestDto {
     }
 }
 
+/// A Send: `{"version": n}`, the version the client read. The Send is refused with a `409` if the
+/// Issue has changed since, so what goes out is what the sender last saw.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SendIssueRequestDto {
+    version: u64,
+}
+
+impl SendIssueRequestDto {
+    pub fn try_into_domain(&self) -> Result<IssueVersion, ParseIssueHttpRequestError> {
+        Ok(IssueVersion::new(self.version)?)
+    }
+}
+
 /// The query of a list: `?page=&per_page=`, both optional.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ListIssuesRequestDto {
@@ -97,7 +110,7 @@ pub struct IssueResponseDto {
     sent_by: Option<String>,
     cancelled_at: Option<DateTime<Utc>>,
     audience_count: u64,
-    /// Name it in an edit: the edit is refused if the Issue has changed since.
+    /// Name it in an edit or a Send: either is refused if the Issue has changed since.
     version: u64,
 }
 

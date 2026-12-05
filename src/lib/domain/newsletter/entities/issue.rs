@@ -7,6 +7,7 @@ or Cancelled if stopped first. Sent and Cancelled are final. Who may do each of 
 by the service, not here.
 */
 
+use crate::domain::access::values::PostalAddress;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
@@ -30,6 +31,9 @@ pub struct Issue {
     cancelled: Option<Stamp>,
     /// Set from Sending on.
     rendition: Option<Rendition>,
+    /// The Postal Address printed in every Issue Email's footer, frozen at Send. Set from
+    /// Sending on.
+    postal_address: Option<PostalAddress>,
     /// How many Issue Emails have been recorded for it so far.
     audience_count: u64,
     /// Moves to the next version with every change below that changes anything.
@@ -66,6 +70,7 @@ impl Issue {
             sent: None,
             cancelled: None,
             rendition: None,
+            postal_address: None,
             audience_count: 0,
             version: IssueVersion::FIRST,
         }
@@ -83,6 +88,7 @@ impl Issue {
         sent: Option<Stamp>,
         cancelled: Option<Stamp>,
         rendition: Option<Rendition>,
+        postal_address: Option<PostalAddress>,
         audience_count: u64,
         version: IssueVersion,
     ) -> Self {
@@ -96,6 +102,7 @@ impl Issue {
             sent,
             cancelled,
             rendition,
+            postal_address,
             audience_count,
             version,
         }
@@ -128,16 +135,18 @@ impl Issue {
         self.require(IssueStatus::Draft)
     }
 
-    /// Send: a Draft becomes Sending, with its Rendition frozen and the moment that decides its
-    /// Audience.
+    /// Send: a Draft becomes Sending, with its Rendition and footer Postal Address frozen, and
+    /// the moment that decides its Audience.
     pub fn begin_sending(
         &mut self,
         rendition: Rendition,
+        postal_address: PostalAddress,
         sent: Stamp,
     ) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Draft)?;
         self.status = IssueStatus::Sending;
         self.rendition = Some(rendition);
+        self.postal_address = Some(postal_address);
         self.sent = Some(sent);
         self.version = self.version.next();
         Ok(())
@@ -204,6 +213,10 @@ impl Issue {
         self.rendition.as_ref()
     }
 
+    pub fn postal_address(&self) -> Option<&PostalAddress> {
+        self.postal_address.as_ref()
+    }
+
     pub fn version(&self) -> IssueVersion {
         self.version
     }
@@ -240,6 +253,10 @@ mod tests {
         IssueBody::new(raw).unwrap()
     }
 
+    fn address() -> crate::domain::access::values::PostalAddress {
+        crate::domain::access::values::PostalAddress::new("1 Main Street\nNairobi").unwrap()
+    }
+
     fn rendition() -> Rendition {
         Rendition::new("<p>Hi</p>".into(), "Hi".into()).unwrap()
     }
@@ -251,7 +268,9 @@ mod tests {
     fn in_status(status: IssueStatus) -> Issue {
         let mut issue = draft();
         if status != Draft {
-            issue.begin_sending(rendition(), stamp(1)).unwrap();
+            issue
+                .begin_sending(rendition(), address(), stamp(1))
+                .unwrap();
         }
         match status {
             Sent => issue.finish_sending().unwrap(),
@@ -299,7 +318,7 @@ mod tests {
     fn send_freezes_the_rendition_and_stamps_the_moment() {
         let mut issue = draft();
         let sent = stamp(1);
-        issue.begin_sending(rendition(), sent).unwrap();
+        issue.begin_sending(rendition(), address(), sent).unwrap();
         assert_eq!(issue.status(), Sending);
         assert_eq!(issue.sent(), Some(&sent));
         assert_eq!(issue.rendition(), Some(&rendition()));
@@ -310,7 +329,7 @@ mod tests {
         for status in [Sending, Sent, Cancelled] {
             let mut issue = in_status(status);
             assert_eq!(
-                issue.begin_sending(rendition(), stamp(3)),
+                issue.begin_sending(rendition(), address(), stamp(3)),
                 Err(WrongIssueStatus(status))
             );
         }
