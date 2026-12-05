@@ -70,3 +70,7 @@ watch.all: ## Watches the project, e.g. make watch.all
 lint: ## Runs lints on the project, e.g. make lint
 	@echo "Running linter with clippy"
 	cargo clippy
+
+.PHONY: clippy
+clippy: ## Runs clippy, e.g. make clippy
+	cargo clippy --locked --workspace --all-targets -- -D warnings
