@@ -5,17 +5,18 @@ use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
-use crate::domain::outbox::values::{OutboxMessageId, SendError};
+use crate::domain::outbox::values::enums::SendError;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
-use crate::outbound::datastore::tokens::digest;
 use crate::outbound::email::{
     ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_SUBJECT, REJECTED_SUBJECT,
     SUSPENDED_SUBJECT, VERIFICATION_SUBJECT, VERIFIED_SUBJECT, confirmation_link,
     confirmation_subject, escape_html, invite_link, verification_link,
 };
+use crate::outbound::tokens::token_utils::digest;
 use serde::Serialize;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -433,7 +434,7 @@ mod tests {
     use crate::domain::newsletter::values::email::EmailAddress;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
-    use crate::domain::outbox::values::OutboxMessageId;
+    use crate::domain::outbox::values::ids::OutboxMessageId;
     use crate::infra::clients::http::auth::Auth;
     use crate::infra::clients::http::breaker::CircuitBreakerPolicy;
     use crate::infra::clients::http::http_client::{HttpClient, HttpClientBuilder};
@@ -721,7 +722,8 @@ mod tests {
     mod mailer {
         use super::*;
         use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
-        use crate::domain::outbox::values::{OutboxMessageId, SendError};
+        use crate::domain::outbox::values::enums::SendError;
+        use crate::domain::outbox::values::ids::OutboxMessageId;
         use crate::infra::clients::http::error::HttpError;
 
         fn one_attempt(server: &MockServer) -> ResendEmailSender {

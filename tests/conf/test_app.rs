@@ -77,11 +77,11 @@ impl TestApp {
         self.configuration.clone()
     }
 
-    /// The MinIO the application stores images in.
+    /// The Ministack the application stores images in.
     ///
     /// # Panics
     ///
-    /// When the app was made with `spawn_app`, which starts no MinIO.
+    /// When the app was made with `spawn_app`, which starts no Ministack.
     pub fn storage(&self) -> TestStorage {
         self.storage
             .clone()
@@ -265,14 +265,14 @@ fn token_in(text: &str) -> String {
     token
 }
 
-/// An application with its own Postgres, and no MinIO: image storage is configured but never
-/// reached. Starting MinIO costs seconds, so only tests that upload images use
+/// An application with its own Postgres, and no Ministack: image storage is configured but never
+/// reached. Starting Ministack costs seconds, so only tests that upload images use
 /// `spawn_app_with_storage`.
 pub async fn spawn_app() -> TestApp {
     spawn(false).await
 }
 
-/// `spawn_app`, plus a MinIO the application's `storage` settings point at. Its bucket is
+/// `spawn_app`, plus a Ministack the application's `storage` settings point at. Its bucket is
 /// publicly readable, and `cdn_base_url` is the bucket's URL, so a public image URL can be
 /// fetched.
 pub async fn spawn_app_with_storage() -> TestApp {
@@ -356,7 +356,7 @@ async fn spawn(with_storage: bool) -> TestApp {
     }
 }
 
-/// A MinIO whose bucket anyone can read objects from, like a CDN in front of it.
+/// A Ministack whose bucket anyone can read objects from, like a CDN in front of it.
 async fn spawn_public_storage() -> TestStorage {
     let storage = spawn_storage().await;
     let policy = serde_json::json!({

@@ -6,7 +6,8 @@ use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
-use crate::domain::outbox::values::{EncodedPayload, OutboxKind};
+use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 const VERSION: i16 = 1;
 

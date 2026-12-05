@@ -8,7 +8,7 @@ use crate::domain::newsletter::values::image_content_type::ImageContentType;
 use crate::domain::newsletter::values::image_kind::ImageKind;
 use crate::domain::newsletter::values::image_size::ImageSize;
 use crate::domain::newsletter::values::object_key::ObjectKey;
-use crate::infra::clients::object_storage::client::ObjectStorage;
+use crate::infra::storage::client::ObjectStorage;
 use anyhow::Context;
 use chrono::{TimeDelta, Utc};
 
@@ -115,10 +115,8 @@ mod tests {
     use crate::domain::newsletter::values::image_kind::ImageKind;
     use crate::domain::newsletter::values::image_size::ImageSize;
     use crate::domain::newsletter::values::object_key::ObjectKey;
-    use crate::infra::clients::object_storage::client::{
-        ObjectMeta, ObjectStorage, PresignedRequest,
-    };
-    use crate::infra::clients::object_storage::error::ObjectStorageError;
+    use crate::infra::storage::client::{ObjectMeta, ObjectStorage, PresignedRequest};
+    use crate::infra::storage::error::ObjectStorageError;
     use chrono::TimeDelta;
     use std::time::Duration;
 

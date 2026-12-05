@@ -30,7 +30,7 @@ use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::removal_reason::RemovalReason;
 use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
 use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
-use crate::domain::outbox::values::OutboxMessage;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use anyhow::anyhow;
 use chrono::Utc;
 
@@ -539,7 +539,8 @@ mod tests {
     use crate::domain::newsletter::values::subscriber_name::SubscriberName;
     use crate::domain::newsletter::values::subscription_status::SubscriptionStatus;
     use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
-    use crate::domain::outbox::values::{OutboxMessage, OutboxPayload};
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
+    use crate::domain::outbox::values::outbox_payload::OutboxPayload;
     use crate::domain::shared::ids::AccountId;
     use anyhow::anyhow;
     use chrono::{DateTime, TimeDelta, Utc};

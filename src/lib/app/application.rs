@@ -22,8 +22,8 @@ use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpI
 use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
-use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::storage::s3::{S3Config, S3ObjectStorage};
 use crate::outbound::datastore::access_datastore::AccessDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::outbox_datastore::OutboxDatastore;

@@ -50,5 +50,5 @@ cors:
 # APP_STORAGE__CDN_BASE_URL; never commit them. Startup fails when any is missing.
 # Set `endpoint` and `force_path_style: true` only for a non-AWS S3-compatible store.
 storage:
-  region: "us-east-1"
+  region: "eu-west-1"
   bucket: "jarida-media"

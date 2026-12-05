@@ -1,7 +1,8 @@
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
-use crate::domain::outbox::values::{OutboxMessageId, SendError};
+use crate::domain::outbox::values::enums::SendError;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 
 /// `ConfirmationMailerPort` hands Confirmation Requests to the email service on behalf of the
 /// outbox.

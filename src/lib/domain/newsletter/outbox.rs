@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 use crate::domain::newsletter::entities::id::SubscriptionId;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
-use crate::domain::outbox::values::{OutboxKind, OutboxPayload};
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
+use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 
 /// A message the newsletter context owes. The subject of each is the row it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]

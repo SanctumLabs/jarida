@@ -24,6 +24,11 @@ db.prepare: ## Prepares the SQLX query cache.
 	@echo "Preparing database query cache..."
 	cargo sqlx prepare
 
+.PHONY: db.drop
+db.drop: tools.check.slqxcli confirm ## Drops the database to a clean slate. DATABASE_URL is optional and defaulted e.g. make db.drop DATABASE_URL=<DATABASE_URL>
+	@echo "Dropping database to a clean slate..."
+	sqlx database drop -D $(DATABASE_URL)
+
 .PHONY: db.migrate.add
 db.migrate.add: tools.check.slqxcli ## Adds a new migration. e.g make db.migrate.add MIGRATION_NAME=create_subscriptions
 	@echo "Creating migration $(MIGRATION_NAME)"
