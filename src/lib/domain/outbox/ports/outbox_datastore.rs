@@ -3,9 +3,10 @@ use std::future::Future;
 use chrono::TimeDelta;
 use uuid::Uuid;
 
-use crate::domain::outbox::values::{
-    ClaimId, ClaimedMessage, Completion, OutboxKind, OutboxMessageId,
-};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::Completion;
+use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
 /// Why a completion was not stored.
 #[derive(Debug, thiserror::Error)]

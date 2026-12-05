@@ -1,5 +1,6 @@
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
-use crate::domain::outbox::values::{OutboxMessageId, SendError};
+use crate::domain::outbox::values::enums::SendError;
+use crate::domain::outbox::values::ids::OutboxMessageId;
 use crate::domain::shared::values::email::EmailAddress;
 
 /// `AccessMailerPort` hands the access context's emails to the email service on behalf of the

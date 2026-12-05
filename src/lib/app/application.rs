@@ -24,8 +24,8 @@ use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpI
 use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
-use crate::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::storage::s3::{S3Config, S3ObjectStorage};
 use crate::outbound::datastore::access_datastore::AccessDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::outbox_datastore::OutboxDatastore;
@@ -737,7 +737,7 @@ mod tests {
     async fn the_real_handlers_own_every_kind_exactly_once() {
         use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
         use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
-        use crate::domain::outbox::values::OutboxKind;
+        use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
         let configuration = get_configuration().expect("the committed configuration loads");
         let postgres = PostgresClient::new(&configuration.database).unwrap();

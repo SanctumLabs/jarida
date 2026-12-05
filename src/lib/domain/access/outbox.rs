@@ -3,7 +3,8 @@
 use uuid::Uuid;
 
 use crate::domain::access::values::Reason;
-use crate::domain::outbox::values::{OutboxKind, OutboxPayload};
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
+use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 use crate::domain::shared::ids::AccountId;
 
 /// A message the access context owes. The subject of each is the Account it is about; the email

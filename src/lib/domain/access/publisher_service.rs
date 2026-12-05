@@ -27,7 +27,7 @@ use crate::domain::access::values::{
 use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
-use crate::domain::outbox::values::OutboxMessage;
+use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use chrono::{DateTime, Utc};
@@ -625,7 +625,8 @@ mod tests {
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
     use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
     use crate::domain::outbox::ports::message_tokens::{DerivedToken, MessageTokensPort};
-    use crate::domain::outbox::values::{OutboxMessage, OutboxMessageId};
+    use crate::domain::outbox::values::ids::OutboxMessageId;
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};

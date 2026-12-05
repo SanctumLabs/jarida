@@ -5,7 +5,8 @@ use uuid::Uuid;
 use crate::domain::access::outbox::AccessOutbox;
 use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
 use crate::domain::access::values::Reason;
-use crate::domain::outbox::values::{EncodedPayload, OutboxKind};
+use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::domain::shared::ids::AccountId;
 
 const VERSION: i16 = 1;
@@ -120,7 +121,7 @@ fn parse_account_id(raw: &str, name: &str) -> Result<AccountId, anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::outbox::values::OutboxPayload;
+    use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 
     fn every_variant() -> Vec<AccessOutbox> {
         let id = AccountId::new();

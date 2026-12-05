@@ -11,7 +11,10 @@ use crate::domain::access::values::{AccountStatus, InviteToken, Role, Verificati
 use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
-use crate::domain::outbox::values::{ClaimedMessage, DeliveryResult, OutboxKind, OutboxPayload};
+use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+use crate::domain::outbox::values::enums::DeliveryResult;
+use crate::domain::outbox::values::outbox_kind::OutboxKind;
+use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 use crate::domain::shared::ids::AccountId;
 
 /// The kinds of the review emails. A newer one for the same Account makes an older one moot.
@@ -343,10 +346,12 @@ mod tests {
     use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
     use crate::domain::outbox::ports::message_tokens::{DerivedToken, MessageTokensPort};
     use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
-    use crate::domain::outbox::values::{
-        ClaimId, ClaimedMessage, Completion, DeliveryResult, EncodedPayload, OutboxKind,
-        OutboxMessage, OutboxMessageId, SendError,
-    };
+    use crate::domain::outbox::values::claimed_message::ClaimedMessage;
+    use crate::domain::outbox::values::encoded_payload::EncodedPayload;
+    use crate::domain::outbox::values::enums::{Completion, DeliveryResult, SendError};
+    use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
+    use crate::domain::outbox::values::outbox_kind::OutboxKind;
+    use crate::domain::outbox::values::outbox_message::OutboxMessage;
     use crate::domain::shared::ids::{AccountId, NewsletterId};
     use crate::domain::shared::values::email::EmailAddress;
     use chrono::{DateTime, TimeDelta, Utc};

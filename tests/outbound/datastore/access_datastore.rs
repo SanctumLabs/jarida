@@ -15,7 +15,7 @@ use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
-use jarida_lib::domain::outbox::values::OutboxMessageId;
+use jarida_lib::domain::outbox::values::ids::OutboxMessageId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::access_datastore::AccessDatastore;

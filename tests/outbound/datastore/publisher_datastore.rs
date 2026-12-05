@@ -36,7 +36,7 @@ use jarida_lib::domain::newsletter::values::newsletter_name::NewsletterName;
 use jarida_lib::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use jarida_lib::domain::newsletter::values::object_key::ObjectKey;
 use jarida_lib::domain::newsletter::values::slug::Slug;
-use jarida_lib::domain::outbox::values::OutboxMessage;
+use jarida_lib::domain::outbox::values::outbox_message::OutboxMessage;
 use jarida_lib::domain::shared::ids::{AccountId, NewsletterId};
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;

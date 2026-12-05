@@ -2,22 +2,22 @@ use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use crate::domain::access::values::ReviewStatus;
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
-use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
+use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
     StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
-use crate::domain::newsletter::values::description::Description;
 use crate::domain::newsletter::values::image_content_type::ImageContentType;
 use crate::domain::newsletter::values::image_kind::ImageKind;
-use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::slug::Slug;
 use crate::domain::shared::ids::AccountId;
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::infra::database::utils;
 use crate::outbound::datastore::audit;
+use crate::outbound::datastore::models::newsletter_model::{Holder, NewsletterRow};
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
@@ -58,91 +58,6 @@ pub struct NewsletterDatastore {
     client: PostgresClient,
 }
 
-/// A `newsletters` row with its current images.
-struct NewsletterRow {
-    id: Uuid,
-    name: String,
-    slug: String,
-    description: String,
-    created_by: Uuid,
-    owner_id: Uuid,
-    status: String,
-    status_before_delete: Option<String>,
-    published_at: Option<DateTime<Utc>>,
-    published_by: Option<Uuid>,
-    deleted_at: Option<DateTime<Utc>>,
-    deleted_by: Option<Uuid>,
-    icon: Option<String>,
-    banner: Option<String>,
-}
-
-impl TryFrom<NewsletterRow> for Newsletter {
-    type Error = anyhow::Error;
-
-    fn try_from(row: NewsletterRow) -> Result<Self, Self::Error> {
-        let context = || format!("newsletter {} is stored with invalid data", row.id);
-        let status = NewsletterStatus::try_from(row.status.as_str()).with_context(context)?;
-        let published = stamp(row.published_at, row.published_by).with_context(context)?;
-        let status_before_delete = row
-            .status_before_delete
-            .as_deref()
-            .map(NewsletterStatus::try_from)
-            .transpose()
-            .with_context(context)?;
-        Ok(Newsletter::restore_from_storage(
-            NewsletterId::from(row.id),
-            NewsletterName::new(&row.name).with_context(context)?,
-            Slug::new(&row.slug).with_context(context)?,
-            Description::new(&row.description).with_context(context)?,
-            AccountId::from(row.created_by),
-            AccountId::from(row.owner_id),
-            status,
-            status_before_delete,
-            published,
-            stamp(row.deleted_at, row.deleted_by).with_context(context)?,
-            row.icon
-                .map(ObjectKey::new)
-                .transpose()
-                .with_context(context)?,
-            row.banner
-                .map(ObjectKey::new)
-                .transpose()
-                .with_context(context)?,
-        ))
-    }
-}
-
-/// A stamp is a time and an Account, or neither: the database checks it.
-fn stamp(at: Option<DateTime<Utc>>, by: Option<Uuid>) -> anyhow::Result<Option<Stamp>> {
-    match (at, by) {
-        (Some(at), Some(by)) => Ok(Some(Stamp {
-            at,
-            by: AccountId::from(by),
-        })),
-        (None, None) => Ok(None),
-        _ => Err(anyhow!("a stamp has only one of its time and its Account")),
-    }
-}
-
-/// A Newsletter whose name or Slug a claim may collide with, locked.
-struct Holder {
-    id: Uuid,
-    name_key: String,
-    slug: String,
-    status: String,
-    deleted_at: Option<DateTime<Utc>>,
-}
-
-impl Holder {
-    /// Whether this is a Deleted Newsletter whose Restore Window has passed.
-    fn is_purgeable(&self, purgeable_before: DateTime<Utc>) -> bool {
-        self.status == NewsletterStatus::Deleted.as_str()
-            && self
-                .deleted_at
-                .is_some_and(|deleted_at| deleted_at < purgeable_before)
-    }
-}
-
 /// How a write locks the Owner's Publisher Profile.
 #[derive(Debug, Clone, Copy)]
 enum ProfileLock {
@@ -178,14 +93,6 @@ impl NewsletterDatastore {
     /// * `client` - A configured [`PostgresClient`] instance.
     pub fn new(client: PostgresClient) -> Self {
         Self { client }
-    }
-
-    async fn begin(&self) -> Result<Transaction<'static, Postgres>, anyhow::Error> {
-        self.client
-            .pool()
-            .begin()
-            .await
-            .context("failed to start a transaction")
     }
 
     /// Locks the Newsletter's row until `tx` ends and reads its stored status, if it is stored
@@ -371,7 +278,7 @@ impl NewsletterDatastore {
         max_owned: Option<NonZeroUsize>,
         event: &AuditEvent,
     ) -> Result<Slug, InsertFailure> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         let name_key = newsletter.name().key();
         let base = newsletter.slug();
 
@@ -474,9 +381,9 @@ impl NewsletterDatastore {
         .execute(&mut *tx)
         .await
         .map_err(|e| {
-            if is_unique_violation_of(&e, NAME_KEY_INDEX) {
+            if utils::is_unique_violation_of(&e, NAME_KEY_INDEX) {
                 InsertFailure::NameTaken
-            } else if is_unique_violation_of(&e, SLUG_INDEX) {
+            } else if utils::is_unique_violation_of(&e, SLUG_INDEX) {
                 InsertFailure::SlugTaken
             } else {
                 InsertFailure::Failed(anyhow!(e).context(format!(
@@ -562,7 +469,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         purgeable_before: DateTime<Utc>,
         event: &AuditEvent,
     ) -> Result<(), UpdateNewsletterStoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         let name_key = newsletter.name().key();
 
         // The Owner's Profile is locked before any Newsletter row.
@@ -626,7 +533,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         .execute(&mut *tx)
         .await
         .map_err(|e| {
-            if is_unique_violation_of(&e, NAME_KEY_INDEX) {
+            if utils::is_unique_violation_of(&e, NAME_KEY_INDEX) {
                 UpdateNewsletterStoreError::NameTaken
             } else {
                 anyhow!(e)
@@ -753,7 +660,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         event: &AuditEvent,
     ) -> Result<(), StartImageUploadStoreError> {
         let id = newsletter.id();
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         // The Owner's Profile is locked before the Newsletter row.
         if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
             return Err(StartImageUploadStoreError::StandingChanged);
@@ -812,7 +719,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let size_bytes = i64::try_from(size_bytes).context("the image size is too large")?;
         let id = newsletter.id();
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         // The Owner's Profile is locked before the Newsletter row.
         if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
             return Err(ConfirmImageStoreError::StandingChanged);
@@ -869,7 +776,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
         event: &AuditEvent,
     ) -> Result<Option<ObjectKey>, ConfirmImageStoreError> {
         let id = newsletter.id();
-        let mut tx = self.begin().await?;
+        let mut tx = self.client.begin_transaction().await?;
         // The Owner's Profile is locked before the Newsletter row.
         if !Self::standing_holds(&mut tx, newsletter, expected_standing).await? {
             return Err(ConfirmImageStoreError::StandingChanged);
@@ -915,12 +822,4 @@ impl NewsletterDatastore {
         .transpose()
         .with_context(|| format!("an image of {} is stored with an invalid key", id.as_uuid()))
     }
-}
-
-fn is_unique_violation_of(err: &sqlx::Error, constraint: &str) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err)
-            if db_err.is_unique_violation() && db_err.constraint() == Some(constraint)
-    )
 }

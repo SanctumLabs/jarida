@@ -1,0 +1,41 @@
+type: http_request
+model: http_request
+id: rq_qNXdEcawuC
+createdAt: 2026-11-14T14:12:25.550886
+updatedAt: 2026-11-20T07:40:04.440293
+workspaceId: wk_HyRHACDA3C
+folderId: fl_gcGuxVcBXy
+authentication: {}
+authenticationType: null
+body:
+  text: ''
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: DELETE
+name: Delete Admin Account
+sortPriority: 6000.0
+url: ${[ ADMIN_BASE_URL ]}/accounts/6bc406de-9224-4c75-8cd5-13ba300d0280
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

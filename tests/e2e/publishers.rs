@@ -17,8 +17,7 @@ use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
-const UNMATCHED_CHANGES: &str =
-    include_str!("../../../scripts/database/audit/unmatched_changes.sql");
+const UNMATCHED_CHANGES: &str = include_str!("../../scripts/database/audit/unmatched_changes.sql");
 
 const OWNER_EMAIL: &str = "owner@example.com";
 const OWNER_PASSWORD: &str = "correct horse battery";

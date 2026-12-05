@@ -3,12 +3,16 @@ model: environment
 id: ev_A4MfRzaY9H
 workspaceId: wk_HyRHACDA3C
 createdAt: 2026-10-18T07:00:15.240759
-updatedAt: 2026-10-18T07:00:24.120639
+updatedAt: 2026-11-14T13:47:03.599711
 name: Dev
 public: true
 base: false
 parentModel: environment
 parentId: null
-variables: []
+variables:
+- enabled: true
+  name: ADMIN_PASSWORD
+  value: ${[ secure(value='YENC_eUE0azNuQwEJ9j5iHRZg03x8kTxkr1UE/3A6unH6kxeDiBgZqp4FqG0dDKwgYwKbQkdy5hksdNC6DtnmjHs=') ]}
+  id: 5zguBejuCk
 color: var(--warning)
 sortPriority: 0.0

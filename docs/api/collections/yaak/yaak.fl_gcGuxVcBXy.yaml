@@ -1,0 +1,37 @@
+type: folder
+model: folder
+id: fl_gcGuxVcBXy
+createdAt: 2026-11-14T13:36:06.043569
+updatedAt: 2026-11-20T07:32:15.472244
+workspaceId: wk_HyRHACDA3C
+folderId: null
+authentication:
+  disabled: false
+  prefix: Bearer
+  token: ${[ secure(value='YENC_eUE0azNuQwHNm34acerP+NZYHsnxPOtKFIZAXsKhjKnXhy6GiHjkN7LLHUxWP1xRB5mN2Q0gHLu1yReU8lBALWBeSCges4B855y/8kIjo9t/KU9xZsFhtFP+5wdE4jhGptl1jQ+i881YYL5Us3pW00cRr919C7b39GULevLZZKoxTQq0cPiBurehGDrrfrqQRihX83/zQjGmgGL5CLHzPLUHAPowTKC/msttlFbVtx66V3kPcq0=') ]}
+authenticationType: bearer
+description: ''
+headers: []
+name: Admin
+sortPriority: 3000.0
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingRequestMessageSize:
+  enabled: false
+  value: 67108864
+settingHttpVersion:
+  enabled: false
+  value: auto

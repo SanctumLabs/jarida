@@ -1,23 +1,30 @@
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use jarida_lib::infra::clients::object_storage::s3::{S3Config, S3ObjectStorage};
+use jarida_lib::infra::storage::s3::{S3Config, S3ObjectStorage};
 use secrecy::SecretString;
 use std::sync::Arc;
-use testcontainers_modules::minio::MinIO;
-use testcontainers_modules::testcontainers::ContainerAsync;
+use std::time::Duration;
+use testcontainers_modules::testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
-/// The MinIO image's default root credentials.
-const ACCESS_KEY: &str = "minioadmin";
-const SECRET_KEY: &str = "minioadmin";
+/// Ministack, the AWS emulator `compose.yaml` runs for local development. Keep the tag in step
+/// with it. Docker pulls it from Docker Hub the first time a test runs.
+const IMAGE: &str = "ministackorg/ministack";
+const IMAGE_TAG: &str = "1.5.43";
+/// The port Ministack serves every AWS API on.
+const PORT: u16 = 4566;
+/// Ministack accepts any credentials; these match the ones in `configuration/local.yaml`.
+const ACCESS_KEY: &str = "test";
+const SECRET_KEY: &str = "test";
 const REGION: &str = "us-east-1";
 pub const BUCKET: &str = "jarida-test-media";
 
-/// A MinIO container with one empty bucket. Each `TestStorage` owns its own container, so tests
+/// A Ministack container with one empty bucket. Each `TestStorage` owns its own container, so tests
 /// are isolated; it stops when the last clone is dropped.
 #[derive(Clone, Debug)]
 pub struct TestStorage {
     endpoint: String,
-    _container: Arc<ContainerAsync<MinIO>>,
+    _container: Arc<ContainerAsync<GenericImage>>,
 }
 
 impl TestStorage {
@@ -61,28 +68,42 @@ fn admin_client(endpoint: &str) -> aws_sdk_s3::Client {
     aws_sdk_s3::Client::from_conf(config)
 }
 
-/// Starts a MinIO container and creates the test bucket.
+/// Starts a Ministack container and creates the test bucket.
 pub async fn spawn_storage() -> TestStorage {
-    let container = MinIO::default()
+    let container = GenericImage::new(IMAGE, IMAGE_TAG)
+        .with_exposed_port(ContainerPort::Tcp(PORT))
+        // Ministack logs "Ready" a moment before its server accepts connections, and this line
+        // (to stderr) after.
+        .with_wait_for(WaitFor::message_on_stderr("Running on http"))
+        // Only S3 is used, so skip starting the other services.
+        .with_env_var("SERVICES", "s3")
         .start()
         .await
-        .expect("Failed to start MinIO container");
+        .expect("Failed to start Ministack container");
     let host = container
         .get_host()
         .await
         .expect("Failed to get container host");
     let port = container
-        .get_host_port_ipv4(9000)
+        .get_host_port_ipv4(PORT)
         .await
         .expect("Failed to get container port");
     let endpoint = format!("http://{host}:{port}");
 
-    admin_client(&endpoint)
-        .create_bucket()
-        .bucket(BUCKET)
-        .send()
-        .await
-        .expect("Failed to create the test bucket");
+    // The port is published before Ministack accepts on it, so the first calls can be reset.
+    let admin = admin_client(&endpoint);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match admin.create_bucket().bucket(BUCKET).send().await {
+            Ok(_) => break,
+            Err(e) if attempt < 20 => {
+                tracing::debug!("Ministack is not ready for the test bucket yet: {e}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("Failed to create the test bucket: {e:?}"),
+        }
+    }
 
     TestStorage {
         endpoint,

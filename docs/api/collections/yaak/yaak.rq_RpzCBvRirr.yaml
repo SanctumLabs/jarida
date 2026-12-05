@@ -1,0 +1,41 @@
+type: http_request
+model: http_request
+id: rq_RpzCBvRirr
+createdAt: 2026-11-20T07:32:11.597117
+updatedAt: 2026-11-20T07:49:35.132420
+workspaceId: wk_HyRHACDA3C
+folderId: fl_UGtT8U3has
+authentication: {}
+authenticationType: null
+body:
+  text: ''
+bodyType: application/json
+description: ''
+headers:
+- enabled: true
+  name: Content-Type
+  value: application/json
+  id: XVIkRQzuB4
+method: GET
+name: List newsletters
+sortPriority: 0.0
+url: ${[ NEWSLETTER_API_BASE_URL ]}
+urlParameters: []
+settingSendCookies:
+  enabled: false
+  value: true
+settingStoreCookies:
+  enabled: false
+  value: true
+settingValidateCertificates:
+  enabled: false
+  value: true
+settingFollowRedirects:
+  enabled: false
+  value: true
+settingRequestTimeout:
+  enabled: false
+  value: 0
+settingHttpVersion:
+  enabled: false
+  value: auto

@@ -2,7 +2,7 @@ type: http_request
 model: http_request
 id: rq_qihUAwmbWJ
 createdAt: 2026-10-19T07:21:06.655075
-updatedAt: 2026-11-03T07:14:43.021255
+updatedAt: 2026-11-20T07:53:39.545908
 workspaceId: wk_HyRHACDA3C
 folderId: fl_46NRQub8kq
 authentication: {}
@@ -20,11 +20,19 @@ headers:
   name: Content-Type
   value: application/json
   id: XVIkRQzuB4
-method: POST
-name: Create Subscription
+method: GET
+name: Confirm Subscription
 sortPriority: -1792394466653.0
-url: ${[ BASE_URL ]}/api/v1/newsletters/${[ NEWSLETTER_ID ]}/subscriptions
-urlParameters: []
+url: ${[ BASE_URL ]}/api/v1/subscriptions/confirm
+urlParameters:
+- enabled: true
+  name: token
+  value: de8d4f32133b4e41b1440d47be7ab0e5
+  id: Qpfv9kTIq8
+- enabled: true
+  name: ''
+  value: ''
+  id: IbiSPvGBkq
 settingSendCookies:
   enabled: false
   value: true

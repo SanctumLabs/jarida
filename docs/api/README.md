@@ -591,10 +591,10 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 | Setting | Default | Meaning |
 |---|---|---|
 | `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. From 1 to 3650. |
-| `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as MinIO. |
+| `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as Ministack. |
 | `storage.region` | `us-east-1` | |
 | `storage.bucket` | `jarida-media` | Bucket the images are stored in. |
-| `storage.force_path_style` | `false` | `true` for MinIO and other stores addressed by path. |
+| `storage.force_path_style` | `false` | `true` for Ministack and other stores addressed by path. |
 | `storage.access_key_id` | none | Required. |
 | `storage.secret_access_key` | none | Required. |
 | `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
@@ -602,15 +602,15 @@ Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONME
 | `subscriptions.unsubscribe_secret_key` | none | Required. At least 32 bytes. Signs Unsubscribe Tokens. |
 | `subscriptions.unsubscribe_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page an unsubscribe link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 
-`local.yaml` and `docker.yaml` point storage at the MinIO of `compose.yaml` with its development
-credentials. Production sets, and startup fails without:
+`local.yaml` and `docker.yaml` point storage at the Ministack of `compose.yaml` (`make docker.up.d PROFILES=storage`),
+which accepts the development credentials `test` / `test`. Production sets, and startup fails without:
 
 ```sh
 APP_STORAGE__ACCESS_KEY_ID=...
 APP_STORAGE__SECRET_ACCESS_KEY=...
 APP_STORAGE__CDN_BASE_URL=https://cdn.example.com/media
 # only for a non-AWS store:
-APP_STORAGE__ENDPOINT=https://minio.internal:9000
+APP_STORAGE__ENDPOINT=https://s3.internal:9000
 APP_STORAGE__FORCE_PATH_STYLE=true
 ```
 
