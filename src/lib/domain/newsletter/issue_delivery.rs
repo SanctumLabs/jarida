@@ -7,7 +7,9 @@ use crate::domain::newsletter::entities::id::{IssueId, SubscriptionId};
 use crate::domain::newsletter::entities::issue::Issue;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::outbox::NewsletterOutbox;
-use crate::domain::newsletter::ports::issue_delivery_reads::IssueDeliveryReadsPort;
+use crate::domain::newsletter::ports::issue_delivery_reads::{
+    FoundSubscription, IssueDeliveryReadsPort,
+};
 use crate::domain::newsletter::ports::issue_mailer::{IssueBatchItem, IssueEmail, IssueMailerPort};
 use crate::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
@@ -171,11 +173,22 @@ where
             }
         }
         let ids: Vec<SubscriptionId> = candidates.iter().map(|(_, _, id)| *id).collect();
-        let subscriptions: HashMap<SubscriptionId, Subscription> = if ids.is_empty() {
-            HashMap::new()
-        } else {
+        let mut subscriptions: HashMap<SubscriptionId, Subscription> = HashMap::new();
+        let mut invalid: HashMap<SubscriptionId, String> = HashMap::new();
+        if !ids.is_empty() {
             match self.reads.find_subscriptions(&ids).await {
-                Ok(found) => found.into_iter().map(|s| (*s.id(), s)).collect(),
+                Ok(found) => {
+                    for entry in found {
+                        match entry {
+                            FoundSubscription::Valid(s) => {
+                                subscriptions.insert(*s.id(), s);
+                            }
+                            FoundSubscription::Invalid { id, reason } => {
+                                invalid.insert(id, reason);
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "could not look up the subscriptions");
                     for (index, _, _) in &candidates {
@@ -184,14 +197,17 @@ where
                         ));
                     }
                     candidates.clear();
-                    HashMap::new()
                 }
             }
-        };
+        }
 
         // Send what passes, in one call.
         let mut sending: Vec<(usize, &Deliverable, &Subscription)> = Vec::new();
         for (index, deliverable, subscription_id) in candidates {
+            if let Some(reason) = invalid.get(&subscription_id) {
+                results[index] = Some(DeliveryResult::Dead(reason.clone()));
+                continue;
+            }
             let subscription = subscriptions.get(&subscription_id);
             match (refusal(subscription, &deliverable.issue), subscription) {
                 (Some(verdict), _) => results[index] = Some(verdict),
@@ -260,7 +276,9 @@ mod tests {
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::entities::subscription::Subscription;
     use crate::domain::newsletter::outbox::NewsletterOutbox;
-    use crate::domain::newsletter::ports::issue_delivery_reads::IssueDeliveryReadsPort;
+    use crate::domain::newsletter::ports::issue_delivery_reads::{
+        FoundSubscription, IssueDeliveryReadsPort,
+    };
     use crate::domain::newsletter::ports::issue_mailer::{
         IssueBatchItem, IssueEmail, IssueMailerPort,
     };
@@ -295,6 +313,8 @@ mod tests {
         issue_reads: usize,
         subscription_reads: usize,
         subscription_lookups_fail: bool,
+        /// Subscriptions whose stored rows are corrupt.
+        corrupt: Vec<SubscriptionId>,
         newsletter: Option<NewsletterSummary>,
         lookups_fail: bool,
     }
@@ -315,7 +335,7 @@ mod tests {
         async fn find_subscriptions(
             &self,
             ids: &[SubscriptionId],
-        ) -> Result<Vec<Subscription>, anyhow::Error> {
+        ) -> Result<Vec<FoundSubscription>, anyhow::Error> {
             let mut world = self.0.lock().unwrap();
             world.subscription_reads += 1;
             if world.subscription_lookups_fail {
@@ -327,6 +347,17 @@ mod tests {
                 .chain(&world.others)
                 .filter(|s| ids.contains(s.id()))
                 .cloned()
+                .map(FoundSubscription::Valid)
+                .chain(
+                    world
+                        .corrupt
+                        .iter()
+                        .filter(|id| ids.contains(id))
+                        .map(|id| FoundSubscription::Invalid {
+                            id: *id,
+                            reason: "subscription is stored with an invalid email address".into(),
+                        }),
+                )
                 .collect())
         }
 
@@ -491,6 +522,7 @@ mod tests {
             issue_reads: 0,
             subscription_reads: 0,
             subscription_lookups_fail: false,
+            corrupt: vec![],
             newsletter: Some(NewsletterSummary {
                 id: newsletter_id,
                 name: NewsletterName::new("Weekly Rust").unwrap(),
@@ -815,6 +847,36 @@ mod tests {
             vec![
                 DeliveryResult::Delivered,
                 DeliveryResult::Retryable(super::NO_MAILER_RESULT.to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_subscription_fails_only_its_own_email() {
+        let f = fixture();
+        let grace = another(&f, "grace@example.com", SubscriptionStatus::Confirmed);
+        let corrupt = SubscriptionId::new();
+        f.world.lock().unwrap().corrupt.push(corrupt);
+        let mut bad = f.message.clone();
+        bad.id = OutboxMessageId::new();
+        bad.payload = Codec.encode(&NewsletterOutbox::IssueEmail {
+            issue_id: *f.world.lock().unwrap().issue.as_ref().unwrap().id(),
+            subscription_id: corrupt,
+        });
+
+        let results = f
+            .handler
+            .deliver_batch(&[f.message.clone(), bad, grace])
+            .await;
+
+        assert_eq!(
+            results,
+            vec![
+                DeliveryResult::Delivered,
+                DeliveryResult::Dead(
+                    "subscription is stored with an invalid email address".to_string()
+                ),
+                DeliveryResult::Delivered,
             ]
         );
     }

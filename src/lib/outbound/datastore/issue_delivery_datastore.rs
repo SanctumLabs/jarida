@@ -10,7 +10,9 @@ use crate::domain::newsletter::entities::issue::Issue;
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::entities::subscription::Subscription;
 use crate::domain::newsletter::ports::issue_datastore::IssueDatastorePort;
-use crate::domain::newsletter::ports::issue_delivery_reads::IssueDeliveryReadsPort;
+use crate::domain::newsletter::ports::issue_delivery_reads::{
+    FoundSubscription, IssueDeliveryReadsPort,
+};
 use crate::domain::newsletter::ports::subscription_datastore::{
     NewsletterSummary, SubscriptionDatastorePort,
 };
@@ -46,7 +48,7 @@ impl IssueDeliveryReadsPort for IssueDeliveryDatastore {
     async fn find_subscriptions(
         &self,
         ids: &[SubscriptionId],
-    ) -> Result<Vec<Subscription>, anyhow::Error> {
+    ) -> Result<Vec<FoundSubscription>, anyhow::Error> {
         let ids: Vec<Uuid> = ids.iter().map(SubscriptionId::as_uuid).collect();
         let rows = sqlx::query!(
             r#"SELECT s.id, s.newsletter_id, s.status, s.subscribed_at, s.ended_at,
@@ -64,24 +66,37 @@ impl IssueDeliveryReadsPort for IssueDeliveryDatastore {
         .await
         .with_context(|| format!("failed to look up {} subscriptions", ids.len()))?;
 
-        rows.into_iter()
+        // Each row on its own, so one corrupt row fails only its own email.
+        Ok(rows
+            .into_iter()
             .map(|row| {
-                let context = || format!("subscription {} is stored with invalid data", row.id);
-                Ok(Subscription::restore(
-                    SubscriptionId::from(row.id),
-                    Subscriber::restore(
-                        SubscriberId::from(row.subscriber_id),
-                        SubscriberName::new(&row.name).with_context(context)?,
-                        EmailAddress::new(&row.email).with_context(context)?,
-                    ),
-                    NewsletterId::from(row.newsletter_id),
-                    SubscriptionStatus::try_from(row.status.as_str()).with_context(context)?,
-                    row.subscribed_at,
-                    row.confirmation_requested_at,
-                    row.ended_at,
-                ))
+                let id = SubscriptionId::from(row.id);
+                let restored = (|| {
+                    Ok::<_, anyhow::Error>(Subscription::restore(
+                        id,
+                        Subscriber::restore(
+                            SubscriberId::from(row.subscriber_id),
+                            SubscriberName::new(&row.name).context("invalid subscriber name")?,
+                            EmailAddress::new(&row.email).context("invalid email address")?,
+                        ),
+                        NewsletterId::from(row.newsletter_id),
+                        SubscriptionStatus::try_from(row.status.as_str())
+                            .context("invalid subscription status")?,
+                        row.subscribed_at,
+                        row.confirmation_requested_at,
+                        row.ended_at,
+                    ))
+                })();
+                match restored {
+                    Ok(subscription) => FoundSubscription::Valid(subscription),
+                    // The context names the field; the cause could quote the stored value.
+                    Err(error) => FoundSubscription::Invalid {
+                        id,
+                        reason: format!("subscription is stored with an {error}"),
+                    },
+                }
             })
-            .collect()
+            .collect())
     }
 
     async fn find_newsletter(

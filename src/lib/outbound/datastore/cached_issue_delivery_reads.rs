@@ -9,15 +9,20 @@ use tokio::time::Instant;
 
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId, SubscriptionId};
 use crate::domain::newsletter::entities::issue::Issue;
-use crate::domain::newsletter::entities::subscription::Subscription;
-use crate::domain::newsletter::ports::issue_delivery_reads::IssueDeliveryReadsPort;
+use crate::domain::newsletter::ports::issue_delivery_reads::{
+    FoundSubscription, IssueDeliveryReadsPort,
+};
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
+use crate::domain::newsletter::values::issue_status::IssueStatus;
+use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 
 /// Remembers each Issue and Newsletter it reads for `ttl`, so a blast reads them once per `ttl`
 /// per instance instead of once per batch. A Sending Issue's content cannot change, so the only
 /// cost is that a Cancel or an Unpublish reaches the bulk lane up to `ttl` late: that is the
-/// kill switch's latency. Subscriptions are never cached; a lookup that fails or finds nothing is
-/// not remembered.
+/// kill switch's latency. Only state that lets an email go out is remembered (an Issue that is
+/// not Cancelled, a Published Newsletter that is not purged), so a Newsletter republished right
+/// after an Unpublish resumes at once rather than being discarded for a further `ttl`.
+/// Subscriptions are never cached; a lookup that fails or finds nothing is not remembered.
 #[derive(Debug, Clone)]
 pub struct CachedIssueDeliveryReads<R> {
     reads: R,
@@ -66,7 +71,10 @@ impl<R: IssueDeliveryReadsPort> IssueDeliveryReadsPort for CachedIssueDeliveryRe
             return Ok(Some(issue));
         }
         let found = self.reads.find_issue(id).await?;
-        if let Some(issue) = &found {
+        if let Some(issue) = found
+            .as_ref()
+            .filter(|i| i.status() != IssueStatus::Cancelled)
+        {
             lock(&self.issues).put(*id, issue.clone(), Instant::now(), self.ttl);
         }
         Ok(found)
@@ -75,7 +83,7 @@ impl<R: IssueDeliveryReadsPort> IssueDeliveryReadsPort for CachedIssueDeliveryRe
     async fn find_subscriptions(
         &self,
         ids: &[SubscriptionId],
-    ) -> Result<Vec<Subscription>, anyhow::Error> {
+    ) -> Result<Vec<FoundSubscription>, anyhow::Error> {
         self.reads.find_subscriptions(ids).await
     }
 
@@ -87,7 +95,10 @@ impl<R: IssueDeliveryReadsPort> IssueDeliveryReadsPort for CachedIssueDeliveryRe
             return Ok(Some(newsletter));
         }
         let found = self.reads.find_newsletter(id).await?;
-        if let Some(newsletter) = &found {
+        if let Some(newsletter) = found
+            .as_ref()
+            .filter(|n| n.status == NewsletterStatus::Published && !n.purged)
+        {
             lock(&self.newsletters).put(*id, newsletter.clone(), Instant::now(), self.ttl);
         }
         Ok(found)
@@ -105,7 +116,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
-    use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone, Default)]
@@ -122,7 +132,7 @@ mod tests {
         async fn find_subscriptions(
             &self,
             _ids: &[SubscriptionId],
-        ) -> Result<Vec<Subscription>, anyhow::Error> {
+        ) -> Result<Vec<FoundSubscription>, anyhow::Error> {
             Ok(vec![])
         }
 
@@ -143,6 +153,21 @@ mod tests {
     }
 
     const TTL: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unpublished_newsletter_is_not_remembered_so_a_republish_resumes_at_once() {
+        let inner = Counting::default();
+        *inner.status.lock().unwrap() = Some(NewsletterStatus::Unpublished);
+        let cached = CachedIssueDeliveryReads::new(inner.clone(), TTL);
+        let id = NewsletterId::new();
+
+        let unpublished = cached.find_newsletter(&id).await.unwrap().unwrap();
+        *inner.status.lock().unwrap() = Some(NewsletterStatus::Published);
+        let republished = cached.find_newsletter(&id).await.unwrap().unwrap();
+
+        assert_eq!(unpublished.status, NewsletterStatus::Unpublished);
+        assert_eq!(republished.status, NewsletterStatus::Published);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_newsletter_is_read_once_per_ttl_and_a_change_shows_after_it() {
