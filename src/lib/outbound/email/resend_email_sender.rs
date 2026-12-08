@@ -100,7 +100,8 @@ impl ResendEmailSender {
     /// body, the address or the token. The one thing read from a body is the `name` of a 409.
     ///
     /// Every `HttpError` variant: `Timeout`, `Connection`, `CircuitOpen` and `Decode` are retryable;
-    /// `Status` is retryable for 408, 429, 5xx, a 409 `concurrent_idempotent_requests`, and 401
+    /// `Status` 429 with a `Retry-After` in seconds is throttled (the HTTP client has already
+    /// waited out any wait within its own retry budget); `Status` is retryable for 408, 429, 5xx, a 409 `concurrent_idempotent_requests`, and 401
     /// and 403 (a bad API key or an unverified sending domain: our fault, which an operator can
     /// fix within the retry schedule), and rejected otherwise; `InvalidRequest` is rejected; `ResponseTooLarge` is a 2xx that the
     /// caller accepts before classifying (retryable here, should it ever arrive).
@@ -114,7 +115,14 @@ impl ResendEmailSender {
             HttpError::InvalidRequest { .. } => {
                 SendError::Rejected("the request could not be built (a local error)".to_string())
             }
-            HttpError::Status { status, body } => match status {
+            HttpError::Status {
+                status: 429,
+                retry_after: Some(wait),
+                ..
+            } => SendError::Throttled {
+                retry_after: chrono::TimeDelta::from_std(wait).unwrap_or(chrono::TimeDelta::MAX),
+            },
+            HttpError::Status { status, body, .. } => match status {
                 409 => match Self::conflict_name(&body).as_deref() {
                     Some("concurrent_idempotent_requests") => SendError::Retryable(
                         "Resend is still processing this idempotency key (409)".to_string(),
@@ -1280,5 +1288,29 @@ mod tests {
 
     fn ada() -> EmailAddress {
         EmailAddress::new("ada@example.com").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_429_asking_to_wait_past_the_clients_budget_is_throttled_for_that_long() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "120")
+                    .set_body_string(SECRET_BODY),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = send_error(&sender(&server, Duration::from_secs(5))).await;
+
+        chain(&error);
+        assert_eq!(
+            error,
+            SendError::Throttled {
+                retry_after: chrono::TimeDelta::seconds(120)
+            }
+        );
     }
 }

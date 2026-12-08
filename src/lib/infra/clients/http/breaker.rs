@@ -458,6 +458,7 @@ mod tests {
             .resolve_error(&HttpError::Status {
                 status: 429,
                 body: String::new(),
+                retry_after: None,
             });
         breaker
             .try_acquire()
@@ -499,6 +500,7 @@ mod tests {
         let status = |status| HttpError::Status {
             status,
             body: String::new(),
+            retry_after: None,
         };
         for error in [
             HttpError::Connection,

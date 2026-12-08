@@ -28,18 +28,24 @@ impl OutboxDatastore {
         Self { client }
     }
 
-    /// Deletes the Delivered and Discarded messages finished more than `settled_for` ago, and the
-    /// Dead ones finished more than `dead_for` ago, by the database clock. Returns how many it
-    /// deleted. Pending messages are never deleted.
+    /// Deletes the Delivered and Discarded messages finished more than `settled_for` ago (Issue
+    /// Emails: `issues_settled_for`), and the Dead ones finished more than `dead_for` ago, by the
+    /// database clock. Returns how many it deleted. Pending messages are never deleted.
+    ///
+    /// Issue Emails get their own, shorter retention because a blast adds a row per Subscriber,
+    /// and they hold only ids. Idempotency doesn't depend on the row: the email service keeps
+    /// the key.
     ///
     /// This is housekeeping with no domain rule in it, so it is not on the port.
     #[tracing::instrument(name = "Forget finished outbox messages", skip_all)]
     pub async fn forget_finished(
         &self,
         settled_for: TimeDelta,
+        issues_settled_for: TimeDelta,
         dead_for: TimeDelta,
     ) -> Result<u64, anyhow::Error> {
         let settled_secs = settled_for.num_seconds() as f64;
+        let issues_settled_secs = issues_settled_for.num_seconds() as f64;
         let dead_secs = dead_for.num_seconds() as f64;
         let mut forgotten = 0;
         loop {
@@ -49,7 +55,11 @@ impl OutboxDatastore {
                 WHERE id IN (
                     SELECT id FROM outbox_messages
                     WHERE (status IN ('delivered', 'discarded')
+                           AND kind <> 'newsletter_issue'
                            AND completed_at < now() - make_interval(secs => $1::float8))
+                       OR (status IN ('delivered', 'discarded')
+                           AND kind = 'newsletter_issue'
+                           AND completed_at < now() - make_interval(secs => $4::float8))
                        OR (status = 'dead'
                            AND completed_at < now() - make_interval(secs => $2::float8))
                     LIMIT $3
@@ -58,6 +68,7 @@ impl OutboxDatastore {
                 settled_secs,
                 dead_secs,
                 FORGET_BATCH,
+                issues_settled_secs,
             )
             .execute(self.client.pool())
             .await
@@ -208,6 +219,34 @@ impl OutboxDatastorePort for OutboxDatastore {
                     claim.as_uuid(),
                     delay_ms,
                     error,
+                )
+                .execute(self.client.pool())
+                .await
+            }
+            Completion::Throttled {
+                delay,
+                error,
+                refund_window,
+            } => {
+                let delay_ms = delay.num_milliseconds() as f64;
+                let window_ms = refund_window.num_milliseconds() as f64;
+                sqlx::query!(
+                    r#"
+                    UPDATE outbox_messages
+                    SET available_at = now() + make_interval(secs => $3::float8 / 1000.0),
+                        attempts = CASE
+                            WHEN created_at > now() - make_interval(secs => $5::float8 / 1000.0)
+                            THEN greatest(attempts - 1, 0)
+                            ELSE attempts
+                        END,
+                        last_error = $4, claim_id = NULL, locked_until = NULL
+                    WHERE id = $1 AND claim_id = $2
+                    "#,
+                    id.as_uuid(),
+                    claim.as_uuid(),
+                    delay_ms,
+                    error,
+                    window_ms,
                 )
                 .execute(self.client.pool())
                 .await

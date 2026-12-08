@@ -17,7 +17,12 @@ pub enum HttpError {
     #[error("could not connect to the remote host")]
     Connection,
     #[error("remote host answered with status {status}")]
-    Status { status: u16, body: String },
+    Status {
+        status: u16,
+        body: String,
+        /// A 429's or 503's `Retry-After`, when given in seconds.
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("response body could not be decoded")]
     Decode,
     /// A 2xx response body was larger than the client's `max_response_bytes`. Never retried,
@@ -73,6 +78,7 @@ mod tests {
         let error = HttpError::Status {
             status: 422,
             body: "ursula@example.com".into(),
+            retry_after: None,
         };
         assert!(!format!("{error:?}").contains("ursula"));
         assert!(!format!("{error}").contains("ursula"));

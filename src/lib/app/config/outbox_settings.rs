@@ -42,6 +42,10 @@ pub struct OutboxSettings {
     /// again. At least 1.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub dead_retention_days: u64,
+    /// How long a Delivered or Discarded Issue Email is kept before it is deleted. Shorter than
+    /// `settled_retention_days`, since a blast adds a row per Subscriber. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub bulk_retention_hours: u64,
     /// Derives the invite and verification tokens from outbox message ids, so they are never
     /// stored. Has no default: local.yaml and docker.yaml carry development keys, and every other
     /// environment sets `APP_OUTBOX__TOKEN_KEY`. Rotating it invalidates every invite and
@@ -166,11 +170,12 @@ impl OutboxSettings {
         .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
     }
 
-    /// How long finished messages are kept: Delivered and Discarded ones, then Dead ones.
+    /// How long finished messages are kept: Delivered and Discarded ones, the same for Issue
+    /// Emails, then Dead ones.
     ///
     /// # Errors
-    /// Returns an error if either retention is 0 or too long to count.
-    pub fn retention(&self) -> anyhow::Result<(TimeDelta, TimeDelta)> {
+    /// Returns an error if a retention is 0 or too long to count.
+    pub fn retention(&self) -> anyhow::Result<(TimeDelta, TimeDelta, TimeDelta)> {
         let days = |name: &str, value: u64| {
             if value == 0 {
                 anyhow::bail!("outbox.{name} must be at least 1");
@@ -180,8 +185,16 @@ impl OutboxSettings {
                 .and_then(TimeDelta::try_days)
                 .ok_or_else(|| anyhow::anyhow!("outbox.{name} is too long"))
         };
+        if self.bulk_retention_hours == 0 {
+            anyhow::bail!("outbox.bulk_retention_hours must be at least 1");
+        }
+        let bulk = i64::try_from(self.bulk_retention_hours)
+            .ok()
+            .and_then(TimeDelta::try_hours)
+            .ok_or_else(|| anyhow::anyhow!("outbox.bulk_retention_hours is too long"))?;
         Ok((
             days("settled_retention_days", self.settled_retention_days)?,
+            bulk,
             days("dead_retention_days", self.dead_retention_days)?,
         ))
     }
@@ -260,6 +273,7 @@ mod tests {
             provider_key_retention_hours: 24,
             settled_retention_days: 7,
             dead_retention_days: 30,
+            bulk_retention_hours: 48,
             token_key: Some(SecretString::from("k".repeat(32))),
             bulk: BulkSettings {
                 enabled: true,
@@ -309,7 +323,11 @@ mod tests {
     fn retention_is_read_in_days() {
         assert_eq!(
             defaults().retention().unwrap(),
-            (TimeDelta::days(7), TimeDelta::days(30))
+            (
+                TimeDelta::days(7),
+                TimeDelta::hours(48),
+                TimeDelta::days(30)
+            )
         );
     }
 

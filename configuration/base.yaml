@@ -142,6 +142,8 @@ outbox:
   # kept longer, to be looked into or sent again.
   settled_retention_days: 7
   dead_retention_days: 30
+  # Delivered and Discarded Issue Emails: a blast adds a row per Subscriber, and they hold only ids.
+  bulk_retention_hours: 48
   # The bulk lane carries Issue Emails apart from transactional mail.
   bulk:
     # Whether this instance runs the bulk lane. Off everywhere, Issue Emails queue unsent.

@@ -98,19 +98,26 @@ pub(super) enum RetryAfter {
 
 /// A `Retry-After` header given as a plain number of seconds. Anything else, such as an HTTP
 /// date, gives `None`, and the usual backoff applies.
-pub(super) fn retry_after(value: &str, policy: &RetryPolicy) -> Option<RetryAfter> {
-    let seconds = value.trim().parse::<u64>().ok()?;
-    let wanted = Duration::from_secs(seconds);
-    Some(if wanted <= policy.max_delay {
+pub(super) fn retry_after_seconds(value: &str) -> Option<Duration> {
+    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// What waiting `wanted` means for the next attempt under `policy`.
+pub(super) fn retry_after(wanted: Duration, policy: &RetryPolicy) -> RetryAfter {
+    if wanted <= policy.max_delay {
         RetryAfter::Wait(wanted)
     } else {
         RetryAfter::TooLong
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(value: &str, policy: &RetryPolicy) -> Option<RetryAfter> {
+        retry_after_seconds(value).map(|wanted| retry_after(wanted, policy))
+    }
 
     fn retries(idempotent: bool, keyed: bool, failure: Failure) -> bool {
         should_retry(idempotent, keyed, &failure)
@@ -202,18 +209,18 @@ mod tests {
             ..RetryPolicy::default()
         };
         let wait = |seconds| Some(RetryAfter::Wait(Duration::from_secs(seconds)));
-        assert_eq!(retry_after("1", &policy), wait(1));
-        assert_eq!(retry_after("2", &policy), wait(2));
-        assert_eq!(retry_after("0", &policy), wait(0));
-        assert_eq!(retry_after("3", &policy), Some(RetryAfter::TooLong));
-        assert_eq!(retry_after("3600", &policy), Some(RetryAfter::TooLong));
+        assert_eq!(parsed("1", &policy), wait(1));
+        assert_eq!(parsed("2", &policy), wait(2));
+        assert_eq!(parsed("0", &policy), wait(0));
+        assert_eq!(parsed("3", &policy), Some(RetryAfter::TooLong));
+        assert_eq!(parsed("3600", &policy), Some(RetryAfter::TooLong));
     }
 
     #[test]
     fn retry_after_ignores_non_numeric_values() {
         let policy = RetryPolicy::default();
         for value in ["Wed, 21 Oct 2026 07:28:00 GMT", "", "-5"] {
-            assert_eq!(retry_after(value, &policy), None, "{value:?}");
+            assert_eq!(parsed(value, &policy), None, "{value:?}");
         }
     }
 }
