@@ -142,6 +142,18 @@ outbox:
   # kept longer, to be looked into or sent again.
   settled_retention_days: 7
   dead_retention_days: 30
+  # The bulk lane carries Issue Emails apart from transactional mail.
+  bulk:
+    # Whether this instance runs the bulk lane. Off everywhere, Issue Emails queue unsent.
+    enabled: true
+    # Issue Emails claimed and handed to the email service per tick.
+    batch_size: 100
+    # Single sends in flight at once, until the email service has a batch endpoint.
+    concurrency: 16
+    # How long Issue and Newsletter state is cached: a Cancel or Unpublish stops a blast within it.
+    state_ttl_seconds: 30
+    # Must be at least 2 x ceil(batch_size / concurrency) x the send timeout.
+    lease_seconds: 300
 
 # S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
 # default: local.yaml and docker.yaml carry development values, every other environment sets

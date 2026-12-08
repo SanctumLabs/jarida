@@ -10,13 +10,14 @@ pub trait IssueDeliveryReadsPort: Send + Sync + Clone + 'static {
         id: &IssueId,
     ) -> impl Future<Output = Result<Option<Issue>, anyhow::Error>> + Send;
 
-    fn find_subscription(
-        &self,
-        id: &SubscriptionId,
-    ) -> impl Future<Output = Result<Option<Subscription>, anyhow::Error>> + Send;
-
     fn find_newsletter(
         &self,
         id: &NewsletterId,
     ) -> impl Future<Output = Result<Option<NewsletterSummary>, anyhow::Error>> + Send;
+
+    /// The Subscriptions among `ids` that exist, in any order, in one read.
+    fn find_subscriptions(
+        &self,
+        ids: &[SubscriptionId],
+    ) -> impl Future<Output = Result<Vec<Subscription>, anyhow::Error>> + Send;
 }

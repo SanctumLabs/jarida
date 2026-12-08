@@ -5,34 +5,24 @@ use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::enums::DeliveryResult;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
-/// The one delivery handler the relay runs: it owns every kind its context handlers own, and
+/// The transactional lane's delivery handler: it owns every kind its context handlers own, and
 /// hands a message to the handler whose `kinds()` hold its kind. Each later context adds a
-/// handler here.
+/// handler here. Issue Emails are not among them: they go out on the bulk lane.
 #[derive(Debug, Clone)]
-pub struct EmailDelivery<N, I, A> {
+pub struct EmailDelivery<N, A> {
     newsletter: N,
-    issues: I,
     access: A,
 }
 
-impl<N: DeliveryHandlerPort, I: DeliveryHandlerPort, A: DeliveryHandlerPort>
-    EmailDelivery<N, I, A>
-{
-    pub fn new(newsletter: N, issues: I, access: A) -> Self {
-        Self {
-            newsletter,
-            issues,
-            access,
-        }
+impl<N: DeliveryHandlerPort, A: DeliveryHandlerPort> EmailDelivery<N, A> {
+    pub fn new(newsletter: N, access: A) -> Self {
+        Self { newsletter, access }
     }
 }
 
-impl<N: DeliveryHandlerPort, I: DeliveryHandlerPort, A: DeliveryHandlerPort> DeliveryHandlerPort
-    for EmailDelivery<N, I, A>
-{
+impl<N: DeliveryHandlerPort, A: DeliveryHandlerPort> DeliveryHandlerPort for EmailDelivery<N, A> {
     fn kinds(&self) -> Vec<OutboxKind> {
         let mut kinds = self.newsletter.kinds();
-        kinds.extend(self.issues.kinds());
         kinds.extend(self.access.kinds());
         kinds
     }
@@ -40,9 +30,6 @@ impl<N: DeliveryHandlerPort, I: DeliveryHandlerPort, A: DeliveryHandlerPort> Del
     async fn deliver(&self, message: &ClaimedMessage) -> DeliveryResult {
         if self.newsletter.kinds().contains(&message.kind) {
             return self.newsletter.deliver(message).await;
-        }
-        if self.issues.kinds().contains(&message.kind) {
-            return self.issues.deliver(message).await;
         }
         if self.access.kinds().contains(&message.kind) {
             return self.access.deliver(message).await;
@@ -78,10 +65,9 @@ mod tests {
         }
     }
 
-    fn delivery() -> EmailDelivery<Owns, Owns, Owns> {
+    fn delivery() -> EmailDelivery<Owns, Owns> {
         EmailDelivery::new(
             Owns("newsletter", vec![OutboxKind::ConfirmationRequest]),
-            Owns("issues", vec![OutboxKind::NewsletterIssue]),
             Owns("access", vec![OutboxKind::AdminInvite]),
         )
     }
@@ -105,11 +91,7 @@ mod tests {
     async fn it_owns_the_kinds_its_handlers_own() {
         assert_eq!(
             delivery().kinds(),
-            vec![
-                OutboxKind::ConfirmationRequest,
-                OutboxKind::NewsletterIssue,
-                OutboxKind::AdminInvite
-            ]
+            vec![OutboxKind::ConfirmationRequest, OutboxKind::AdminInvite]
         );
     }
 
@@ -117,7 +99,6 @@ mod tests {
     async fn each_owned_kind_goes_to_its_own_handler() {
         for (kind, handler) in [
             (OutboxKind::ConfirmationRequest, "newsletter"),
-            (OutboxKind::NewsletterIssue, "issues"),
             (OutboxKind::AdminInvite, "access"),
         ] {
             let result = delivery().deliver(&message(kind)).await;

@@ -272,17 +272,22 @@ fn token_in(text: &str) -> String {
 /// reached. Starting Ministack costs seconds, so only tests that upload images use
 /// `spawn_app_with_storage`.
 pub async fn spawn_app() -> TestApp {
-    spawn(false).await
+    spawn(false, |_| {}).await
+}
+
+/// `spawn_app`, with `change` applied to the configuration last.
+pub async fn spawn_app_with(change: impl FnOnce(&mut Settings)) -> TestApp {
+    spawn(false, change).await
 }
 
 /// `spawn_app`, plus a Ministack the application's `storage` settings point at. Its bucket is
 /// publicly readable, and `cdn_base_url` is the bucket's URL, so a public image URL can be
 /// fetched.
 pub async fn spawn_app_with_storage() -> TestApp {
-    spawn(true).await
+    spawn(true, |_| {}).await
 }
 
-async fn spawn(with_storage: bool) -> TestApp {
+async fn spawn(with_storage: bool, change: impl FnOnce(&mut Settings)) -> TestApp {
     let database = spawn_db().await;
     let storage = if with_storage {
         Some(spawn_public_storage().await)
@@ -326,6 +331,7 @@ async fn spawn(with_storage: bool) -> TestApp {
             api_key: "test".to_string().into(),
             timeout_milliseconds: 10_000,
         });
+        change(&mut c);
         c
     };
 
