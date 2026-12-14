@@ -22,6 +22,7 @@ use crate::inbound::http::api;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
+use crate::inbound::http::request_span::RedactingRootSpanBuilder;
 use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
@@ -415,7 +416,7 @@ fn run(
 
     let server = HttpServer::new(move || {
         App::new()
-            .wrap(TracingLogger::default())
+            .wrap(TracingLogger::<RedactingRootSpanBuilder>::new())
             // .wrap(cors_settings.build_cors())
             // .app_data(token_service.clone())
             // .app_data(redis_cache.clone())
