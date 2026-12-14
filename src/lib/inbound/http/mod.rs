@@ -5,6 +5,7 @@ pub mod monitoring;
 pub mod newsletters;
 pub mod publisher;
 pub mod publishers;
+pub mod request_span;
 mod responses;
 pub mod subscriptions;
 #[cfg(test)]
