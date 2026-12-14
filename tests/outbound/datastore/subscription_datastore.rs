@@ -211,6 +211,14 @@ async fn a_confirm_writes_subscription_confirmed() {
     );
 
     assert_eq!(status_of(&db, &subscription).await, "confirmed");
+    // Confirm records when, for an Issue's Audience.
+    let confirmed_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT confirmed_at FROM subscriptions WHERE id = $1")
+            .bind(subscription.id().as_uuid())
+            .fetch_one(&db.pool())
+            .await
+            .expect("Failed to fetch confirmed_at.");
+    assert!(confirmed_at.is_some());
     assert_eq!(
         events_of(&db, "subscription.confirmed").await,
         vec![(
@@ -442,9 +450,11 @@ async fn the_confirmed_index_is_per_newsletter() {
     );
     let runtime = db.runtime_pool();
     let confirm = |subscription: &Subscription| {
-        sqlx::query("UPDATE subscriptions SET status = 'confirmed' WHERE id = $1")
-            .bind(subscription.id().as_uuid())
-            .execute(&runtime)
+        sqlx::query(
+            "UPDATE subscriptions SET status = 'confirmed', confirmed_at = now() WHERE id = $1",
+        )
+        .bind(subscription.id().as_uuid())
+        .execute(&runtime)
     };
 
     // One Confirmed Subscription to each Newsletter is allowed.
@@ -1154,7 +1164,9 @@ async fn begin_confirm(db: &TestDb, subscription: &Subscription) -> Transaction<
         .execute(&mut *tx)
         .await
         .expect("Failed to lock the subscription.");
-    sqlx::query("UPDATE subscriptions SET status = 'confirmed', updated_at = now() WHERE id = $1")
+    sqlx::query(
+        "UPDATE subscriptions SET status = 'confirmed', confirmed_at = now(), updated_at = now() WHERE id = $1",
+    )
         .bind(subscription.id().as_uuid())
         .execute(&mut *tx)
         .await
@@ -1354,6 +1366,25 @@ async fn the_database_refuses_an_ended_status_without_ended_at() {
     tx.commit().await.expect("Failed to commit.");
     assert_eq!(status_of(&db, &pending).await, "removed");
     assert_no_unmatched_changes(&db).await;
+}
+
+/// The table itself refuses a Confirmed Subscription without `confirmed_at` and a Pending one with
+/// it. An Ended Subscription keeps whatever it had.
+#[tokio::test]
+async fn the_database_refuses_a_confirmed_status_without_confirmed_at() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let newsletter = published_newsletter(&db, "Weekly Rust").await;
+    let pending = subscribe(&store, &ursula(), &newsletter, 0).await;
+    let update = |sql: &'static str| {
+        let id = pending.id().as_uuid();
+        let pool = db.pool();
+        async move { sqlx::query(sql).bind(id).execute(&pool).await }
+    };
+
+    assert_err!(update("UPDATE subscriptions SET status = 'confirmed' WHERE id = $1").await);
+    assert_err!(update("UPDATE subscriptions SET confirmed_at = now() WHERE id = $1").await);
+    assert_eq!(status_of(&db, &pending).await, "pending");
 }
 
 /// The latest Subscription by email is the newest by Subscribed At whatever its status, and only

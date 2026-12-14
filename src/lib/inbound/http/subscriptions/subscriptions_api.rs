@@ -1,6 +1,7 @@
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
 use crate::inbound::http::subscriptions::handlers::confirm::handler::confirm;
 use crate::inbound::http::subscriptions::handlers::unsubscribe::handler::unsubscribe;
+use crate::inbound::http::subscriptions::handlers::unsubscribe::one_click::unsubscribe_one_click;
 use actix_web::Scope;
 use actix_web::web::{get, post, scope};
 
@@ -15,5 +16,10 @@ impl SubscriptionsApiV1 {
         scope("subscriptions")
             .route("/confirm", get().to(confirm::<S>))
             .route("/unsubscribe", post().to(unsubscribe::<S>))
+            // RFC 8058: a mailbox provider's one-click POST to the `List-Unsubscribe` URL.
+            .route(
+                "/unsubscribe/one-click",
+                post().to(unsubscribe_one_click::<S>),
+            )
     }
 }

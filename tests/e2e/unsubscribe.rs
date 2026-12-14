@@ -181,6 +181,39 @@ async fn a_subscriber_unsubscribes_and_can_subscribe_again() {
     assert_eq!(stored_status(&app, first).await, "unsubscribed");
 }
 
+/// RFC 8058: a mailbox provider POSTs `List-Unsubscribe=One-Click` to the URL in the
+/// `List-Unsubscribe` header, with the token in that URL. It ends the Subscription like the
+/// page's Unsubscribe, records one Audit Event, and a second press changes nothing.
+#[tokio::test]
+async fn a_one_click_post_from_a_mailbox_provider_unsubscribes() {
+    let app = spawn_app().await;
+    let owner = owner_token(&app).await;
+    let newsletter = published_newsletter(&app, &owner).await;
+    assert_eq!(subscribe(&app, &newsletter).await, 202);
+    assert_eq!(confirm_latest(&app).await, 200);
+    let subscription = latest_subscription_id(&app).await;
+    let url = format!(
+        "{}/api/v1/subscriptions/unsubscribe/one-click?token={}",
+        app.get_address(),
+        app.unsubscribe_token(subscription)
+    );
+    let press = || {
+        Client::new()
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("List-Unsubscribe=One-Click")
+            .send()
+    };
+
+    let first = press().await.expect("Failed to execute request.");
+    let second = press().await.expect("Failed to execute request.");
+
+    assert_eq!(first.status().as_u16(), 200);
+    assert_eq!(second.status().as_u16(), 200);
+    assert_eq!(stored_status(&app, subscription).await, "unsubscribed");
+    assert_eq!(event_count(&app, "subscription.unsubscribed").await, 1);
+}
+
 #[tokio::test]
 async fn an_unsubscribe_survives_a_restore() {
     let app = spawn_app().await;

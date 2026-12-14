@@ -652,7 +652,7 @@ impl SubscriptionDatastorePort for SubscriptionDatastore {
 
         // A Subscription only ever moves from Pending, so the write names it as a second guard.
         let updated = sqlx::query!(
-            r#"UPDATE subscriptions SET status = $1, updated_at = now()
+            r#"UPDATE subscriptions SET status = $1, confirmed_at = now(), updated_at = now()
             WHERE id = $2 AND status = 'pending'"#,
             subscription.status().as_str(),
             subscription.id().as_uuid(),

@@ -3,6 +3,7 @@ use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
 pub mod email_sender;
+pub mod list_headers;
 pub mod log_email_sender;
 pub mod resend_email_sender;
 

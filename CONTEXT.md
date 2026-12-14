@@ -83,7 +83,7 @@ A Subscription whose Email Address has not been confirmed yet. Nothing is sent t
 _Avoid_: unconfirmed, inactive, new
 
 **Confirmed**:
-A Subscription whose Subscriber has agreed, from their inbox, to receive this Newsletter. Only Confirmed Subscriptions receive the Newsletter.
+A Subscription whose Subscriber has agreed, from their inbox, to receive this Newsletter. Only Confirmed Subscriptions receive the Newsletter. The moment of Confirm is recorded, because an Issue's Audience is the Subscriptions Confirmed at the moment of Send.
 _Avoid_: active, verified, enabled
 
 **Unsubscribed**:
@@ -149,7 +149,7 @@ A Confirmation Token that was never given to any Subscription. Confirming with o
 _Avoid_: invalid token (a malformed token is not even a Confirmation Token), expired token (an Expired Subscription's token is still known)
 
 **Unsubscribe**:
-The Subscriber's own choice to end their Subscription.
+The Subscriber's own choice to end their Subscription. They make it on the unsubscribe page an email links to, or with their mailbox's own Unsubscribe button (one-click, RFC 8058); both are the same Unsubscribe.
 _Avoid_: cancel, opt out, delete
 
 **Removal**:
