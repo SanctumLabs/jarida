@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::actor::Actor;
-use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::newsletter::entities::id::{IssueId, SubscriptionId};
 use crate::domain::shared::ids::{AccountId, NewsletterId};
 
 /// What happened. Names are dotted `<resource>.<event>` strings.
@@ -43,6 +43,9 @@ pub enum AuditAction {
     PublisherReinstated,
     PublisherVerificationResent,
     NewsletterUnpublished,
+    IssueCreated,
+    IssueUpdated,
+    IssueDeleted,
 }
 
 impl AuditAction {
@@ -81,6 +84,9 @@ impl AuditAction {
             AuditAction::PublisherReinstated => "publisher.reinstated",
             AuditAction::PublisherVerificationResent => "publisher.verification_resent",
             AuditAction::NewsletterUnpublished => "newsletter.unpublished",
+            AuditAction::IssueCreated => "issue.created",
+            AuditAction::IssueUpdated => "issue.updated",
+            AuditAction::IssueDeleted => "issue.deleted",
         }
     }
 }
@@ -103,6 +109,13 @@ impl Resource {
     pub fn newsletter(id: &NewsletterId) -> Self {
         Self {
             kind: "newsletter",
+            id: id.as_uuid().to_string(),
+        }
+    }
+
+    pub fn issue(id: &IssueId) -> Self {
+        Self {
+            kind: "issue",
             id: id.as_uuid().to_string(),
         }
     }
@@ -259,6 +272,9 @@ mod tests {
                 "publisher.verification_resent",
             ),
             (AuditAction::NewsletterUnpublished, "newsletter.unpublished"),
+            (AuditAction::IssueCreated, "issue.created"),
+            (AuditAction::IssueUpdated, "issue.updated"),
+            (AuditAction::IssueDeleted, "issue.deleted"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);

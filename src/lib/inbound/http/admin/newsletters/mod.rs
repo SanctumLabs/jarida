@@ -1,4 +1,5 @@
 pub mod handlers;
+pub mod issues;
 
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use actix_web::Scope;

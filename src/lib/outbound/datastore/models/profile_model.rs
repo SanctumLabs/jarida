@@ -1,6 +1,7 @@
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::values::{
-    Country, DisplayName, LegalName, Organisation, PublisherDescription, ReviewStatus, Website,
+    Country, DisplayName, LegalName, Organisation, PostalAddress, PublisherDescription,
+    ReviewStatus, Website,
 };
 use crate::domain::shared::ids::AccountId;
 use anyhow::Context;
@@ -21,6 +22,7 @@ pub struct ProfileRow {
     pub re_review_pending: bool,
     pub review_requested_at: Option<DateTime<Utc>>,
     pub version: i64,
+    pub postal_address: Option<String>,
 }
 
 impl TryFrom<ProfileRow> for PublisherProfile {
@@ -64,6 +66,12 @@ impl TryFrom<ProfileRow> for PublisherProfile {
                 .country
                 .as_deref()
                 .map(Country::new)
+                .transpose()
+                .with_context(context)?,
+            postal_address: row
+                .postal_address
+                .as_deref()
+                .map(PostalAddress::new)
                 .transpose()
                 .with_context(context)?,
             review_status: ReviewStatus::try_from(row.review_status.as_str())

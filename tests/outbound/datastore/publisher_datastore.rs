@@ -19,8 +19,8 @@ use jarida_lib::domain::access::ports::access_datastore::{
 };
 use jarida_lib::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use jarida_lib::domain::access::values::{
-    AccountStatus, DisplayName, LegalName, Organisation, PasswordHash, PublisherDescription,
-    Reason, ReviewStatus, Role, VerificationToken,
+    AccountStatus, DisplayName, LegalName, Organisation, PasswordHash, PostalAddress,
+    PublisherDescription, Reason, ReviewStatus, Role, VerificationToken,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
@@ -246,6 +246,7 @@ fn complete(now: DateTime<Utc>) -> impl FnOnce(&mut PublisherProfile) {
             ProfileChanges {
                 legal_name: Some(LegalName::new(LEGAL_NAME).unwrap()),
                 description: Some(PublisherDescription::new("Maths news").unwrap()),
+                postal_address: Some(PostalAddress::new("1 Ngong Road, Nairobi").unwrap()),
                 ..Default::default()
             },
             now,

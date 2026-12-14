@@ -1,14 +1,15 @@
 use crate::domain::access::entities::publisher_profile::{Change, ProfileChanges};
 use crate::domain::access::values::{
     Country, CountryError, DisplayName, DisplayNameError, LegalName, LegalNameError, Organisation,
-    OrganisationError, PublisherDescription, PublisherDescriptionError, Website, WebsiteError,
+    OrganisationError, PostalAddress, PostalAddressError, PublisherDescription,
+    PublisherDescriptionError, Website, WebsiteError,
 };
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 /// The body of an edit to the caller's Publisher Profile. A field left out is kept. `null`
-/// clears `organisation`, `website` or `country`; the other fields can be replaced but not
-/// cleared.
+/// clears `organisation`, `website` or `country`; the other fields (`postal_address` among them)
+/// can be replaced but not cleared.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct UpdateProfileRequestDto {
     #[serde(default, deserialize_with = "present")]
@@ -23,6 +24,8 @@ pub struct UpdateProfileRequestDto {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     country: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    postal_address: Option<Option<String>>,
 }
 
 /// A field that is in the body, `null` or not: `Some(None)` for `null`. A field that is not in
@@ -54,6 +57,9 @@ pub enum ParseUpdateProfileHttpRequestError {
 
     #[error(transparent)]
     Country(#[from] CountryError),
+
+    #[error(transparent)]
+    PostalAddress(#[from] PostalAddressError),
 }
 
 /// A field that can be replaced but not cleared.
@@ -97,6 +103,7 @@ impl UpdateProfileRequestDto {
             website: change(&self.website, Website::new)?,
             description: replace("description", &self.description, PublisherDescription::new)?,
             country: change(&self.country, Country::new)?,
+            postal_address: replace("postal_address", &self.postal_address, PostalAddress::new)?,
         })
     }
 }
@@ -105,7 +112,7 @@ impl UpdateProfileRequestDto {
 mod tests {
     use super::{ParseUpdateProfileHttpRequestError, UpdateProfileRequestDto};
     use crate::domain::access::entities::publisher_profile::{Change, ProfileChanges};
-    use crate::domain::access::values::{Country, LegalName};
+    use crate::domain::access::values::{Country, LegalName, PostalAddress};
 
     fn parse(body: &str) -> Result<ProfileChanges, ParseUpdateProfileHttpRequestError> {
         serde_json::from_str::<UpdateProfileRequestDto>(body)
@@ -130,6 +137,16 @@ mod tests {
     }
 
     #[test]
+    fn a_postal_address_given_is_set() {
+        let changes = parse(r#"{"postal_address": "1 Ngong Road\nNairobi"}"#).unwrap();
+
+        assert_eq!(
+            changes.postal_address,
+            Some(PostalAddress::new("1 Ngong Road\nNairobi").unwrap())
+        );
+    }
+
+    #[test]
     fn null_clears_an_optional_field() {
         let changes = parse(r#"{"organisation": null, "website": null, "country": null}"#).unwrap();
 
@@ -140,7 +157,12 @@ mod tests {
 
     #[test]
     fn null_on_a_required_field_is_refused() {
-        for field in ["display_name", "legal_name", "description"] {
+        for field in [
+            "display_name",
+            "legal_name",
+            "description",
+            "postal_address",
+        ] {
             let error = parse(&format!(r#"{{"{field}": null}}"#)).unwrap_err();
             assert_eq!(error.to_string(), format!("{field} cannot be cleared"));
         }

@@ -177,7 +177,11 @@ async fn request_review(app: &TestApp, publisher: &str, legal_name: &str) -> Val
         Method::PATCH,
         "/publisher/profile",
         Some(publisher),
-        Some(json!({"legal_name": legal_name, "description": "Notes on computing"})),
+        Some(json!({
+            "legal_name": legal_name,
+            "description": "Notes on computing",
+            "postal_address": "1 Ngong Road\nNairobi"
+        })),
         200,
     )
     .await;
@@ -1099,4 +1103,135 @@ async fn verify_then_suspend_with_the_first_send_failing() {
             .all(|(key, _)| *key == suspended.0 || *key == verified.0),
         "{sent:?}"
     );
+}
+
+/// A Publisher writes, edits, lists and deletes Draft Issues in their own Newsletter; another
+/// Publisher cannot see them; an Admin can read and write them too.
+#[tokio::test]
+async fn publishers_write_draft_issues_in_their_own_newsletters() {
+    let app = spawn_app().await;
+    let Staff { admin, .. } = staff(&app).await;
+    let ada = sign_up_and_verify(&app, PUBLISHER_EMAIL, "Ada").await;
+    let grace = sign_up_and_verify(&app, OTHER_EMAIL, "Grace").await;
+    let newsletter = create(&app, "/publisher", &ada, "Engine Notes").await;
+    let issues = format!("/publisher/newsletters/{newsletter}/issues");
+
+    // An unreviewed Publisher may write Drafts.
+    let first = data(
+        &app,
+        Method::POST,
+        &issues,
+        Some(&ada),
+        Some(json!({"subject": "Issue #1: the engine", "body": "# Hello\n\nIt *works*."})),
+        201,
+    )
+    .await;
+    assert_eq!(first["status"], "draft");
+    let first_id = first["id"].as_str().expect("no data.id").to_string();
+    let second = data(
+        &app,
+        Method::POST,
+        &issues,
+        Some(&ada),
+        Some(json!({"subject": "Issue #2", "body": "More."})),
+        201,
+    )
+    .await;
+    let second_id = second["id"].as_str().expect("no data.id").to_string();
+
+    let edited = data(
+        &app,
+        Method::PATCH,
+        &format!("{issues}/{first_id}"),
+        Some(&ada),
+        Some(json!({"version": first["version"], "body": "# Hello again"})),
+        200,
+    )
+    .await;
+    assert_eq!(edited["subject"], "Issue #1: the engine");
+    assert_eq!(edited["body"], "# Hello again");
+    assert_eq!(edited["version"], 2);
+    // A second save from the same read is refused, and the first edit stays.
+    assert_eq!(
+        status(
+            &app,
+            Method::PATCH,
+            &format!("{issues}/{first_id}"),
+            Some(&ada),
+            Some(json!({"version": first["version"], "body": "# A stale copy"})),
+        )
+        .await,
+        409
+    );
+
+    let listed = data(&app, Method::GET, &issues, Some(&ada), None, 200).await;
+    let ids: Vec<&str> = listed
+        .as_array()
+        .expect("data is not a list")
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [second_id.as_str(), first_id.as_str()]);
+
+    // Another Publisher sees nothing, whichever scope they use.
+    let theirs = format!("/publisher/newsletters/{newsletter}/issues");
+    assert_eq!(
+        status(&app, Method::GET, &theirs, Some(&grace), None).await,
+        404
+    );
+    assert_eq!(
+        status(
+            &app,
+            Method::GET,
+            &format!("{theirs}/{first_id}"),
+            Some(&grace),
+            None
+        )
+        .await,
+        404
+    );
+
+    // An Admin reads and edits them under the admin scope.
+    let as_admin = format!("/admin/newsletters/{newsletter}/issues/{second_id}");
+    let read = data(&app, Method::GET, &as_admin, Some(&admin), None, 200).await;
+    assert_eq!(read["subject"], "Issue #2");
+    data(
+        &app,
+        Method::PATCH,
+        &as_admin,
+        Some(&admin),
+        Some(json!({"version": read["version"], "subject": "Issue #2, edited"})),
+        200,
+    )
+    .await;
+
+    assert_eq!(
+        status(
+            &app,
+            Method::DELETE,
+            &format!("{issues}/{first_id}"),
+            Some(&ada),
+            None
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        status(
+            &app,
+            Method::GET,
+            &format!("{issues}/{first_id}"),
+            Some(&ada),
+            None
+        )
+        .await,
+        404
+    );
+
+    let pool = app.get_test_db().pool();
+    let unmatched = sqlx::query(UNMATCHED_CHANGES)
+        .fetch_all(&pool)
+        .await
+        .expect("Failed to run the detection query.");
+    assert!(unmatched.is_empty(), "unmatched changes: {unmatched:?}");
 }

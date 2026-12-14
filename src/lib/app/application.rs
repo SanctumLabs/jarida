@@ -10,6 +10,7 @@ use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
 use crate::domain::newsletter::delivery_handler::NewsletterDelivery;
+use crate::domain::newsletter::issue_service::IssueService;
 use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
@@ -27,6 +28,7 @@ use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::storage::s3::{S3Config, S3ObjectStorage};
 use crate::outbound::datastore::access_datastore::AccessDatastore;
+use crate::outbound::datastore::issue_datastore::IssueDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::outbox_datastore::OutboxDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
@@ -352,6 +354,9 @@ fn run(
         publisher_service(configuration, postgres_client.clone(), hasher)
             .map_err(std::io::Error::other)?,
     );
+    let issue_service = web::Data::new(IssueService::new(IssueDatastore::new(
+        postgres_client.clone(),
+    )));
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client.clone())
             .map_err(std::io::Error::other)?,
@@ -421,6 +426,7 @@ fn run(
                 access_service.clone(),
                 newsletter_service.clone(),
                 publisher_service.clone(),
+                issue_service.clone(),
                 pending_sign_ups.clone(),
                 sign_up_ip_limit.clone(),
             ))

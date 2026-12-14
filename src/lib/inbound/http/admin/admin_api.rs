@@ -1,6 +1,7 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
 use crate::domain::access::ports::publisher_service::PublisherServicePort;
+use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
 use crate::inbound::http::admin::handlers::invite_admin::handler::invite_admin;
@@ -9,6 +10,7 @@ use crate::inbound::http::admin::handlers::me::handler::me;
 use crate::inbound::http::admin::handlers::remove_account::handler::remove_account;
 use crate::inbound::http::admin::handlers::resend_invite::handler::resend_invite;
 use crate::inbound::http::admin::handlers::revoke_invite::handler::revoke_invite;
+use crate::inbound::http::admin::newsletters::issues::issue_routes;
 use crate::inbound::http::admin::newsletters::newsletter_routes;
 use crate::inbound::http::admin::publishers::publisher_routes;
 use crate::inbound::http::admin::subscriptions::handlers::lookup_subscription::handler::lookup_subscription;
@@ -34,6 +36,7 @@ impl AdminApiV1 {
         N: NewsletterServicePort,
         S: SubscriptionServicePort,
         P: PublisherServicePort,
+        I: IssueServicePort,
     >() -> impl HttpServiceFactory + 'static {
         scope("admin")
             .wrap(from_fn(staff_only::<A, _>))
@@ -45,7 +48,7 @@ impl AdminApiV1 {
             .route("/accounts/{id}", delete().to(remove_account::<A>))
             .service(publisher_routes::<P>())
             .service(
-                newsletter_routes::<N>(scope("/newsletters"))
+                issue_routes::<I>(newsletter_routes::<N>(scope("/newsletters")))
                     .route(
                         "/{id}/subscriptions/lookup",
                         post().to(lookup_subscription::<S>),

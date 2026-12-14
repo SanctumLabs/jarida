@@ -9,6 +9,7 @@ pub mod opaque_token;
 pub mod organisation;
 pub mod password;
 pub mod password_hash;
+pub mod postal_address;
 pub mod publisher_description;
 pub mod reason;
 pub mod refresh_token_lifetime;
@@ -30,6 +31,7 @@ pub use opaque_token::{InviteToken, OpaqueTokenError, RefreshToken, Verification
 pub use organisation::{Organisation, OrganisationError};
 pub use password::{Password, PasswordError};
 pub use password_hash::PasswordHash;
+pub use postal_address::{PostalAddress, PostalAddressError};
 pub use publisher_description::{PublisherDescription, PublisherDescriptionError};
 pub use reason::{Reason, ReasonError};
 pub use refresh_token_lifetime::{RefreshTokenLifetime, RefreshTokenLifetimeError};

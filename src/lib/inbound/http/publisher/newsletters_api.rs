@@ -1,4 +1,6 @@
+use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
+use crate::inbound::http::admin::newsletters::issues::issue_routes;
 use crate::inbound::http::admin::newsletters::newsletter_routes;
 use actix_web::Scope;
 use actix_web::web::scope;
@@ -10,8 +12,8 @@ impl PublisherNewslettersApiV1 {
     /// inside the Publisher scope, whose guard lets only Publishers in. The service sees a
     /// Publisher caller, so it shows them only the Newsletters they own (any other is `404`) and
     /// lets them do only what their Review Status allows.
-    pub fn routes<N: NewsletterServicePort>() -> Scope {
-        newsletter_routes::<N>(scope("/newsletters"))
+    pub fn routes<N: NewsletterServicePort, I: IssueServicePort>() -> Scope {
+        issue_routes::<I>(newsletter_routes::<N>(scope("/newsletters")))
     }
 }
 

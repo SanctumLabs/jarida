@@ -195,7 +195,7 @@ impl NewsletterDatastore {
         skip_all,
         fields(account_id = %owner.as_uuid())
     )]
-    async fn publisher_standing_for_update(
+    pub(crate) async fn publisher_standing_for_update(
         tx: &mut Transaction<'_, Postgres>,
         owner: &AccountId,
     ) -> Result<Option<ReviewStatus>, anyhow::Error> {
