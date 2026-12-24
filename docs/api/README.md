@@ -1,8 +1,10 @@
 # Jarida API
 
 Every route is under `/api/v1`, except the monitoring checks. Request and response bodies are
-JSON. A route that takes a body answers `415` when the request has no
-`Content-Type: application/json`, an empty request included. A response body is an envelope:
+JSON. A route that takes a JSON body answers `415` when the request has no
+`Content-Type: application/json`, an empty request included. That `415` comes from actix-web with
+a plain-text body, not the envelope below (#26). The one-click Unsubscribe route takes a form, not
+JSON, and answers any other body with `400`. A response body is an envelope:
 
 ```json
 { "status_code": 200, "data": { "...": "..." } }
