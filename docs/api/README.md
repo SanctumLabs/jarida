@@ -22,7 +22,7 @@ A `204` has no body.
 | `POST` | `/api/v1/newsletters/{id}/subscriptions` | `{name, email}` | `202`, `400`, `404`, `409`, `429` |
 | `GET` | `/api/v1/subscriptions/confirm?token=<token>` | | `200`, `400`, `404`, `410` |
 | `POST` | `/api/v1/subscriptions/unsubscribe` | `{token}` | `200`, `400`, `404` |
-| `POST` | `/api/v1/subscriptions/unsubscribe/one-click?token=<token>` | form `List-Unsubscribe=One-Click` | `200`, `400` |
+| `POST` | `/api/v1/subscriptions/unsubscribe/one-click?token=<token>` | form `List-Unsubscribe=One-Click` | `200`, `400`, `500` |
 
 - **Subscribing** answers `202 Accepted` with only
   `{"newsletter_id": "<id>", "status": "pending"}`, for a new Subscription and for a resend of a
@@ -86,8 +86,9 @@ POST /api/v1/subscriptions/unsubscribe
 its own Unsubscribe button: a `POST` to the `List-Unsubscribe` URL, with the token in its query
 and the form body `List-Unsubscribe=One-Click` (`application/x-www-form-urlencoded` or
 `multipart/form-data`). It is the same Unsubscribe. Every such request answers `200` with no body,
-whatever the token, so the provider never retries and nobody learns whether a token was issued; a
-missing token or any other body answers `400`. No email carries this URL yet.
+whatever the token, so the provider does not retry and nobody learns whether a token was issued; a
+missing token or any other body answers `400`. A failure on the server's side (the database, for
+example) answers `500`, so the provider retries. No email carries this URL yet.
 
 ## Newsletters
 
