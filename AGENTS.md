@@ -36,11 +36,19 @@ Test each module through its interface, and pick the cheapest seam that exercise
 
 ## Database
 
-- **sqlx `query!` checks SQL at compile time.** With `DATABASE_URL` set (`.env` sets it), every build connects to Postgres. With no database running, build with `SQLX_OFFLINE=true` to use the committed query metadata in `.sqlx/`; CI always builds this way. After adding or changing a `query!`, start the database, run the migrations, run `make db.prepare`, and commit the updated `.sqlx/`.
+- **sqlx `query!` checks SQL at compile time.** With `DATABASE_URL` set (`.env` sets it; it is not committed, `make create.envfile` copies it from `.env.example`), every build connects to Postgres. With no database running, build with `SQLX_OFFLINE=true` to use the committed query metadata in `.sqlx/`; CI always builds this way. After adding or changing a `query!`, start the database, run the migrations, run `make db.prepare`, and commit the updated `.sqlx/`.
 - **Two database roles.** The owner (`DATABASE_URL`, the Postgres user in `compose.yaml`) runs migrations and owns every table. The server connects as `jarida_app` (`database.username`), which owns nothing and cannot run DDL. Provisioning (`scripts/database/postgres/init-db.sh`, and the integration harness) creates the role; migrations never do. Each migration that adds a table grants to `jarida_app` explicitly (`GRANT SELECT, INSERT ON ...`, no `ALTER DEFAULT PRIVILEGES`), and a new table without a grant fails the integration tests, which run the app as `jarida_app`.
 - **Migrations that change rows in an audited table** (`accounts`, `credentials`, `invites`, `audit_events`, `newsletters`, `newsletter_images`, `subscriptions`, `subscribers`, `publisher_profiles`, `verification_tokens`, `issues`) start with `SELECT set_config('jarida.actor', 'migration:<name>', true);`, so `make db.audit.unmatched` does not report them.
 - **`outbox_messages` is deliberately unaudited** (no `record_change()` trigger). Its rows reference audited rows, and each owed email follows the Audit Event of the change that caused it.
 - Schema changes are new files in `migrations/`, created with `make db.migrate.add MIGRATION_NAME=<name>`. Never edit a migration that has already been applied. A migration that reshapes existing tables must carry their existing rows forward.
+
+## Running locally
+
+1. `make create.envfile` writes `.env` from `.env.example`.
+2. `docker compose up -d postgres` starts Postgres and, on first boot, creates the `jarida_app` role. `make docker.up.d PROFILES=database` also starts it, but with a three-node CockroachDB cluster the app does not use.
+3. `make tools.install.slqxcli` once, then `make db.migrate.run` applies `migrations/` as the owner. The server never migrates on start.
+4. `make run` serves the API on `127.0.0.1:8900` with `configuration/local.yaml`. `email.provider` is `log` there, so emails are logged with their links (the confirmation link included) instead of sent.
+5. `cargo run --bin jarida_server -- admin create-owner --email <email>` creates the first Owner, who logs in at `POST /api/v1/auth/login`. `docs/api/README.md` describes every route.
 
 ## Configuration
 
