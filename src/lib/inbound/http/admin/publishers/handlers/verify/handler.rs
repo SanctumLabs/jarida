@@ -148,7 +148,6 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
 
         for body in [
-            None,
             Some("{}"),
             Some(r#"{"expected_version": null}"#),
             Some(r#"{"expected_version": -1}"#),
@@ -157,6 +156,9 @@ mod tests {
             let answer = send(&service, &id, body).await;
             assert_eq!(answer.status, 400, "{body:?}: {}", answer.body);
         }
+        // A request with no body has no Content-Type, which actix-web answers with 415.
+        let answer = send(&service, &id, None).await;
+        assert_eq!(answer.status, 415, "{}", answer.body);
         assert!(service.calls().is_empty(), "{:?}", service.calls());
     }
 }
