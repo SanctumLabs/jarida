@@ -4,3 +4,6 @@
 **/target/
 .env
 .env.docker
+
+# Archify skill, restored by `make diagrams.tools`
+/.claude/skills/archify
