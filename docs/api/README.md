@@ -61,7 +61,7 @@ A `204` has no body.
 ### Unsubscribing
 
 An unsubscribe link is `subscriptions.unsubscribe_url` with `?token=<Unsubscribe Token>` appended
-(`&token=` when the URL already has a query; the service builds it, and no email sends it yet). The token is `<subscription id>.<MAC>`: the MAC is an HMAC-SHA256, under
+(`&token=` when the URL already has a query; the service builds it, and every Issue Email's footer carries it). The token is `<subscription id>.<MAC>`: the MAC is an HMAC-SHA256, under
 `subscriptions.unsubscribe_secret_key`, of the label `jarida.unsubscribe.v1` and a NUL byte
 followed by the Subscription id's 16 bytes, written as 64 lowercase hex characters.
 
@@ -91,7 +91,9 @@ and the form body `List-Unsubscribe=One-Click` (`application/x-www-form-urlencod
 `multipart/form-data`). It is the same Unsubscribe. Every such request answers `200` with no body,
 whatever the token, so the provider does not retry and nobody learns whether a token was issued; a
 missing token or any other body answers `400`. A failure on the server's side (the database, for
-example) answers `500`, so the provider retries. No email carries this URL yet.
+example) answers `500`, so the provider retries. Every Issue Email carries this URL in its
+`List-Unsubscribe` header, with `List-Unsubscribe-Post`, when the application's URL is `https`;
+over plain `http` (local development) the headers are left out.
 
 ## Newsletters
 
