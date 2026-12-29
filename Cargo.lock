@@ -154,7 +154,7 @@ dependencies = [
  "log",
  "memchr",
  "mime",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "serde_plain",
