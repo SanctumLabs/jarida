@@ -1,5 +1,7 @@
 # Subscriber accounts: brief
 
+Status: not started.
+
 Tracked in https://github.com/SanctumLabs/jarida/issues/16.
 
 Project 4 of 4. Not a design yet. Context: `docs/superpowers/specs/2026-11-12-admin-auth-design.md`.

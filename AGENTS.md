@@ -45,11 +45,10 @@ Test each module through its interface, and pick the cheapest seam that exercise
 
 ## Running locally
 
-1. `make create.envfile` writes `.env` from `.env.example`.
-2. `docker compose up -d postgres` starts Postgres and, on first boot, creates the `jarida_app` role. `make docker.up.d PROFILES=database` also starts it, but with a three-node CockroachDB cluster the app does not use.
-3. `make tools.install.slqxcli` once, then `make db.migrate.run` applies `migrations/` as the owner. The server never migrates on start.
-4. `make run` serves the API on `127.0.0.1:8900` with `configuration/local.yaml`. `email.provider` is `log` there, so emails are logged with their links (the confirmation link included) instead of sent.
-5. `cargo run --bin jarida_server -- admin create-owner --email <email>` creates the first Owner, who logs in at `POST /api/v1/auth/login`. `docs/api/README.md` describes every route.
+Follow "Getting started" in [README.md](README.md). Beyond it:
+
+- Start only Postgres, with `docker compose up -d postgres`. The whole `database` profile also starts a three-node CockroachDB cluster the app does not use.
+- `email.provider` is `log` (from `configuration/base.yaml`), so emails are logged instead of sent, with the confirmation link but never an Invite or verification link, which are credentials.
 
 ## Configuration
 

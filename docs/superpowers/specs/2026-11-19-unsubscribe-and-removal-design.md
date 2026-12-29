@@ -1,6 +1,6 @@
 # Unsubscribe and Removal: design
 
-Status: draft for approval · Issue: SanctumLabs/jarida#15 · Follows: Newsletters (SanctumLabs/jarida#22)
+Status: built · Issue: SanctumLabs/jarida#15 · Follows: Newsletters (SanctumLabs/jarida#22)
 
 ## Intent
 
