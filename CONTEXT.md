@@ -95,7 +95,7 @@ A Subscription an Admin ended, by Removal. It is Ended and receives nothing. Not
 _Avoid_: banned, deleted, blocked
 
 **Closed**:
-A Subscription ended because its Newsletter was **Purged**. No one acted on it directly; it is Ended and receives nothing. A Permanently Deleted Newsletter's Subscriptions stay Dormant until it is purged; a sweep that closes them sooner is planned in SanctumLabs/jarida#11.
+A Subscription ended because its Newsletter was **Purged**. No one acted on it directly; it is Ended and receives nothing. A Permanently Deleted Newsletter's Subscriptions stay Dormant until it is purged: nothing closes them sooner.
 _Avoid_: cancelled, archived
 
 **Ended**:
@@ -239,6 +239,7 @@ _Avoid_: publisher account, publisher details, bio
 
 **Review Status**:
 Where a Publisher Profile is in review, apart from the Account Status: **not_submitted** (never sent for review), **awaiting_review** (first review requested), **verified** (an Admin approved it; may publish), **rejected** (an Admin rejected it, with a reason; may not publish), **awaiting_re_review** (was verified, then changed Legal Name or Organisation; live Newsletters stay live) or **suspended** (an Admin suspended the Publisher, with a reason; read-only). Every Review Status but suspended may Unpublish its own live Newsletters; only verified may Publish.
+_Avoid_: approval status, verification status (Verification is about the Email Address)
 
 **Reviewed Publisher**:
 A Publisher whose Review Status is verified or awaiting_re_review: an Admin has looked at them and approved them, even if an edit since awaits a second look. Only a Reviewed Publisher may upload Newsletter Images.
@@ -251,7 +252,6 @@ _Avoid_: new publisher, unverified publisher (Unverified is an Account Status)
 **Unreviewed Newsletter Cap**:
 How many Newsletters that are not Permanently Deleted an Unreviewed Publisher may own: Drafts, Published, Unpublished, and Deleted ones still within their Restore Window. Creating one more is refused until an Admin reviews them. It is configurable; the default is 3.
 _Avoid_: quota, newsletter limit
-_Avoid_: approval status, verification status (Verification is about the Email Address)
 
 **Postal Address**:
 Where a Publisher can be reached by post, printed in the footer of every Issue Email they Send, as anti-spam law (CAN-SPAM) requires. Free text up to 300 characters, line breaks allowed. Required to request review and to Send; changing it never starts a Re-review.
@@ -299,11 +299,11 @@ _Avoid_: login, auth
 
 **Invite**:
 The Owner's offer to make someone an Admin, owed by email. Issuing one stores it and records its email as an Outbox Message in the same step, so inviting succeeds even while the email provider is down; the email follows. It carries an Invite Token. The address of an Active or Removed Publisher Account cannot be invited: an Invite never turns a Publisher into an Admin. The one exception is an Abandoned Sign-up, which an Invite takes over.
+_Avoid_: signup link, registration
 
 **Abandoned Sign-up**:
 An Unverified Publisher Account with no live Verification Token: none is unused, unreplaced and unexpired. No one ever proved they hold its Email Address, so it blocks nothing: signing up again sends a fresh link, and an Owner's Invite takes it over, turning it into an Invited Admin and deleting its Publisher Profile. The takeover is recorded as `account.invited` with the detail `took_over: abandoned_publisher_sign_up`, not as an action of its own, since what happened is an Invite. While a link is live the Invite is refused.
 _Avoid_: expired account, stale sign-up
-_Avoid_: signup link, registration
 
 **Invite Token**:
 The secret in an Invite. It is used once, expires, is stored hashed and is revoked when superseded. It is derived from the id of the Invite's Outbox Message when the Invite is issued (only its digest is stored), and derived again when the email is sent, so the only place it exists is that email.
@@ -338,7 +338,7 @@ _Avoid_: audit event (that is the application's record), history row
 - A **Publisher** signs up and is **Unverified** until their **Verification Token** is used with a chosen password, then **Active**. Their **Publisher Profile** starts **not_submitted**; requesting review moves it to **awaiting_review**, and an **Admin** **Verifies** or rejects it. Only a **verified** **Publisher** may **Publish**; any **Publisher** but a **suspended** one may **Unpublish** their own live **Newsletters**, since taking content down is always safe.
 - A **Newsletter** has one **Owner (of a Newsletter)**. A **Publisher** manages only their own **Newsletters**; **Owners** and **Admins** manage them all, and a **Newsletter** its caller may not manage answers as if it did not exist.
 - Logging in starts a **Session**. Every change made on an **Actor**'s behalf produces an **Audit Event**; the database separately keeps a **Change Record** of each change to an audited row.
-- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Purged**, not when it is Permanently Deleted (a Permanently Deleted Newsletter's Subscriptions stay Dormant until then; sweep planned in SanctumLabs/jarida#11), and no one acts on the Subscription.
+- **Unsubscribe** and **Removal** both end a **Subscription**. What tells them apart is who acted: the **Subscriber** or an **Admin**. **Closing** is the third ending: it happens when the **Newsletter** is **Purged**, not when it is Permanently Deleted (a Permanently Deleted Newsletter's Subscriptions stay Dormant until then), and no one acts on the Subscription.
 
 ## Example dialogue
 

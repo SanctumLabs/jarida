@@ -1,5 +1,7 @@
 # Generic `HttpClient`: design
 
+Status: built.
+
 ## Intent
 
 Jarida talks to outside HTTP servers, starting with Resend for confirmation emails. Today `ResendEmailSender` builds its own `reqwest::Client` and does the URL joining, bearer auth, JSON encoding and error mapping itself. The next step is to point the application at a generic email server that picks the provider, and later at other servers with other auth schemes (OAuth, Basic).

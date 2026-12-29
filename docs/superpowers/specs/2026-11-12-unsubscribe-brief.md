@@ -1,5 +1,7 @@
 # Unsubscribe and Removal: brief
 
+Status: superseded by [the design](2026-11-19-unsubscribe-and-removal-design.md), which is built.
+
 Tracked in https://github.com/SanctumLabs/jarida/issues/15.
 
 Project 3 of 4 (after Newsletters). Not a design yet: it records what was decided while designing project 1. Context: `docs/superpowers/specs/2026-11-12-admin-auth-design.md`.

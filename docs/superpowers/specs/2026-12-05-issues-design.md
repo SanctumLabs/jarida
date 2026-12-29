@@ -1,6 +1,6 @@
 # Newsletter Issues and their delivery: design
 
-Status: approved by the user, 2026-12-05. Implements SanctumLabs/jarida#13 ("Outbox phase 2") on top of the transactional outbox (`2026-11-30-outbox-design.md`, PRs #53-#56). Supersedes the "Phase 2" section of the 2026-11-10 outbox design.
+Status: built (PRs #63, #64, #66-#68); approved by the user, 2026-12-05. Implements SanctumLabs/jarida#13 ("Outbox phase 2") on top of the transactional outbox (`2026-11-30-outbox-design.md`, PRs #53-#56). Supersedes the "Phase 2" section of the 2026-11-10 outbox design.
 
 #13's three blockers are cleared: Admin authentication, Publisher Accounts and Unsubscribe have shipped, and the outbox is on `develop`. What remains is the entity, the operation that sends it, and a fan-out that survives large lists.
 

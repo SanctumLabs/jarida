@@ -4,7 +4,7 @@
 
 .PHONY: db.shell
 db.shell: ## Opens psql inside the local Postgres container, e.g. make db.shell
-	docker compose exec postgres psql -U $${POSTGRES_USER:-jarida-user} -d $${POSTGRES_DB:-jarida-pass}
+	docker compose exec postgres psql -U $${POSTGRES_USER:-jarida-user} -d $${POSTGRES_DB:-jaridadb}
 
 # DATABASE_URL (below) is the owner role: it runs migrations and owns the tables. The app runs as jarida_app.
 DATABASE_USER ?= jarida-user
@@ -12,7 +12,8 @@ DATABASE_PASSWORD ?= jarida-pass
 DATABASE_HOST ?= localhost
 DATABASE_PORT ?= 5432
 DATABASE_NAME ?= jaridadb
-DATABASE_URL ?= postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}
+# The one in .env comes before the default, so that migrations reach the database the build checks queries against.
+DATABASE_URL ?= $(or $(shell sed -n 's/^DATABASE_URL=//p' $(ROOT_DIR)/.env 2>/dev/null | tr -d '"'),postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME})
 
 .PHONY: db.create
 db.create: tools.check.slqxcli ## Creates database. If DATABASE_URL is not provided. this is defaulted. e.g. make db.create DATABASE_URL=postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}
