@@ -263,7 +263,7 @@ A Profile looks like this; unset optional fields are `null`:
 ```json
 { "display_name": "Ada", "legal_name": "Augusta Ada King", "organisation": null,
   "website": "https://ada.example.com", "description": "Notes on computing", "country": "GB",
-  "review_status": "awaiting_review", "review_requested_at": "2026-11-25T10:00:00Z" }
+  "postal_address": "1 Ngong Road\nNairobi", "review_status": "awaiting_review", "review_requested_at": "2026-11-25T10:00:00Z" }
 ```
 
 | Field | Rules |
@@ -274,17 +274,19 @@ A Profile looks like this; unset optional fields are `null`:
 | `website` | Optional, an absolute `http(s)` URL. |
 | `description` | At most 2000 characters: what they will publish. Required for review. |
 | `country` | Optional, an ISO 3166-1 alpha-2 code such as `GB`. |
+| `postal_address` | At most 300 characters, line breaks allowed. Printed in the footer of every Issue Email. Required for review and to Send. |
 
 - **Editing** with `PATCH` replaces each field present and keeps the rest. `null` clears
-  `organisation`, `website` or `country`; `display_name`, `legal_name` and `description` can be
-  replaced but not cleared (`400`). A `409` means the Profile kept changing under the request; try
+  `organisation`, `website` or `country`; `display_name`, `legal_name`, `description` and
+  `postal_address` can be replaced but not cleared (`400`). A `409` means the Profile kept changing under the request; try
   again.
 - On a `verified` Profile, changing `legal_name` or `organisation` moves it to
   `awaiting_re_review`. No other edit changes the Review Status. A `suspended` Publisher may still
   edit; a legal name or organisation change then sends them to re-review when they are reinstated.
 - **Requesting review** is allowed from `not_submitted` or `rejected`, and moves the Profile to
-  `awaiting_review`. Without a legal name and a description it answers
-  `400 these fields are needed for review: legal_name, description` (naming what is missing).
+  `awaiting_review`. Without a legal name, a description and a postal address it
+  answers `400 these fields are needed for review: legal_name, description, postal_address` (naming
+  what is missing).
   From any other Review Status it answers `409`.
 
 ### Review Status
@@ -313,8 +315,8 @@ Newsletter Names are unique across the service, so an unreviewed Publisher may o
 answers `403 your publisher profile must be reviewed before you can create more newsletters`.
 Reviewed Publishers, Owners and Admins have no cap.
 
-"Other writes" are creating, editing, deleting and restoring Newsletters, and removing their
-images.
+"Other writes" are creating, editing, deleting and restoring Newsletters, removing their images, and
+writing and Cancelling [Issues](#issues). Sending an Issue needs `verified`, as publishing does.
 Restoring a Newsletter that was Published when it was deleted publishes it again, so it needs the
 right to publish. Unpublishing never does: taking content down is always safe, so every Publisher
 but a `suspended` one may unpublish their own live Newsletters (one an Admin published for them,
@@ -591,6 +593,85 @@ image goes straight to object storage, in three steps:
 
 `DELETE .../images/{kind}` removes the image.
 
+## Issues
+
+An Issue is one piece of writing a Newsletter sends to its Subscribers. These routes take a bearer
+token and are mounted twice, with the same bodies and answers: under
+`/api/v1/publisher/newsletters/{id}` for the Publisher who owns the Newsletter, and under
+`/api/v1/admin/newsletters/{id}` for Owners and Admins, on any Newsletter.
+
+| Method | Path | Body | Answers |
+|---|---|---|---|
+| `GET` | `/issues?page=&per_page=` | | `200` Issues, `400`, `404` |
+| `POST` | `/issues` | `{subject, body}` | `201` Issue, `400`, `403`, `404`, `409` |
+| `GET` | `/issues/{issue_id}` | | `200` Issue, `404` |
+| `PATCH` | `/issues/{issue_id}` | `{version, subject?, body?}` | `200` Issue, `400`, `403`, `404`, `409` |
+| `DELETE` | `/issues/{issue_id}` | | `204`, `403`, `404`, `409` |
+| `POST` | `/issues/{issue_id}/send` | `{version}` | `202` Issue, `400`, `403`, `404`, `409` |
+| `POST` | `/issues/{issue_id}/cancel` | | `200` Issue, `403`, `404`, `409` |
+
+An Issue looks like this:
+
+```json
+{ "id": "a3c7...", "newsletter_id": "6f1c...", "subject": "Hello", "body": "# Hello\n\nOur first Issue.",
+  "status": "draft", "created_at": "2026-12-29T09:54:10Z", "created_by": "12ef...",
+  "sent_at": null, "sent_by": null, "cancelled_at": null, "cancelled_by": null,
+  "audience_count": 0, "version": 1 }
+```
+
+| Status | Meaning |
+|---|---|
+| `draft` | Being written. The only status that can be edited, deleted or Sent. |
+| `sending` | Sent: its Issue Emails are being recorded in the outbox. The only status that can be Cancelled. |
+| `sent` | Every Issue Email owed for it is recorded. The last of them may still be on their way. Final. |
+| `cancelled` | Stopped while `sending`. Final. |
+
+- **Writing.** `subject` is 1 to 200 characters with no line breaks. `body` is Markdown, at most
+  100 KiB; raw HTML in it is dropped. Both are required to create an Issue, and neither can be
+  cleared. The Newsletter may be in any status but Deleted (`409`). A `suspended` Publisher gets
+  `403` on every write.
+- **`version`** goes up by one with every stored change. An edit and a Send must name the version
+  the caller read. If the Issue changed since, the answer is
+  `409 the issue was changed since version 1; it is now version 2` and nothing is written, so what
+  goes out is what the sender last saw. An edit that changes nothing keeps the version.
+- **Listing** answers newest first. `page` starts at 1; `per_page` is 1 to 100 and defaults to 20.
+- A Newsletter the caller may not manage, an unknown Issue and a malformed id all answer `404`.
+
+### Sending
+
+`POST .../send` answers `202` with the Issue `sending`; a worker then records one Issue Email for
+each Subscription in the Audience, and the outbox relay delivers them. The Audience is the
+Subscriptions that were Confirmed at the moment of Send, so someone who confirms a minute later
+gets the next Issue. Read the Issue again to see it become `sent`; `audience_count` is the number of
+Issue Emails recorded so far. With no Confirmed Subscriptions it ends `sent` with a count of 0.
+
+| Refused with | When |
+|---|---|
+| `403` | The caller is not the Newsletter's owning Account. Staff may write and Cancel a Publisher's Issues, never Send them. |
+| `403` | The caller is a Publisher who is not `verified`. |
+| `409` | The Newsletter is not Published, the Issue is not a `draft`, or `version` is stale. |
+| `409` | There is no Postal Address to print in the footer. A Publisher sets `postal_address` on their [Profile](#the-publisher-api); a Newsletter owned by staff uses the `issues.platform_postal_address` setting. |
+| `400` | The Issue renders to more than 96 KiB of HTML, which with its footer mailbox providers would clip. |
+
+The content and the Postal Address are fixed at Send. Every Issue Email carries both, the
+Subscriber's own [Unsubscribe](#unsubscribing) link in its footer and, when
+`application.base_url` is `https`, the `List-Unsubscribe`, `List-Unsubscribe-Post` and `List-Id`
+headers.
+
+### Stopping a Send
+
+`POST .../cancel` stops an Issue while it is `sending`. It cannot recall an email already delivered,
+and once the Issue is `sent` it answers `409`. A small Audience is recorded within a second or so,
+so in practice Cancel is for large ones.
+
+Unpublishing the Newsletter (or suspending its Publisher) stops an Issue in either status: one still
+`sending` becomes `cancelled`, with `cancelled_by` `null`, and emails not yet delivered are
+discarded. Either way delivery stops within `outbox.bulk.state_ttl_seconds` (30). Emails to a
+Subscription that ends before its turn are discarded too.
+
+Audit Events: `issue.created`, `issue.updated`, `issue.deleted`, `issue.sent`,
+`issue.finished_sending` (Actor: the system) and `issue.cancelled`.
+
 ## Monitoring
 
 | Method | Path | Answers |
@@ -601,19 +682,22 @@ image goes straight to object storage, in three steps:
 ## Configuration
 
 Settings come from `configuration/base.yaml`, then `configuration/<APP_ENVIRONMENT>.yaml`, then
-`APP_` environment variables, with `__` for nesting. The newsletter settings are:
+`APP_` environment variables, with `__` for nesting. [`base.yaml`](../../configuration/base.yaml)
+describes every setting that has a default, those of the outbox, login and logging included. The
+newsletter settings are:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. From 1 to 3650. |
 | `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as Ministack. |
-| `storage.region` | `us-east-1` | |
+| `storage.region` | `eu-west-1` | |
 | `storage.bucket` | `jarida-media` | Bucket the images are stored in. |
 | `storage.force_path_style` | `false` | `true` for Ministack and other stores addressed by path. |
 | `storage.access_key_id` | none | Required. |
 | `storage.secret_access_key` | none | Required. |
 | `storage.cdn_base_url` | none | Required. Absolute `http(s)` URL without query or fragment that objects are served from; an image URL is this, a `/` and the object key. |
 | `storage.upload_expiry_minutes` | `15` | How long a pre-signed upload stays valid. |
+| `issues.platform_postal_address` | none | Printed in the footer of Issue Emails from Newsletters owned by staff. Without it, Sending those answers `409`. |
 | `subscriptions.unsubscribe_secret_key` | none | Required. At least 32 bytes. Signs Unsubscribe Tokens. |
 | `subscriptions.unsubscribe_url` | none | Required, with no default in `base.yaml`; startup fails without it. Absolute `http(s)` URL without a fragment (`https` is required in production): the page an unsubscribe link opens, with `?token=<token>` appended (`&token=` when the URL already has a query). |
 
@@ -712,8 +796,8 @@ Grant anonymous `s3:GetObject` on `newsletters/*` only, so images are readable a
 }
 ```
 
-The `mc anonymous set download` in the local `compose.yaml` is broader (it also allows listing
-the whole bucket) and is for development only.
+The local bucket's policy (`infra/ministack/init-storage.sh`) is broader: it covers every object, not
+only `newsletters/*`. It is for development only.
 
 ## Command line
 
@@ -745,8 +829,8 @@ a checkout, run it with `cargo run --bin jarida_server -- admin create-owner --e
 ## Audit trail
 
 Every change the application makes to `accounts`, `credentials`, `invites`, `newsletters`,
-`newsletter_images`, `subscriptions`, `subscribers`, `publisher_profiles` and
-`verification_tokens` is stored with an Audit Event in the same transaction, and a trigger writes
+`newsletter_images`, `subscriptions`, `subscribers`, `publisher_profiles`, `verification_tokens` and
+`issues` is stored with an Audit Event in the same transaction, and a trigger writes
 a Change Record for every change to those tables (leaving out password and token hashes,
 Subscribers' names and Email Addresses, and a Publisher's legal name), however it was made, and for any update or delete of an Audit Event. A Change Record with no Audit Event in its transaction was made
 outside the application, for example with `psql`. List them as the owner role (not `jarida_app`,

@@ -1,6 +1,6 @@
 # Publisher accounts: design
 
-Status: draft for approval. Roadmap: the Publisher half of "Subscriber and Publisher accounts". Subscriber accounts stay in SanctumLabs/jarida#16.
+Status: built. Roadmap: the Publisher half of "Subscriber and Publisher accounts". Subscriber accounts stay in SanctumLabs/jarida#16.
 
 Related issues:
 - SanctumLabs/jarida#36: identity documents, deferred.

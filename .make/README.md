@@ -1,4 +1,3 @@
 # Make
 
-This contains the makefiles for the project. This includes makefiles that can be used to run the project locally and 
-convenience commands for tooling.
+The targets of the root `Makefile`, one file per subject. Run `make` to list them all.
