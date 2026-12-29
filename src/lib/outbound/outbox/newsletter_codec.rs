@@ -2,7 +2,7 @@ use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::newsletter::entities::id::{IssueId, SubscriptionId};
 use crate::domain::newsletter::outbox::NewsletterOutbox;
 use crate::domain::newsletter::ports::outbox_codec::NewsletterOutboxCodecPort;
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
@@ -16,6 +16,13 @@ const VERSION: i16 = 1;
 struct ConfirmationRequestV1 {
     subscription_id: String,
     token: String,
+}
+
+/// The stored shape of an Issue Email, version 1.
+#[derive(Serialize, Deserialize)]
+struct IssueEmailV1 {
+    issue_id: String,
+    subscription_id: String,
 }
 
 /// A [`NewsletterOutboxCodecPort`] that stores payloads as JSON.
@@ -32,6 +39,19 @@ impl NewsletterOutboxCodecPort for JsonNewsletterCodec {
                 let dto = ConfirmationRequestV1 {
                     subscription_id: subscription_id.as_uuid().to_string(),
                     token: token.to_string(),
+                };
+                EncodedPayload {
+                    version: VERSION,
+                    json: serde_json::to_string(&dto).expect("two plain fields always serialize"),
+                }
+            }
+            NewsletterOutbox::IssueEmail {
+                issue_id,
+                subscription_id,
+            } => {
+                let dto = IssueEmailV1 {
+                    issue_id: issue_id.as_uuid().to_string(),
+                    subscription_id: subscription_id.as_uuid().to_string(),
                 };
                 EncodedPayload {
                     version: VERSION,
@@ -62,6 +82,18 @@ impl NewsletterOutboxCodecPort for JsonNewsletterCodec {
                 Ok(NewsletterOutbox::ConfirmationRequest {
                     subscription_id: SubscriptionId::from(subscription_id),
                     token,
+                })
+            }
+            OutboxKind::NewsletterIssue => {
+                let dto: IssueEmailV1 = serde_json::from_str(&payload.json)
+                    .map_err(|_| anyhow!("malformed newsletter_issue payload"))?;
+                let issue_id = Uuid::parse_str(&dto.issue_id)
+                    .map_err(|_| anyhow!("invalid issue_id in newsletter_issue payload"))?;
+                let subscription_id = Uuid::parse_str(&dto.subscription_id)
+                    .map_err(|_| anyhow!("invalid subscription_id in newsletter_issue payload"))?;
+                Ok(NewsletterOutbox::IssueEmail {
+                    issue_id: IssueId::from(issue_id),
+                    subscription_id: SubscriptionId::from(subscription_id),
                 })
             }
             other => Err(anyhow!(
@@ -102,7 +134,10 @@ mod tests {
         let NewsletterOutbox::ConfirmationRequest {
             subscription_id,
             token,
-        } = request();
+        } = request()
+        else {
+            unreachable!()
+        };
         let encoded = JsonNewsletterCodec.encode(&NewsletterOutbox::ConfirmationRequest {
             subscription_id,
             token: token.clone(),
@@ -163,5 +198,28 @@ mod tests {
             .decode(OutboxKind::ConfirmationRequest, &bad_token)
             .unwrap_err();
         assert!(!format!("{error:#}").contains("sekrit"));
+    }
+
+    #[test]
+    fn an_issue_email_round_trips_with_the_documented_shape() {
+        let original = NewsletterOutbox::IssueEmail {
+            issue_id: IssueId::new(),
+            subscription_id: SubscriptionId::new(),
+        };
+        let encoded = JsonNewsletterCodec.encode(&original);
+
+        let json: serde_json::Value = serde_json::from_str(&encoded.json).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 2);
+        assert_eq!(
+            JsonNewsletterCodec
+                .decode(OutboxKind::NewsletterIssue, &encoded)
+                .unwrap(),
+            original
+        );
+        assert!(
+            JsonNewsletterCodec
+                .decode(OutboxKind::ConfirmationRequest, &encoded)
+                .is_err()
+        );
     }
 }

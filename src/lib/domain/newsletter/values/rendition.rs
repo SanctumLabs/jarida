@@ -1,8 +1,16 @@
 use thiserror::Error;
 
-/// The most bytes a Rendition's HTML may hold. Gmail clips a message whose HTML passes about
-/// 102 KB, so a larger Issue is refused at Send instead of arriving clipped.
-pub const MAX_RENDITION_HTML_BYTES: usize = 100 * 1024;
+/// Where Gmail clips a message's HTML: about 102 KB.
+pub const CLIP_THRESHOLD_BYTES: usize = 102 * 1024;
+
+/// What every Issue Email adds to its Rendition's HTML at most: the footer, with the Postal
+/// Address and the Unsubscribe link. The email adapter's tests hold its worst case under this.
+pub const FOOTER_RESERVE_BYTES: usize = 6 * 1024;
+
+/// The most bytes a Rendition's HTML may hold, so the HTML plus its footer stays under
+/// [CLIP_THRESHOLD_BYTES]: a larger Issue is refused at Send instead of arriving with its
+/// footer (and its Unsubscribe link) clipped.
+pub const MAX_RENDITION_HTML_BYTES: usize = CLIP_THRESHOLD_BYTES - FOOTER_RESERVE_BYTES;
 
 /// An Issue as every Issue Email carries it: HTML and plain text, made from its Body once, at
 /// Send, and never again, so a later change to rendering never alters an Issue already sent.

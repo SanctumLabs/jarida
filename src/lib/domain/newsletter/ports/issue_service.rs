@@ -2,7 +2,7 @@ use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccou
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use crate::domain::newsletter::ports::dto::issue::{
-    CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+    CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError, SendIssueError,
 };
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::values::issue_version::IssueVersion;
@@ -32,6 +32,27 @@ pub trait IssueServicePort: Send + Sync + Clone + 'static {
         expected: IssueVersion,
         changes: IssueChanges,
     ) -> impl Future<Output = Result<Issue, EditIssueError>> + Send;
+
+    /// Sends a Draft at `expected`, the version the caller read: renders it, freezes it and its
+    /// footer Postal Address, and starts recording one Issue Email per Subscription Confirmed
+    /// now. Only the Newsletter's owning Account may Send, while it may Publish, and only to a
+    /// Published Newsletter.
+    fn send(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+        expected: IssueVersion,
+    ) -> impl Future<Output = Result<Issue, SendIssueError>> + Send;
+
+    /// Cancels an Issue that is Sending: Issue Emails not yet delivered are discarded. What was
+    /// delivered cannot be recalled.
+    fn cancel(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> impl Future<Output = Result<Issue, CancelIssueError>> + Send;
 
     /// Deletes a Draft.
     fn delete(

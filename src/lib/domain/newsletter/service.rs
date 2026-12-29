@@ -1004,6 +1004,7 @@ mod tests {
                         subscription_id,
                         token,
                     } => (*subscription_id, token.clone()),
+                    NewsletterOutbox::IssueEmail { .. } => unreachable!("subscribing sends none"),
                 })
                 .collect()
         }

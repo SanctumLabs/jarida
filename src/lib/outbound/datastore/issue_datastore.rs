@@ -5,6 +5,7 @@ use anyhow::Context;
 use sqlx::{Postgres, Transaction};
 
 use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
+use crate::domain::access::values::PostalAddress;
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
@@ -46,6 +47,20 @@ impl IssueDatastore {
         expected_standing: Option<&PublisherStanding>,
         event: &AuditEvent,
     ) -> Result<Transaction<'static, Postgres>, SaveIssueError> {
+        self.begin_requiring(newsletter_id, owner, expected_standing, event, false)
+            .await
+    }
+
+    /// [Self::begin], and with `require_published` also refuses a Newsletter that is not
+    /// Published, under the same lock.
+    async fn begin_requiring(
+        &self,
+        newsletter_id: &NewsletterId,
+        owner: &AccountId,
+        expected_standing: Option<&PublisherStanding>,
+        event: &AuditEvent,
+        require_published: bool,
+    ) -> Result<Transaction<'static, Postgres>, SaveIssueError> {
         let mut tx = self.client.begin_transaction().await?;
         if let Some(expected) = expected_standing {
             let stored = NewsletterDatastore::publisher_standing_for_update(&mut tx, owner).await?;
@@ -65,10 +80,72 @@ impl IssueDatastore {
         .with_context(|| format!("failed to lock newsletter {}", newsletter_id.as_uuid()))?;
         match status.as_deref() {
             None | Some("deleted" | "purged") => return Err(SaveIssueError::NewsletterDeleted),
+            Some("published") => {}
+            Some(_) if require_published => return Err(SaveIssueError::NewsletterNotPublished),
             Some(_) => {}
         }
         audit::record(&mut tx, event).await?;
         Ok(tx)
+    }
+
+    /// The Issue `id` as `tx` sees it.
+    pub(crate) async fn find_in(
+        tx: &mut Transaction<'static, Postgres>,
+        id: &IssueId,
+    ) -> Result<Option<Issue>, anyhow::Error> {
+        sqlx::query_as!(
+            IssueRow,
+            r#"SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,
+                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,
+                i.rendered_text, i.postal_address, i.version,
+                coalesce(f.audience_count, 0) AS "audience_count!"
+            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            WHERE i.id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .with_context(|| format!("failed to look up issue {}", id.as_uuid()))?
+        .map(Issue::try_from)
+        .transpose()
+    }
+
+    /// Stores `issue` over `read`, refusing with [SaveIssueError::Changed] unless the stored
+    /// Issue is still at `read`'s version.
+    pub(crate) async fn write(
+        tx: &mut Transaction<'static, Postgres>,
+        issue: &Issue,
+        read: &Issue,
+    ) -> Result<(), SaveIssueError> {
+        let rendition = issue.rendition();
+        let updated = sqlx::query!(
+            r#"UPDATE issues SET
+                subject = $3, body = $4, status = $5, sent_at = $6, sent_by = $7,
+                cancelled_at = $8, cancelled_by = $9, rendered_html = $10, rendered_text = $11,
+                version = $12, postal_address = $13, updated_at = now()
+            WHERE id = $1 AND version = $2"#,
+            issue.id().as_uuid(),
+            version(read)?,
+            issue.subject().as_ref(),
+            issue.body().as_ref(),
+            issue.status().as_str(),
+            issue.sent().map(|s| s.at),
+            issue.sent().map(|s| s.by.as_uuid()),
+            issue.cancelled().map(|s| s.at),
+            issue.cancelled().and_then(|c| c.by.map(|by| by.as_uuid())),
+            rendition.map(|r| r.html()),
+            rendition.map(|r| r.text()),
+            version(issue)?,
+            issue.postal_address().map(AsRef::<str>::as_ref),
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to update issue {}", issue.id().as_uuid()))?
+        .rows_affected();
+        if updated == 0 {
+            return Err(SaveIssueError::Changed);
+        }
+        Ok(())
     }
 
     async fn commit(
@@ -133,33 +210,7 @@ impl IssueDatastorePort for IssueDatastore {
         let mut tx = self
             .begin(issue.newsletter_id(), owner, expected_standing, event)
             .await?;
-        let rendition = issue.rendition();
-        let updated = sqlx::query!(
-            r#"UPDATE issues SET
-                subject = $3, body = $4, status = $5, sent_at = $6, sent_by = $7,
-                cancelled_at = $8, cancelled_by = $9, rendered_html = $10, rendered_text = $11,
-                version = $12, updated_at = now()
-            WHERE id = $1 AND version = $2"#,
-            issue.id().as_uuid(),
-            version(read)?,
-            issue.subject().as_ref(),
-            issue.body().as_ref(),
-            issue.status().as_str(),
-            issue.sent().map(|s| s.at),
-            issue.sent().map(|s| s.by.as_uuid()),
-            issue.cancelled().map(|s| s.at),
-            issue.cancelled().map(|s| s.by.as_uuid()),
-            rendition.map(|r| r.html()),
-            rendition.map(|r| r.text()),
-            version(issue)?,
-        )
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("failed to update issue {}", issue.id().as_uuid()))?
-        .rows_affected();
-        if updated == 0 {
-            return Err(SaveIssueError::Changed);
-        }
+        Self::write(&mut tx, issue, read).await?;
         Self::commit(tx, issue).await
     }
 
@@ -192,6 +243,81 @@ impl IssueDatastorePort for IssueDatastore {
         Self::commit(tx, issue).await
     }
 
+    #[tracing::instrument(
+        name = "Send an issue in the database",
+        skip_all,
+        fields(issue_id = %issue.id().as_uuid())
+    )]
+    async fn send(
+        &self,
+        issue: &Issue,
+        read: &Issue,
+        owner: &AccountId,
+        expected_standing: Option<&PublisherStanding>,
+        event: &AuditEvent,
+    ) -> Result<(), SaveIssueError> {
+        let sent = issue
+            .sent()
+            .ok_or_else(|| anyhow::anyhow!("issue {} is not Sending", issue.id().as_uuid()))?;
+        let mut tx = self
+            .begin_requiring(issue.newsletter_id(), owner, expected_standing, event, true)
+            .await?;
+        Self::write(&mut tx, issue, read).await?;
+        sqlx::query!(
+            r#"INSERT INTO issue_fanouts (issue_id, newsletter_id, sent_at) VALUES ($1, $2, $3)"#,
+            issue.id().as_uuid(),
+            issue.newsletter_id().as_uuid(),
+            sent.at,
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to start the fan-out of issue {}",
+                issue.id().as_uuid()
+            )
+        })?;
+        Self::commit(tx, issue).await
+    }
+
+    async fn postal_address_of(
+        &self,
+        owner: &AccountId,
+    ) -> Result<Option<PostalAddress>, anyhow::Error> {
+        let stored = sqlx::query_scalar!(
+            r#"SELECT postal_address FROM publisher_profiles WHERE account_id = $1"#,
+            owner.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to read the postal address of {}", owner.as_uuid()))?
+        .flatten();
+        stored
+            .as_deref()
+            .map(PostalAddress::new)
+            .transpose()
+            .with_context(|| format!("the postal address of {} is invalid", owner.as_uuid()))
+    }
+
+    #[tracing::instrument(name = "Find an issue by id in the database", skip_all, fields(issue_id = %id.as_uuid()))]
+    async fn find_by_id(&self, id: &IssueId) -> Result<Option<Issue>, anyhow::Error> {
+        sqlx::query_as!(
+            IssueRow,
+            r#"SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,
+                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,
+                i.rendered_text, i.postal_address, i.version,
+                coalesce(f.audience_count, 0) AS "audience_count!"
+            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            WHERE i.id = $1"#,
+            id.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to look up issue {}", id.as_uuid()))?
+        .map(Issue::try_from)
+        .transpose()
+    }
+
     async fn find_newsletter(
         &self,
         id: &NewsletterId,
@@ -211,9 +337,12 @@ impl IssueDatastorePort for IssueDatastore {
     ) -> Result<Option<Issue>, anyhow::Error> {
         sqlx::query_as!(
             IssueRow,
-            r#"SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,
-                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version
-            FROM issues WHERE id = $1 AND newsletter_id = $2"#,
+            r#"SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,
+                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,
+                i.rendered_text, i.postal_address, i.version,
+                coalesce(f.audience_count, 0) AS "audience_count!"
+            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            WHERE i.id = $1 AND i.newsletter_id = $2"#,
             id.as_uuid(),
             newsletter_id.as_uuid(),
         )
@@ -237,10 +366,13 @@ impl IssueDatastorePort for IssueDatastore {
         let offset = i64::try_from(page.offset()).context("page offset is too large")?;
         sqlx::query_as!(
             IssueRow,
-            r#"SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,
-                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version
-            FROM issues WHERE newsletter_id = $1
-            ORDER BY created_at DESC, id DESC
+            r#"SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,
+                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,
+                i.rendered_text, i.postal_address, i.version,
+                coalesce(f.audience_count, 0) AS "audience_count!"
+            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            WHERE i.newsletter_id = $1
+            ORDER BY i.created_at DESC, i.id DESC
             LIMIT $2 OFFSET $3"#,
             newsletter_id.as_uuid(),
             i64::from(page.per_page()),

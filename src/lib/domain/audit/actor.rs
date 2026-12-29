@@ -9,15 +9,19 @@ pub enum Actor {
     Cli { os_user: String },
     /// A Subscriber acting through Subscribe or Confirm.
     Subscriber(SubscriberId),
+    /// A background process finishing work an Actor started, such as the Issue fan-out
+    /// marking an Issue Sent. `process` names it.
+    System { process: &'static str },
 }
 
 impl Actor {
-    /// `"account"`, `"cli"` or `"subscriber"`, as stored in `audit_events.actor_kind`.
+    /// `"account"`, `"cli"`, `"subscriber"` or `"system"`, as stored in `audit_events.actor_kind`.
     pub fn kind(&self) -> &'static str {
         match self {
             Actor::Account(_) => "account",
             Actor::Cli { .. } => "cli",
             Actor::Subscriber(_) => "subscriber",
+            Actor::System { .. } => "system",
         }
     }
 
@@ -25,7 +29,7 @@ impl Actor {
     pub fn account_id(&self) -> Option<&AccountId> {
         match self {
             Actor::Account(id) => Some(id),
-            Actor::Cli { .. } | Actor::Subscriber(_) => None,
+            Actor::Cli { .. } | Actor::Subscriber(_) | Actor::System { .. } => None,
         }
     }
 
@@ -33,24 +37,36 @@ impl Actor {
     pub fn subscriber_id(&self) -> Option<&SubscriberId> {
         match self {
             Actor::Subscriber(id) => Some(id),
-            Actor::Account(_) | Actor::Cli { .. } => None,
+            Actor::Account(_) | Actor::Cli { .. } | Actor::System { .. } => None,
         }
     }
 
     /// The OS user, when the actor is the CLI.
     pub fn os_user(&self) -> Option<&str> {
         match self {
-            Actor::Account(_) | Actor::Subscriber(_) => None,
+            Actor::Account(_) | Actor::Subscriber(_) | Actor::System { .. } => None,
             Actor::Cli { os_user } => Some(os_user),
         }
     }
 
-    /// `account:<uuid>`, `cli:<os_user>` or `subscriber:<uuid>`, the value of the `jarida.actor` setting.
+    /// What `audit_events.actor_detail` holds: the OS user of the CLI, or the process of a
+    /// System actor.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Actor::Account(_) | Actor::Subscriber(_) => None,
+            Actor::Cli { os_user } => Some(os_user),
+            Actor::System { process } => Some(process),
+        }
+    }
+
+    /// `account:<uuid>`, `cli:<os_user>`, `subscriber:<uuid>` or `system:<process>`, the value of
+    /// the `jarida.actor` setting.
     pub fn as_setting(&self) -> String {
         match self {
             Actor::Account(id) => format!("account:{}", id.as_uuid()),
             Actor::Cli { os_user } => format!("cli:{os_user}"),
             Actor::Subscriber(id) => format!("subscriber:{}", id.as_uuid()),
+            Actor::System { process } => format!("system:{process}"),
         }
     }
 }
@@ -77,6 +93,15 @@ mod tests {
         assert_eq!(cli.as_setting(), "cli:deploy");
         assert_eq!(cli.account_id(), None);
         assert_eq!(cli.os_user(), Some("deploy"));
+        assert_eq!(cli.detail(), Some("deploy"));
+
+        let system = Actor::System {
+            process: "issue_fanout",
+        };
+        assert_eq!(system.kind(), "system");
+        assert_eq!(system.as_setting(), "system:issue_fanout");
+        assert_eq!(system.detail(), Some("issue_fanout"));
+        assert_eq!(system.os_user(), None);
     }
 
     #[test]

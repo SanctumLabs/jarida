@@ -5,7 +5,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use claims::{assert_matches, assert_none};
 use jarida_lib::domain::access::entities::account::Account;
 use jarida_lib::domain::access::ports::access_datastore::AccessDatastorePort;
-use jarida_lib::domain::access::values::PasswordHash;
+use jarida_lib::domain::access::values::{PasswordHash, PostalAddress};
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use jarida_lib::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
@@ -86,6 +86,10 @@ async fn newsletter(db: &TestDb, owner: AccountId, raw_name: &str) -> Newsletter
         .await
         .unwrap();
     newsletter
+}
+
+fn address() -> PostalAddress {
+    PostalAddress::new("1 Main Street\nNairobi").unwrap()
 }
 
 fn stamp(by: AccountId, at: DateTime<Utc>) -> Stamp {
@@ -187,7 +191,7 @@ async fn an_issue_reads_back_whole_in_every_status() {
     let read = issue.clone();
     let rendition = Rendition::new("<h1>Hello</h1>".into(), "Hello".into()).unwrap();
     issue
-        .begin_sending(rendition, stamp(f.owner, Utc::now()))
+        .begin_sending(rendition, address(), stamp(f.owner, Utc::now()))
         .unwrap();
     update(&f, &issue, &read).await.unwrap();
     assert_eq!(
@@ -222,6 +226,7 @@ async fn an_update_from_a_stale_version_is_refused_and_stores_nothing() {
     stale
         .begin_sending(
             Rendition::new("<p>x</p>".into(), "x".into()).unwrap(),
+            address(),
             stamp(f.owner, Utc::now()),
         )
         .unwrap();
@@ -338,6 +343,7 @@ async fn only_a_draft_is_deleted() {
     sending
         .begin_sending(
             Rendition::new("<p>x</p>".into(), "x".into()).unwrap(),
+            address(),
             stamp(f.owner, Utc::now()),
         )
         .unwrap();
@@ -407,4 +413,41 @@ async fn issues_are_listed_newest_first_one_page_at_a_time() {
     assert_eq!(subjects(&f, 1).await, ["Issue 4", "Issue 3"]);
     assert_eq!(subjects(&f, 2).await, ["Issue 2", "Issue 1"]);
     assert_eq!(subjects(&f, 3).await, ["Issue 0"]);
+}
+
+#[tokio::test]
+async fn a_send_to_a_newsletter_that_is_not_published_stores_nothing() {
+    let f = fixture().await;
+    let mut issue = draft(&f, "First", Utc::now());
+    insert(&f, &issue).await;
+    let read = issue.clone();
+    issue
+        .begin_sending(
+            Rendition::new("<p>Hi</p>".into(), "Hi".into()).unwrap(),
+            address(),
+            stamp(f.owner, Utc::now()),
+        )
+        .unwrap();
+
+    let result = f
+        .store
+        .send(
+            &issue,
+            &read,
+            &f.owner,
+            None,
+            &event(&f, AuditAction::IssueSent, &issue),
+        )
+        .await;
+
+    assert_matches!(result, Err(SaveIssueError::NewsletterNotPublished));
+    assert_eq!(
+        f.store.find(f.newsletter.id(), issue.id()).await.unwrap(),
+        Some(read)
+    );
+    let fanouts: i64 = sqlx::query_scalar("SELECT count(*) FROM issue_fanouts")
+        .fetch_one(&f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(fanouts, 0);
 }

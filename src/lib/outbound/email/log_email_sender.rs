@@ -2,6 +2,7 @@ use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
+use crate::domain::newsletter::ports::issue_mailer::{IssueEmail, IssueMailerPort};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::enums::SendError;
@@ -47,6 +48,25 @@ impl ConfirmationMailerPort for LogEmailSender {
             subject = %confirmation_subject(newsletter),
             link = %confirmation_link(&self.base_url, token),
             "email.provider is log, so the confirmation request was logged instead of sent"
+        );
+        Ok(())
+    }
+}
+
+impl IssueMailerPort for LogEmailSender {
+    async fn send_issue(
+        &self,
+        key: &OutboxMessageId,
+        subscriber: &Subscriber,
+        email: IssueEmail<'_>,
+    ) -> Result<(), SendError> {
+        // The unsubscribe links carry the Subscription's token, so they are not logged.
+        tracing::info!(
+            message_id = %key.as_uuid(),
+            subscriber_id = %subscriber.id().as_uuid(),
+            newsletter_id = %email.newsletter_id.as_uuid(),
+            subject = %email.subject.as_ref(),
+            "email.provider is log, so the issue email was logged instead of sent"
         );
         Ok(())
     }

@@ -3,10 +3,12 @@ An Issue: one piece of writing a Newsletter sends to its Subscribers.
 
 An Issue is written as a Draft, and only a Draft can be edited or deleted. Send moves it to
 Sending, freezing its Rendition; it becomes Sent once every Issue Email owed for it is recorded,
-or Cancelled if stopped first. Sent and Cancelled are final. Who may do each of these is decided
+or Cancelled if stopped first: by an Account, or by the fan-out when the Newsletter stops being
+Published mid-Send. Sent and Cancelled are final. Who may do each of these is decided
 by the service, not here.
 */
 
+use crate::domain::access::values::PostalAddress;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
@@ -14,7 +16,19 @@ use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_subject::IssueSubject;
 use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::rendition::Rendition;
+use crate::domain::shared::ids::AccountId;
+use chrono::{DateTime, Utc};
 use thiserror::Error;
+
+/// When an Issue was Cancelled, and by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancellation {
+    pub at: DateTime<Utc>,
+    /// The Account that Cancelled it; `None` when the fan-out Cancelled it because its
+    /// Newsletter stopped being Published (Unpublished, Deleted, or its Publisher Suspended)
+    /// while it was Sending.
+    pub by: Option<AccountId>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -27,9 +41,12 @@ pub struct Issue {
     /// The moment of Send, and who Sent it. Its time decides the Audience. Set from Sending on.
     sent: Option<Stamp>,
     /// Set exactly while Cancelled.
-    cancelled: Option<Stamp>,
+    cancelled: Option<Cancellation>,
     /// Set from Sending on.
     rendition: Option<Rendition>,
+    /// The Postal Address printed in every Issue Email's footer, frozen at Send. Set from
+    /// Sending on.
+    postal_address: Option<PostalAddress>,
     /// How many Issue Emails have been recorded for it so far.
     audience_count: u64,
     /// Moves to the next version with every change below that changes anything.
@@ -66,6 +83,7 @@ impl Issue {
             sent: None,
             cancelled: None,
             rendition: None,
+            postal_address: None,
             audience_count: 0,
             version: IssueVersion::FIRST,
         }
@@ -81,8 +99,9 @@ impl Issue {
         status: IssueStatus,
         created: Stamp,
         sent: Option<Stamp>,
-        cancelled: Option<Stamp>,
+        cancelled: Option<Cancellation>,
         rendition: Option<Rendition>,
+        postal_address: Option<PostalAddress>,
         audience_count: u64,
         version: IssueVersion,
     ) -> Self {
@@ -96,6 +115,7 @@ impl Issue {
             sent,
             cancelled,
             rendition,
+            postal_address,
             audience_count,
             version,
         }
@@ -128,16 +148,18 @@ impl Issue {
         self.require(IssueStatus::Draft)
     }
 
-    /// Send: a Draft becomes Sending, with its Rendition frozen and the moment that decides its
-    /// Audience.
+    /// Send: a Draft becomes Sending, with its Rendition and footer Postal Address frozen, and
+    /// the moment that decides its Audience.
     pub fn begin_sending(
         &mut self,
         rendition: Rendition,
+        postal_address: PostalAddress,
         sent: Stamp,
     ) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Draft)?;
         self.status = IssueStatus::Sending;
         self.rendition = Some(rendition);
+        self.postal_address = Some(postal_address);
         self.sent = Some(sent);
         self.version = self.version.next();
         Ok(())
@@ -147,7 +169,20 @@ impl Issue {
     pub fn cancel(&mut self, cancelled: Stamp) -> Result<(), WrongIssueStatus> {
         self.require(IssueStatus::Sending)?;
         self.status = IssueStatus::Cancelled;
-        self.cancelled = Some(cancelled);
+        self.cancelled = Some(Cancellation {
+            at: cancelled.at,
+            by: Some(cancelled.by),
+        });
+        self.version = self.version.next();
+        Ok(())
+    }
+
+    /// Cancels it with no Account acting, because its Newsletter stopped being Published while
+    /// it was Sending: nobody may receive it any more.
+    pub fn withdraw(&mut self, at: DateTime<Utc>) -> Result<(), WrongIssueStatus> {
+        self.require(IssueStatus::Sending)?;
+        self.status = IssueStatus::Cancelled;
+        self.cancelled = Some(Cancellation { at, by: None });
         self.version = self.version.next();
         Ok(())
     }
@@ -196,12 +231,16 @@ impl Issue {
         self.sent.as_ref()
     }
 
-    pub fn cancelled(&self) -> Option<&Stamp> {
+    pub fn cancelled(&self) -> Option<&Cancellation> {
         self.cancelled.as_ref()
     }
 
     pub fn rendition(&self) -> Option<&Rendition> {
         self.rendition.as_ref()
+    }
+
+    pub fn postal_address(&self) -> Option<&PostalAddress> {
+        self.postal_address.as_ref()
     }
 
     pub fn version(&self) -> IssueVersion {
@@ -240,6 +279,10 @@ mod tests {
         IssueBody::new(raw).unwrap()
     }
 
+    fn address() -> crate::domain::access::values::PostalAddress {
+        crate::domain::access::values::PostalAddress::new("1 Main Street\nNairobi").unwrap()
+    }
+
     fn rendition() -> Rendition {
         Rendition::new("<p>Hi</p>".into(), "Hi".into()).unwrap()
     }
@@ -251,7 +294,9 @@ mod tests {
     fn in_status(status: IssueStatus) -> Issue {
         let mut issue = draft();
         if status != Draft {
-            issue.begin_sending(rendition(), stamp(1)).unwrap();
+            issue
+                .begin_sending(rendition(), address(), stamp(1))
+                .unwrap();
         }
         match status {
             Sent => issue.finish_sending().unwrap(),
@@ -299,7 +344,7 @@ mod tests {
     fn send_freezes_the_rendition_and_stamps_the_moment() {
         let mut issue = draft();
         let sent = stamp(1);
-        issue.begin_sending(rendition(), sent).unwrap();
+        issue.begin_sending(rendition(), address(), sent).unwrap();
         assert_eq!(issue.status(), Sending);
         assert_eq!(issue.sent(), Some(&sent));
         assert_eq!(issue.rendition(), Some(&rendition()));
@@ -310,10 +355,25 @@ mod tests {
         for status in [Sending, Sent, Cancelled] {
             let mut issue = in_status(status);
             assert_eq!(
-                issue.begin_sending(rendition(), stamp(3)),
+                issue.begin_sending(rendition(), address(), stamp(3)),
                 Err(WrongIssueStatus(status))
             );
         }
+    }
+
+    #[test]
+    fn a_withdrawn_issue_is_cancelled_by_no_account() {
+        let mut issue = in_status(Sending);
+        let before = issue.version();
+
+        issue.withdraw(stamp(3).at).unwrap();
+
+        assert_eq!(issue.status(), Cancelled);
+        assert_eq!(
+            issue.cancelled().map(|c| (c.at, c.by)),
+            Some((stamp(3).at, None))
+        );
+        assert_eq!(issue.version(), before.next());
     }
 
     #[test]
@@ -322,6 +382,7 @@ mod tests {
             let mut issue = in_status(status);
             assert_eq!(issue.cancel(stamp(3)), Err(WrongIssueStatus(status)));
             assert_eq!(issue.finish_sending(), Err(WrongIssueStatus(status)));
+            assert_eq!(issue.withdraw(stamp(3).at), Err(WrongIssueStatus(status)));
             assert_eq!(issue.status(), status);
         }
         let cancelled = in_status(Cancelled);

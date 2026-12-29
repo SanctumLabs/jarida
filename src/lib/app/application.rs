@@ -1,4 +1,5 @@
 use crate::app::config::email_settings::EmailProvider;
+use crate::app::config::issue_settings::IssueSettings;
 use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
@@ -10,6 +11,8 @@ use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
 use crate::domain::newsletter::delivery_handler::NewsletterDelivery;
+use crate::domain::newsletter::issue_delivery::IssueDelivery;
+use crate::domain::newsletter::issue_fanout::IssueFanout;
 use crate::domain::newsletter::issue_service::IssueService;
 use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
@@ -23,6 +26,7 @@ use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
 use crate::inbound::http::request_span::RedactingRootSpanBuilder;
+use crate::inbound::worker::issue_fanout::run_issue_fanout;
 use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
@@ -30,14 +34,18 @@ use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::storage::s3::{S3Config, S3ObjectStorage};
 use crate::outbound::datastore::access_datastore::AccessDatastore;
 use crate::outbound::datastore::issue_datastore::IssueDatastore;
+use crate::outbound::datastore::issue_delivery_datastore::IssueDeliveryDatastore;
+use crate::outbound::datastore::issue_fanout_datastore::IssueFanoutDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::outbox_datastore::OutboxDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use crate::outbound::email::email_sender::EmailSender;
+use crate::outbound::email::issue_email::IssueLinks;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use crate::outbound::outbox::access_codec::JsonAccessCodec;
 use crate::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
+use crate::outbound::rendering::markdown_renderer::MarkdownRenderer;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
@@ -180,6 +188,7 @@ fn start_outbox_relay(
     postgres: PostgresClient,
     email_sender: EmailSender,
     confirmation_window: ConfirmationWindow,
+    unsubscribe_tokens: HmacUnsubscribeTokens,
 ) -> anyhow::Result<Option<Relay>> {
     let outbox = &configuration.outbox;
     let send_timeout = match configuration.email.provider {
@@ -198,7 +207,13 @@ fn start_outbox_relay(
     if !announce_relay(outbox) {
         return Ok(None);
     }
-    let handler = email_delivery(&postgres, email_sender, confirmation_window, token_key);
+    let handler = email_delivery(
+        &postgres,
+        email_sender,
+        confirmation_window,
+        token_key,
+        unsubscribe_tokens,
+    );
     let service = OutboxService::new(
         OutboxDatastore::new(postgres),
         PanicIsolated::new(handler, delivery_deadline(send_timeout)),
@@ -217,6 +232,7 @@ fn email_delivery(
     email_sender: EmailSender,
     confirmation_window: ConfirmationWindow,
     token_key: secrecy::SecretString,
+    unsubscribe_tokens: HmacUnsubscribeTokens,
 ) -> impl DeliveryHandlerPort {
     EmailDelivery::new(
         NewsletterDelivery::new(
@@ -224,6 +240,12 @@ fn email_delivery(
             email_sender.clone(),
             JsonNewsletterCodec,
             confirmation_window,
+        ),
+        IssueDelivery::new(
+            IssueDeliveryDatastore::new(postgres.clone()),
+            unsubscribe_tokens,
+            email_sender.clone(),
+            JsonNewsletterCodec,
         ),
         AccessDelivery::new(
             AccessDatastore::new(postgres.clone()),
@@ -233,6 +255,32 @@ fn email_delivery(
             OutboxDatastore::new(postgres.clone()),
         ),
     )
+}
+
+/// Starts the Issue fan-out worker when `issues.fanout_enabled`. The settings are validated
+/// either way, so a bad chunk size or lease fails startup on every instance.
+///
+/// # Errors
+/// Returns an error if the chunk size, poll interval or lease is invalid.
+fn start_issue_fanout(
+    issues: &IssueSettings,
+    postgres: PostgresClient,
+) -> anyhow::Result<Option<BackgroundTask>> {
+    let (chunk_size, poll, lease) = issues.fanout()?;
+    if !issues.fanout_enabled {
+        tracing::warn!(
+            "issue fan-out disabled on this instance; sent issues stay sending until an instance with it enabled picks them up"
+        );
+        return Ok(None);
+    }
+    let fanout = IssueFanout::new(
+        IssueFanoutDatastore::new(postgres, JsonNewsletterCodec),
+        chunk_size,
+        lease,
+    );
+    Ok(Some(BackgroundTask(tokio::spawn(run_issue_fanout(
+        fanout, poll,
+    )))))
 }
 
 /// How often finished outbox messages past their retention are deleted.
@@ -339,7 +387,7 @@ fn run(
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
-        unsubscribe_tokens,
+        unsubscribe_tokens.clone(),
         unsubscribe_url,
         confirmation_window,
         confirmation_request_limit,
@@ -355,9 +403,14 @@ fn run(
         publisher_service(configuration, postgres_client.clone(), hasher)
             .map_err(std::io::Error::other)?,
     );
-    let issue_service = web::Data::new(IssueService::new(IssueDatastore::new(
-        postgres_client.clone(),
-    )));
+    let issue_service = web::Data::new(IssueService::new(
+        IssueDatastore::new(postgres_client.clone()),
+        MarkdownRenderer::new(),
+        configuration
+            .issues
+            .platform_postal_address()
+            .map_err(std::io::Error::other)?,
+    ));
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client.clone())
             .map_err(std::io::Error::other)?,
@@ -380,12 +433,20 @@ fn run(
             .map_err(std::io::Error::other)?,
     );
 
+    // Sent Issues' fan-outs record their Issue Emails for the relay to deliver.
+    if let Some(fanout) = start_issue_fanout(&configuration.issues, postgres_client.clone())
+        .map_err(std::io::Error::other)?
+    {
+        background.push(fanout);
+    }
+
     // The outbox relay stops the same way, after finishing its tick in hand.
     let relay = start_outbox_relay(
         configuration,
         postgres_client,
         email_sender,
         confirmation_window,
+        unsubscribe_tokens,
     )
     .map_err(std::io::Error::other)?;
 
@@ -582,6 +643,13 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
     let verification_url = configuration
         .publishers
         .validated_verification_url(configuration.environment)?;
+    let issue_links = IssueLinks::new(
+        &app_base_url,
+        configuration
+            .subscriptions
+            .validated_unsubscribe_url(configuration.environment)?,
+        &settings.sender,
+    )?;
     match settings.validated_provider(configuration.environment)? {
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
             app_base_url,
@@ -599,13 +667,14 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
                 .timeout(timeout)
                 .total_timeout(timeout)
                 .build()?;
-            Ok(EmailSender::Resend(ResendEmailSender::new(
+            Ok(EmailSender::Resend(Box::new(ResendEmailSender::new(
                 http_client,
                 settings.sender.clone(),
                 app_base_url,
                 invite_url,
                 verification_url,
-            )))
+                issue_links,
+            ))))
         }
     }
 }
@@ -753,6 +822,7 @@ mod tests {
             super::email_sender(&configuration).unwrap(),
             ConfirmationWindow::from_hours(24).unwrap(),
             secrecy::SecretString::from("k".repeat(32)),
+            super::HmacUnsubscribeTokens::new(secrecy::SecretString::from("u".repeat(32))),
         );
 
         let owned = handler.kinds();

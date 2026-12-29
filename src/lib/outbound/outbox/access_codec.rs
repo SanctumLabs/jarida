@@ -107,7 +107,9 @@ impl AccessOutboxCodecPort for JsonAccessCodec {
                     AccessOutbox::PublisherSuspended { account_id, reason }
                 })
             }
-            OutboxKind::ConfirmationRequest => Err(anyhow!("{name} is not an access payload kind")),
+            OutboxKind::ConfirmationRequest | OutboxKind::NewsletterIssue => {
+                Err(anyhow!("{name} is not an access payload kind"))
+            }
         }
     }
 }

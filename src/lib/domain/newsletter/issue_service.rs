@@ -1,23 +1,27 @@
 /*!
 The canonical implementation of [IssueServicePort]: writing a Newsletter's Issues.
 
-Sending arrives with SanctumLabs/jarida#13's Send work; this covers Drafts.
+Drafts are written, edited and deleted here; Send freezes one and starts its fan-out, which a
+worker finishes (see `inbound/worker/issue_fanout.rs`); Cancel stops it.
 */
 
 use crate::domain::access::ports::dto::authenticated_account::{
     AuthenticatedAccount, PublisherStanding,
 };
+use crate::domain::access::values::PostalAddress;
 use crate::domain::audit::{AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
-use crate::domain::newsletter::permission::{may_manage, may_write};
+use crate::domain::newsletter::permission::{may_manage, may_publish, may_write};
 use crate::domain::newsletter::ports::dto::issue::{
-    CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+    CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError, SendIssueError,
 };
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
+use crate::domain::newsletter::ports::issue_renderer::IssueRendererPort;
 use crate::domain::newsletter::ports::issue_service::IssueServicePort;
+use crate::domain::newsletter::values::issue_status::IssueStatus;
 use crate::domain::newsletter::values::issue_version::IssueVersion;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use anyhow::anyhow;
@@ -28,13 +32,41 @@ use chrono::Utc;
 const ATTEMPTS: usize = 2;
 
 #[derive(Debug, Clone)]
-pub struct IssueService<D: IssueDatastorePort> {
+pub struct IssueService<D: IssueDatastorePort, R: IssueRendererPort> {
     datastore: D,
+    renderer: R,
+    /// Printed in the footer of a staff-owned Newsletter's Issue Emails, which have no
+    /// Publisher Profile to take one from. `None` refuses those Sends.
+    platform_postal_address: Option<PostalAddress>,
 }
 
-impl<D: IssueDatastorePort> IssueService<D> {
-    pub fn new(datastore: D) -> Self {
-        Self { datastore }
+impl<D: IssueDatastorePort, R: IssueRendererPort> IssueService<D, R> {
+    pub fn new(datastore: D, renderer: R, platform_postal_address: Option<PostalAddress>) -> Self {
+        Self {
+            datastore,
+            renderer,
+            platform_postal_address,
+        }
+    }
+
+    /// The Postal Address `caller`, the owner, prints in their Issue Emails.
+    async fn postal_address(
+        &self,
+        caller: &AuthenticatedAccount,
+    ) -> Result<PostalAddress, SendIssueError> {
+        if caller.account.role().is_staff() {
+            return self.platform_postal_address.clone().ok_or(
+                SendIssueError::MissingPostalAddress(
+                    "set issues.platform_postal_address to send from a staff-owned newsletter",
+                ),
+            );
+        }
+        self.datastore
+            .postal_address_of(&caller.account.id())
+            .await?
+            .ok_or(SendIssueError::MissingPostalAddress(
+                "add a postal address to your publisher profile",
+            ))
     }
 
     /// The Newsletter, if it exists and `caller` may manage it.
@@ -94,7 +126,134 @@ fn changed_concurrently() -> anyhow::Error {
     anyhow!("the issue kept changing while it was being written")
 }
 
-impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
+impl<D: IssueDatastorePort, R: IssueRendererPort> IssueServicePort for IssueService<D, R> {
+    async fn send(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+        expected: IssueVersion,
+    ) -> Result<Issue, SendIssueError> {
+        for _ in 0..ATTEMPTS {
+            let newsletter = self
+                .managed(caller, newsletter_id)
+                .await?
+                .ok_or(SendIssueError::NotFound)?;
+            let mut issue = self
+                .datastore
+                .find(newsletter_id, id)
+                .await?
+                .ok_or(SendIssueError::NotFound)?;
+            if newsletter.owner_id() != &caller.account.id() {
+                return Err(SendIssueError::NotOwner);
+            }
+            if !may_publish(caller) {
+                return Err(SendIssueError::Forbidden);
+            }
+            match newsletter.status() {
+                NewsletterStatus::Published => {}
+                NewsletterStatus::Deleted => return Err(SendIssueError::NewsletterDeleted),
+                _ => return Err(SendIssueError::NewsletterNotPublished),
+            }
+            if issue.status() != IssueStatus::Draft {
+                return Err(SendIssueError::NotDraft(issue.status()));
+            }
+            if issue.version() != expected {
+                return Err(SendIssueError::Stale {
+                    expected: expected.get(),
+                    current: issue.version().get(),
+                });
+            }
+            let postal_address = self.postal_address(caller).await?;
+            let rendition = self.renderer.render(issue.body())?;
+            let read = issue.clone();
+            issue
+                .begin_sending(
+                    rendition,
+                    postal_address,
+                    Stamp {
+                        at: Utc::now(),
+                        by: caller.account.id(),
+                    },
+                )
+                .map_err(|e| SendIssueError::NotDraft(e.0))?;
+            match self
+                .datastore
+                .send(
+                    &issue,
+                    &read,
+                    newsletter.owner_id(),
+                    expected_standing(caller),
+                    &event(caller, AuditAction::IssueSent, &issue),
+                )
+                .await
+            {
+                Ok(()) => return Ok(issue),
+                Err(SaveIssueError::StandingChanged) => return Err(SendIssueError::Forbidden),
+                Err(SaveIssueError::NewsletterDeleted) => {
+                    return Err(SendIssueError::NewsletterDeleted);
+                }
+                Err(SaveIssueError::NewsletterNotPublished) => {
+                    return Err(SendIssueError::NewsletterNotPublished);
+                }
+                // Read again: the next read reports what changed (NotDraft or Stale).
+                Err(SaveIssueError::Changed) => {}
+                Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(changed_concurrently().into())
+    }
+
+    async fn cancel(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> Result<Issue, CancelIssueError> {
+        for _ in 0..ATTEMPTS {
+            let newsletter = self
+                .managed(caller, newsletter_id)
+                .await?
+                .ok_or(CancelIssueError::NotFound)?;
+            let mut issue = self
+                .datastore
+                .find(newsletter_id, id)
+                .await?
+                .ok_or(CancelIssueError::NotFound)?;
+            if !may_write(caller) {
+                return Err(CancelIssueError::Forbidden);
+            }
+            let read = issue.clone();
+            issue
+                .cancel(Stamp {
+                    at: Utc::now(),
+                    by: caller.account.id(),
+                })
+                .map_err(|e| CancelIssueError::NotSending(e.0))?;
+            match self
+                .datastore
+                .update(
+                    &issue,
+                    &read,
+                    newsletter.owner_id(),
+                    expected_standing(caller),
+                    &event(caller, AuditAction::IssueCancelled, &issue),
+                )
+                .await
+            {
+                Ok(()) => return Ok(issue),
+                Err(SaveIssueError::StandingChanged) => return Err(CancelIssueError::Forbidden),
+                Err(SaveIssueError::NewsletterDeleted) => {
+                    return Err(CancelIssueError::NewsletterDeleted);
+                }
+                // The fan-out finished it meanwhile (Sent), or another Cancel landed.
+                Err(SaveIssueError::Changed | SaveIssueError::NewsletterNotPublished) => {}
+                Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
+            }
+        }
+        Err(changed_concurrently().into())
+    }
+
     async fn create(
         &self,
         caller: &AuthenticatedAccount,
@@ -133,7 +292,7 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
             Ok(()) => Ok(issue),
             Err(SaveIssueError::StandingChanged) => Err(CreateIssueError::Forbidden),
             Err(SaveIssueError::NewsletterDeleted) => Err(CreateIssueError::NewsletterDeleted),
-            Err(SaveIssueError::Changed) => {
+            Err(SaveIssueError::Changed | SaveIssueError::NewsletterNotPublished) => {
                 Err(anyhow!("a new issue cannot have changed status before it was stored").into())
             }
             Err(SaveIssueError::Unknown(e)) => Err(e.into()),
@@ -185,7 +344,8 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
                 }
                 // Read again: it was Sent, or changed by someone else, which the next read
                 // reports as NotDraft or Stale.
-                Err(SaveIssueError::Changed) => {}
+                // An Issue write needs no Published Newsletter, so this cannot come back here.
+                Err(SaveIssueError::Changed | SaveIssueError::NewsletterNotPublished) => {}
                 Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
             }
         }
@@ -219,7 +379,8 @@ impl<D: IssueDatastorePort> IssueServicePort for IssueService<D> {
                 Err(SaveIssueError::NewsletterDeleted) => {
                     return Err(EditIssueError::NewsletterDeleted);
                 }
-                Err(SaveIssueError::Changed) => {}
+                // An Issue write needs no Published Newsletter, so this cannot come back here.
+                Err(SaveIssueError::Changed | SaveIssueError::NewsletterNotPublished) => {}
                 Err(SaveIssueError::Unknown(e)) => return Err(e.into()),
             }
         }
@@ -262,23 +423,28 @@ mod tests {
     use crate::domain::access::ports::dto::authenticated_account::{
         AuthenticatedAccount, PublisherStanding,
     };
+    use crate::domain::access::values::PostalAddress;
     use crate::domain::access::values::{AccountStatus, ReviewStatus, Role};
     use crate::domain::audit::{AuditAction, AuditEvent};
     use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
     use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
     use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
     use crate::domain::newsletter::ports::dto::issue::{
-        CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+        CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+        SendIssueError,
     };
     use crate::domain::newsletter::ports::dto::newsletter::Page;
     use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
+    use crate::domain::newsletter::ports::issue_renderer::IssueRendererPort;
     use crate::domain::newsletter::ports::issue_service::IssueServicePort;
     use crate::domain::newsletter::values::description::Description;
     use crate::domain::newsletter::values::issue_body::IssueBody;
     use crate::domain::newsletter::values::issue_status::IssueStatus;
     use crate::domain::newsletter::values::issue_subject::IssueSubject;
     use crate::domain::newsletter::values::newsletter_name::NewsletterName;
+    use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
     use crate::domain::newsletter::values::rendition::Rendition;
+    use crate::domain::newsletter::values::rendition::RenditionTooLarge;
     use crate::domain::newsletter::values::slug::Slug;
     use crate::domain::shared::ids::AccountId;
     use crate::domain::shared::values::email::EmailAddress;
@@ -297,6 +463,24 @@ mod tests {
         /// Applied to the stored Issue just before the next update compares it, as if another
         /// editor's write landed between this edit's read and its write.
         concurrent_edit: Option<IssueChanges>,
+        /// The Postal Address on each owner's Publisher Profile.
+        postal_addresses: Vec<(AccountId, PostalAddress)>,
+    }
+
+    /// Renders the Body as it is, in a `<p>`.
+    #[derive(Clone)]
+    struct Verbatim;
+
+    impl IssueRendererPort for Verbatim {
+        fn render(&self, body: &IssueBody) -> Result<Rendition, RenditionTooLarge> {
+            if body.as_ref() == "too large" {
+                return Err(RenditionTooLarge(1));
+            }
+            Rendition::new(
+                format!("<p>{}</p>", body.as_ref()),
+                body.as_ref().to_string(),
+            )
+        }
     }
 
     #[derive(Clone, Default)]
@@ -365,6 +549,46 @@ mod tests {
             Ok(())
         }
 
+        async fn send(
+            &self,
+            issue: &Issue,
+            read: &Issue,
+            owner: &AccountId,
+            expected_standing: Option<&PublisherStanding>,
+            event: &AuditEvent,
+        ) -> Result<(), SaveIssueError> {
+            {
+                let state = self.state.lock().unwrap();
+                let newsletter = state
+                    .newsletters
+                    .iter()
+                    .find(|n| n.id() == issue.newsletter_id())
+                    .unwrap();
+                if newsletter.status() != NewsletterStatus::Published {
+                    return Err(SaveIssueError::NewsletterNotPublished);
+                }
+            }
+            self.update(issue, read, owner, expected_standing, event)
+                .await
+        }
+
+        async fn postal_address_of(
+            &self,
+            owner: &AccountId,
+        ) -> Result<Option<PostalAddress>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .postal_addresses
+                .iter()
+                .find(|(account, _)| account == owner)
+                .map(|(_, address)| address.clone()))
+        }
+
+        async fn find_by_id(&self, id: &IssueId) -> Result<Option<Issue>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state.issues.iter().find(|i| i.id() == id).cloned())
+        }
+
         async fn delete(
             &self,
             issue: &Issue,
@@ -424,13 +648,19 @@ mod tests {
 
     struct Fixture {
         store: FakeDatastore,
-        service: IssueService<FakeDatastore>,
+        service: IssueService<FakeDatastore, Verbatim>,
     }
 
     fn fixture() -> Fixture {
+        fixture_with(Some(
+            PostalAddress::new("Jarida, PO Box 1, Nairobi").unwrap(),
+        ))
+    }
+
+    fn fixture_with(platform_postal_address: Option<PostalAddress>) -> Fixture {
         let store = FakeDatastore::default();
         Fixture {
-            service: IssueService::new(store.clone()),
+            service: IssueService::new(store.clone(), Verbatim, platform_postal_address),
             store,
         }
     }
@@ -468,6 +698,32 @@ mod tests {
         let id = *newsletter.id();
         f.store.state.lock().unwrap().newsletters.push(newsletter);
         id
+    }
+
+    /// `owner`'s Newsletter, Published, with a Postal Address on `owner`'s Profile.
+    fn published_newsletter_of(f: &Fixture, owner: &AuthenticatedAccount) -> NewsletterId {
+        let id = newsletter_of(f, owner);
+        let mut state = f.store.state.lock().unwrap();
+        let newsletter = state
+            .newsletters
+            .iter_mut()
+            .find(|n| n.id() == &id)
+            .unwrap();
+        newsletter
+            .publish(owner.account.id(), chrono::Utc::now())
+            .unwrap();
+        state.postal_addresses.push((
+            owner.account.id(),
+            PostalAddress::new("1 Main St, Nairobi").unwrap(),
+        ));
+        id
+    }
+
+    async fn draft_in(f: &Fixture, by: &AuthenticatedAccount, newsletter: &NewsletterId) -> Issue {
+        f.service
+            .create(by, newsletter, request("First"))
+            .await
+            .unwrap()
     }
 
     fn request(subject: &str) -> CreateIssue {
@@ -818,6 +1074,7 @@ mod tests {
             state.issues[0]
                 .begin_sending(
                     Rendition::new("<p>Hello</p>".into(), "Hello".into()).unwrap(),
+                    crate::domain::access::values::PostalAddress::new("1 Main Street").unwrap(),
                     Stamp {
                         at: chrono::Utc::now(),
                         by: me.account.id(),
@@ -868,6 +1125,228 @@ mod tests {
         assert_matches!(
             f.service.get(&me, &newsletter, issue.id()).await,
             Err(GetIssueError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_sends_a_draft_with_their_postal_address() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+
+        let sent = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await
+            .unwrap();
+
+        assert_eq!(sent.status(), IssueStatus::Sending);
+        assert_eq!(sent.version(), draft.version().next());
+        assert_eq!(
+            sent.postal_address().map(AsRef::<str>::as_ref),
+            Some("1 Main St, Nairobi")
+        );
+        assert_eq!(sent.rendition().unwrap().html(), "<p>Hello</p>");
+        assert_eq!(f.store.issues(), [sent]);
+        assert_eq!(
+            f.store.actions(),
+            [AuditAction::IssueCreated, AuditAction::IssueSent]
+        );
+    }
+
+    #[tokio::test]
+    async fn staff_may_not_send_a_publishers_issue() {
+        let f = fixture();
+        let owner = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &owner);
+        let draft = draft_in(&f, &owner, &newsletter).await;
+
+        let result = f
+            .service
+            .send(&admin(), &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(result, Err(SendIssueError::NotOwner));
+        assert_eq!(f.store.issues()[0].status(), IssueStatus::Draft);
+    }
+
+    #[tokio::test]
+    async fn a_publisher_who_may_not_publish_may_not_send() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Rejected);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+
+        let result = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(result, Err(SendIssueError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn a_send_to_an_unpublished_newsletter_is_refused() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+
+        let result = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(result, Err(SendIssueError::NewsletterNotPublished));
+    }
+
+    #[tokio::test]
+    async fn a_send_without_a_postal_address_is_refused() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        f.store.state.lock().unwrap().postal_addresses.clear();
+        let draft = draft_in(&f, &me, &newsletter).await;
+
+        let result = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(result, Err(SendIssueError::MissingPostalAddress(_)));
+        assert_eq!(f.store.issues()[0].status(), IssueStatus::Draft);
+    }
+
+    #[tokio::test]
+    async fn staff_send_their_own_newsletter_with_the_platform_address_and_only_with_it() {
+        let staff = admin();
+        for (platform, expected) in [(Some("Jarida, PO Box 1, Nairobi"), true), (None, false)] {
+            let f = fixture_with(platform.map(|p| PostalAddress::new(p).unwrap()));
+            let newsletter = published_newsletter_of(&f, &staff);
+            let draft = draft_in(&f, &staff, &newsletter).await;
+
+            let result = f
+                .service
+                .send(&staff, &newsletter, draft.id(), draft.version())
+                .await;
+
+            if expected {
+                assert_eq!(
+                    result.unwrap().postal_address().map(AsRef::<str>::as_ref),
+                    platform
+                );
+            } else {
+                assert_matches!(result, Err(SendIssueError::MissingPostalAddress(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_naming_an_old_version_is_refused_as_stale() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+        f.service
+            .edit(
+                &me,
+                &newsletter,
+                draft.id(),
+                draft.version(),
+                new_subject("Edited"),
+            )
+            .await
+            .unwrap();
+
+        let result = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(
+            result,
+            Err(SendIssueError::Stale {
+                expected: 1,
+                current: 2
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_too_large_to_email_is_refused() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = f
+            .service
+            .create(
+                &me,
+                &newsletter,
+                CreateIssue {
+                    subject: IssueSubject::new("Big").unwrap(),
+                    body: IssueBody::new("too large").unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await;
+
+        assert_matches!(result, Err(SendIssueError::TooLarge(_)));
+    }
+
+    #[tokio::test]
+    async fn an_issue_is_sent_once() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+        let sent = f
+            .service
+            .send(&me, &newsletter, draft.id(), draft.version())
+            .await
+            .unwrap();
+
+        let again = f
+            .service
+            .send(&me, &newsletter, draft.id(), sent.version())
+            .await;
+
+        assert_matches!(again, Err(SendIssueError::NotDraft(IssueStatus::Sending)));
+    }
+
+    #[tokio::test]
+    async fn staff_cancel_a_sending_issue_but_not_a_draft() {
+        let f = fixture();
+        let owner = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &owner);
+        let draft = draft_in(&f, &owner, &newsletter).await;
+
+        let early = f.service.cancel(&admin(), &newsletter, draft.id()).await;
+        assert_matches!(early, Err(CancelIssueError::NotSending(IssueStatus::Draft)));
+
+        f.service
+            .send(&owner, &newsletter, draft.id(), draft.version())
+            .await
+            .unwrap();
+        let cancelled = f
+            .service
+            .cancel(&admin(), &newsletter, draft.id())
+            .await
+            .unwrap();
+
+        assert_eq!(cancelled.status(), IssueStatus::Cancelled);
+        assert_eq!(
+            f.store.actions(),
+            [
+                AuditAction::IssueCreated,
+                AuditAction::IssueSent,
+                AuditAction::IssueCancelled
+            ]
         );
     }
 }

@@ -1,6 +1,7 @@
 use std::future::Future;
 
 use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
+use crate::domain::access::values::PostalAddress;
 use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
@@ -24,6 +25,10 @@ pub enum SaveIssueError {
     /// The Newsletter was Deleted or Purged after the caller read it.
     #[error("the newsletter was deleted")]
     NewsletterDeleted,
+
+    /// A Send found the Newsletter not Published (Unpublished meanwhile, or never Published).
+    #[error("the newsletter is not published")]
+    NewsletterNotPublished,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),
@@ -85,6 +90,31 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
         event: &AuditEvent,
     ) -> impl Future<Output = Result<(), SaveIssueError>> + Send;
 
+    /// Stores `issue`, just moved to Sending from `read`, and starts its fan-out, in one
+    /// transaction with `event`.
+    ///
+    /// # Errors
+    ///
+    /// - As [IssueDatastorePort::update].
+    /// - MUST return [SaveIssueError::NewsletterNotPublished] unless the Newsletter is Published,
+    ///   checked under the lock an Unpublish waits for, so no Send lands after an Unpublish
+    ///   (or a Suspension, which Unpublishes) the caller did not see.
+    fn send(
+        &self,
+        issue: &Issue,
+        read: &Issue,
+        owner: &AccountId,
+        expected_standing: Option<&PublisherStanding>,
+        event: &AuditEvent,
+    ) -> impl Future<Output = Result<(), SaveIssueError>> + Send;
+
+    /// The Postal Address on `owner`'s Publisher Profile; `None` if it has none, or `owner` has
+    /// no Profile.
+    fn postal_address_of(
+        &self,
+        owner: &AccountId,
+    ) -> impl Future<Output = Result<Option<PostalAddress>, anyhow::Error>> + Send;
+
     /// The Newsletter the Issues belong to, unless it is purged, in any status. The Issue
     /// service reads it to decide who may manage its Issues.
     fn find_newsletter(
@@ -97,6 +127,12 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
     fn find(
         &self,
         newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> impl Future<Output = Result<Option<Issue>, anyhow::Error>> + Send;
+
+    /// The Issue `id`, whichever Newsletter it belongs to. For delivery, which knows only the id.
+    fn find_by_id(
+        &self,
         id: &IssueId,
     ) -> impl Future<Output = Result<Option<Issue>, anyhow::Error>> + Send;
 
