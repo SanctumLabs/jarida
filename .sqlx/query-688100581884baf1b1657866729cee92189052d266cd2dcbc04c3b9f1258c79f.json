@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(f.audience_count, 0) AS \"audience!\",\n                kept.pending AS \"pending!\",\n                kept.delivered + coalesce(f.forgotten_delivered, 0) AS \"delivered!\",\n                kept.discarded + coalesce(f.forgotten_discarded, 0) AS \"discarded!\",\n                kept.dead + coalesce(f.forgotten_dead, 0) AS \"dead!\"\n            FROM issues i\n            LEFT JOIN issue_fanouts f ON f.issue_id = i.id\n            CROSS JOIN LATERAL (\n                SELECT count(*) FILTER (WHERE m.status = 'pending') AS pending,\n                    count(*) FILTER (WHERE m.status = 'delivered') AS delivered,\n                    count(*) FILTER (WHERE m.status = 'discarded') AS discarded,\n                    count(*) FILTER (WHERE m.status = 'dead') AS dead\n                FROM outbox_messages m WHERE m.issue_id = i.id\n            ) AS kept\n            WHERE i.id = $1 AND i.newsletter_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "audience!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pending!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "delivered!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "discarded!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "dead!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "688100581884baf1b1657866729cee92189052d266cd2dcbc04c3b9f1258c79f"
+}

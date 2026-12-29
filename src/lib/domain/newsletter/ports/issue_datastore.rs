@@ -6,6 +6,7 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
+use crate::domain::newsletter::ports::dto::issue::DeliveryCounts;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::shared::ids::AccountId;
 
@@ -135,6 +136,14 @@ pub trait IssueDatastorePort: Send + Sync + Clone + 'static {
         &self,
         id: &IssueId,
     ) -> impl Future<Output = Result<Option<Issue>, anyhow::Error>> + Send;
+
+    /// How far the emails of the Issue `id` of the Newsletter `newsletter_id` have got, all read at
+    /// one moment; `None` as [IssueDatastorePort::find]. It counts them, so it is not for a list.
+    fn delivery(
+        &self,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> impl Future<Output = Result<Option<DeliveryCounts>, anyhow::Error>> + Send;
 
     /// One page of a Newsletter's Issues, newest first.
     fn list(

@@ -190,6 +190,10 @@ _Avoid_: recipients, list, segment
 The Outbox Message that owes one Issue to one Subscription. It carries that Subscription's Unsubscribe Token, and its owning Publisher's Postal Address in the footer. Issue Emails yield to every other Outbox Message: a Confirmation Request recorded during a large Send still goes out first. One goes out only while its Issue is not Cancelled, its Subscription is still Confirmed and its Newsletter is still Published; otherwise it is Discarded.
 _Avoid_: newsletter email, blast email
 
+**Delivery Counts**:
+How many of an Issue's Issue Emails are pending, Delivered, Discarded and Dead. Once the Issue is Sent they add up to its Audience, and they are kept after the Issue Emails themselves are deleted.
+_Avoid_: stats, analytics, open rate
+
 ### Delivery
 
 **Outbox Message**:

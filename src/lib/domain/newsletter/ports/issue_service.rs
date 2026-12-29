@@ -2,7 +2,8 @@ use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccou
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use crate::domain::newsletter::ports::dto::issue::{
-    CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError, SendIssueError,
+    CancelIssueError, CreateIssue, CreateIssueError, DeliveryCounts, EditIssueError, GetIssueError,
+    SendIssueError,
 };
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::values::issue_version::IssueVersion;
@@ -69,6 +70,15 @@ pub trait IssueServicePort: Send + Sync + Clone + 'static {
         newsletter_id: &NewsletterId,
         id: &IssueId,
     ) -> impl Future<Output = Result<Issue, GetIssueError>> + Send;
+
+    /// How far one Issue's emails have got: all zero for a Draft. For anyone who may manage the
+    /// Newsletter.
+    fn delivery(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> impl Future<Output = Result<DeliveryCounts, GetIssueError>> + Send;
 
     /// One page of the Newsletter's Issues, newest first. `NotFound` is about the Newsletter.
     fn list(

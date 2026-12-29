@@ -579,6 +579,15 @@ impl IssueServicePort for UnusedIssueService {
         unimplemented!()
     }
 
+    async fn delivery(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+    ) -> Result<crate::domain::newsletter::ports::dto::issue::DeliveryCounts, GetIssueError> {
+        unimplemented!()
+    }
+
     async fn list(
         &self,
         _caller: &AuthenticatedAccount,

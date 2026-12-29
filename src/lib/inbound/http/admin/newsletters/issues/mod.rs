@@ -29,6 +29,10 @@ pub(crate) fn issue_routes<I: IssueServicePort>(scope: Scope) -> Scope {
             delete().to(handlers::delete_issue::<I>),
         )
         .route(
+            "/{id}/issues/{issue_id}/delivery",
+            get().to(handlers::get_issue_delivery::<I>),
+        )
+        .route(
             "/{id}/issues/{issue_id}/send",
             post().to(handlers::send_issue::<I>),
         )

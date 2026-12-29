@@ -10,6 +10,7 @@ use crate::domain::audit::AuditEvent;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
 use crate::domain::newsletter::entities::issue::Issue;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
+use crate::domain::newsletter::ports::dto::issue::DeliveryCounts;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
 use crate::domain::newsletter::ports::newsletter_datastore::NewsletterDatastorePort;
@@ -323,6 +324,50 @@ impl IssueDatastorePort for IssueDatastore {
         id: &NewsletterId,
     ) -> Result<Option<Newsletter>, anyhow::Error> {
         self.newsletters.find(id).await
+    }
+
+    #[tracing::instrument(
+        name = "Count an issue's deliveries in the database",
+        skip_all,
+        fields(issue_id = %id.as_uuid())
+    )]
+    async fn delivery(
+        &self,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> Result<Option<DeliveryCounts>, anyhow::Error> {
+        // One statement, so retention cannot move a row between its two counts meanwhile.
+        let row = sqlx::query!(
+            r#"SELECT coalesce(f.audience_count, 0) AS "audience!",
+                kept.pending AS "pending!",
+                kept.delivered + coalesce(f.forgotten_delivered, 0) AS "delivered!",
+                kept.discarded + coalesce(f.forgotten_discarded, 0) AS "discarded!",
+                kept.dead + coalesce(f.forgotten_dead, 0) AS "dead!"
+            FROM issues i
+            LEFT JOIN issue_fanouts f ON f.issue_id = i.id
+            CROSS JOIN LATERAL (
+                SELECT count(*) FILTER (WHERE m.status = 'pending') AS pending,
+                    count(*) FILTER (WHERE m.status = 'delivered') AS delivered,
+                    count(*) FILTER (WHERE m.status = 'discarded') AS discarded,
+                    count(*) FILTER (WHERE m.status = 'dead') AS dead
+                FROM outbox_messages m WHERE m.issue_id = i.id
+            ) AS kept
+            WHERE i.id = $1 AND i.newsletter_id = $2"#,
+            id.as_uuid(),
+            newsletter_id.as_uuid(),
+        )
+        .fetch_optional(self.client.pool())
+        .await
+        .with_context(|| format!("failed to count the deliveries of issue {}", id.as_uuid()))?;
+
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        Ok(row.map(|row| DeliveryCounts {
+            audience: count(row.audience),
+            pending: count(row.pending),
+            delivered: count(row.delivered),
+            discarded: count(row.discarded),
+            dead: count(row.dead),
+        }))
     }
 
     #[tracing::instrument(

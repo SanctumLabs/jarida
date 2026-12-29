@@ -1,5 +1,5 @@
 use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
-use crate::domain::newsletter::ports::dto::issue::CreateIssue;
+use crate::domain::newsletter::ports::dto::issue::{CreateIssue, DeliveryCounts};
 use crate::domain::newsletter::ports::dto::newsletter::{Page, PageError};
 use crate::domain::newsletter::values::issue_body::{IssueBody, IssueBodyError};
 use crate::domain::newsletter::values::issue_subject::{IssueSubject, IssueSubjectError};
@@ -135,6 +135,28 @@ impl From<&Issue> for IssueResponseDto {
                 .and_then(|c| c.by.map(|by| by.as_uuid().to_string())),
             audience_count: issue.audience_count(),
             version: issue.version().get(),
+        }
+    }
+}
+
+/// How far an Issue's emails have got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueDeliveryResponseDto {
+    audience: u64,
+    pending: u64,
+    delivered: u64,
+    discarded: u64,
+    dead: u64,
+}
+
+impl From<DeliveryCounts> for IssueDeliveryResponseDto {
+    fn from(delivery: DeliveryCounts) -> Self {
+        Self {
+            audience: delivery.audience,
+            pending: delivery.pending,
+            delivered: delivery.delivered,
+            discarded: delivery.discarded,
+            dead: delivery.dead,
         }
     }
 }

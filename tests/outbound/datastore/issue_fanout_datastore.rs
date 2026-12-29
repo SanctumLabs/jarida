@@ -12,6 +12,7 @@ use jarida_lib::domain::newsletter::entities::issue::Issue;
 use jarida_lib::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
 use jarida_lib::domain::newsletter::issue_fanout::IssueFanout;
 use jarida_lib::domain::newsletter::outbox::NewsletterOutbox;
+use jarida_lib::domain::newsletter::ports::dto::issue::DeliveryCounts;
 use jarida_lib::domain::newsletter::ports::issue_datastore::IssueDatastorePort;
 use jarida_lib::domain::newsletter::ports::issue_fanout::{
     ChunkOutcome, FanoutEvents, IssueFanoutPort,
@@ -34,6 +35,7 @@ use jarida_lib::outbound::datastore::access_datastore::AccessDatastore;
 use jarida_lib::outbound::datastore::issue_datastore::IssueDatastore;
 use jarida_lib::outbound::datastore::issue_fanout_datastore::IssueFanoutDatastore;
 use jarida_lib::outbound::datastore::newsletter_datastore::NewsletterDatastore;
+use jarida_lib::outbound::datastore::outbox_datastore::OutboxDatastore;
 use jarida_lib::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
 use std::time::Duration;
 use uuid::Uuid;
@@ -481,4 +483,107 @@ async fn an_issue_whose_newsletter_is_unpublished_mid_send_is_cancelled_by_the_f
     .await
     .unwrap();
     assert_eq!(actor_kind, "system");
+}
+
+/// Fans `issue` out in one chunk.
+async fn fan_out(f: &Fixture, issue: &Issue) {
+    let claim = f.fanouts.claim(LEASE).await.unwrap().unwrap();
+    assert_eq!(
+        f.fanouts
+            .record_chunk(&claim, 100, LEASE, &events(issue))
+            .await
+            .unwrap(),
+        ChunkOutcome::Finished
+    );
+}
+
+/// Ends `count` of the pending Issue Emails of `issue` as `status`, `days` ago.
+async fn end(f: &Fixture, issue: &Issue, status: &str, count: i64, days: i32) {
+    let ended = sqlx::query(
+        "UPDATE outbox_messages SET status = $2, completed_at = now() - make_interval(days => $4) \
+         WHERE id IN (SELECT id FROM outbox_messages \
+                      WHERE issue_id = $1 AND status = 'pending' LIMIT $3)",
+    )
+    .bind(issue.id().as_uuid())
+    .bind(status)
+    .bind(count)
+    .bind(days)
+    .execute(&f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(ended.rows_affected(), count as u64);
+}
+
+#[tokio::test]
+async fn an_issues_delivery_counts_outlive_its_issue_emails() {
+    let f = fixture().await;
+    for _ in 0..10 {
+        subscription(&f, f.newsletter, "confirmed", Some(Utc::now())).await;
+    }
+    let issue = sent_issue(&f).await;
+    fan_out(&f, &issue).await;
+    // Another Issue's emails must not be counted as this one's.
+    let other = sent_issue(&f).await;
+    fan_out(&f, &other).await;
+    end(&f, &other, "delivered", 10, 3).await;
+
+    // Past their retention: 4 Delivered, 1 Discarded, 1 Dead. Still kept: 1 Delivered, 1 Dead.
+    end(&f, &issue, "delivered", 4, 3).await;
+    end(&f, &issue, "discarded", 1, 3).await;
+    end(&f, &issue, "dead", 1, 31).await;
+    end(&f, &issue, "delivered", 1, 1).await;
+    end(&f, &issue, "dead", 1, 3).await;
+    let expected = DeliveryCounts {
+        audience: 10,
+        pending: 2,
+        delivered: 5,
+        discarded: 1,
+        dead: 2,
+    };
+    let counts = || async {
+        f.issues
+            .delivery(&f.newsletter, issue.id())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(counts().await, expected);
+
+    // Two instances forget at once, and then again: each row is counted once.
+    let store = OutboxDatastore::new(client(&f.db));
+    let forget = || {
+        store.forget_finished(
+            chrono::TimeDelta::days(7),
+            chrono::TimeDelta::hours(48),
+            chrono::TimeDelta::days(30),
+        )
+    };
+    let (one, two) = tokio::join!(forget(), forget());
+    assert_eq!(one.unwrap() + two.unwrap(), 16);
+    assert_eq!(forget().await.unwrap(), 0);
+
+    assert_eq!(counts().await, expected);
+    let of_other = f
+        .issues
+        .delivery(&f.newsletter, other.id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((of_other.audience, of_other.delivered), (10, 10));
+}
+
+#[tokio::test]
+async fn an_issue_in_another_newsletter_has_no_delivery_counts() {
+    let f = fixture().await;
+    let elsewhere = published(&f.db, f.owner, "Elsewhere").await;
+    let issue = sent_issue(&f).await;
+
+    let counts = |newsletter| {
+        let issues = f.issues.clone();
+        let id = *issue.id();
+        async move { issues.delivery(&newsletter, &id).await.unwrap() }
+    };
+
+    assert_eq!(counts(elsewhere).await, None);
+    assert_eq!(counts(f.newsletter).await, Some(DeliveryCounts::default()));
 }
