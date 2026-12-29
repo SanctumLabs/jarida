@@ -2,6 +2,7 @@
 ## Architecture diagrams (docs/architecture -> docs/diagrams)
 ####################################################
 
+LIKEC4 = npx -y likec4@1.62.0
 DIAGRAM_SOURCES = docs/architecture
 DIAGRAM_HASH = docs/diagrams/SOURCES.sha256
 

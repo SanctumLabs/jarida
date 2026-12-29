@@ -292,7 +292,7 @@
       "y": 775,
       "label": "Delivered, Dead, or retry with backoff",
       "variant": "default",
-      "note": "a 429 pauses the lane and costs no attempt",
+      "note": "a 429 pauses the lane; a young message gets its attempt back",
       "citations": [
         {
           "path": "src/lib/domain/outbox/service.rs",
