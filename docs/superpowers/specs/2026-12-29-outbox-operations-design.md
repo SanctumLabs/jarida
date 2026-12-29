@@ -76,7 +76,7 @@ Staff only (Owner and Admin), under `/api/v1/admin/outbox`:
 
 ## 4. A Dead invite or verification email
 
-**Shown, not emailed.** An email about email failing is lost in the very outage it reports. `GET /admin/accounts`, which only an Owner can read, gains `invite_email` (`pending`, `delivered`, `discarded` or `dead`, `null` once the row is deleted) for Invited Accounts, next to the resend action that fixes it. It is the email of the usable Invite only: a Dead row outlives a Delivered one, so "the newest invite email" would later show an old Dead one again. A Dead verification email is in the Dead list by kind; the Publisher, who is waiting for it, can already ask for another.
+**Shown, not emailed.** An email about email failing is lost in the very outage it reports. `GET /admin/accounts`, which only an Owner can read, gains `invite_email` (`pending`, `delivered`, `discarded` or `dead`, `null` once the row is deleted) for Invited Accounts, next to the resend action that fixes it. It is the email of the current Invite only (neither used nor revoked, but an expired one counts, or a long outage would hide its own Dead invites): a Dead row outlives a Delivered one, so "the newest invite email" would later show an old Dead one again. A Dead verification email is in the Dead list by kind; the Publisher, who is waiting for it, can already ask for another.
 
 ## 5. Releasing claims when an instance stops
 

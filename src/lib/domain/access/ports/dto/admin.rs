@@ -8,7 +8,8 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedAccount {
     pub account: Account,
-    /// Where the email of an Invited Account's usable Invite stands. `None` for any other
+    /// Where the email of an Invited Account's current Invite stands, expired or not: one
+    /// that expired while its email was failing is what the Owner needs to see. `None` for any other
     /// Account, when the Invite was revoked, and once the email's record is deleted.
     pub invite_email: Option<MessageStatus>,
 }

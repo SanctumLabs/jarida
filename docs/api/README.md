@@ -395,9 +395,10 @@ An Account looks like this; `role` is `owner`, `admin` or `publisher`, `status` 
 { "id": "6f1c...", "email": "admin@example.com", "role": "admin", "status": "invited" }
 ```
 
-`GET /accounts` adds `invite_email` to each: where the email of an Invited Account's usable Invite
+`GET /accounts` adds `invite_email` to each: where the email of an Invited Account's current Invite
 stands, `pending`, `delivered` (the email service accepted it), `discarded` or `dead` (given up
-on; resend the Invite). It is `null` for any other Account, after the Invite is revoked, and once
+on; resend the Invite). An expired Invite still counts, so that an email that died in a long
+outage stays visible. It is `null` for any other Account, after the Invite is revoked, and once
 the email's record is deleted.
 
 - **Inviting** (`POST /accounts`) creates an Invited Admin and emails them an Invite, which expires

@@ -1384,7 +1384,7 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
 }
 
 #[tokio::test]
-async fn an_invited_account_shows_where_its_usable_invites_email_stands() {
+async fn an_invited_account_shows_where_its_current_invites_email_stands() {
     let db = spawn_db().await;
     let store = store(&db);
     let owner = insert_owner(&store, "ursula@example.com").await;
@@ -1413,6 +1413,12 @@ async fn an_invited_account_shows_where_its_usable_invites_email_stands() {
     exec("UPDATE outbox_messages SET status = 'dead', completed_at = now() WHERE subject_id = $1")
         .await;
     assert_eq!(shown().await, Some(MessageStatus::Dead));
+    exec("UPDATE invites SET expires_at = now() - interval '1 hour' WHERE account_id = $1").await;
+    assert_eq!(
+        shown().await,
+        Some(MessageStatus::Dead),
+        "an expired Invite's Dead email was hidden"
+    );
 
     // Resent and delivered; the new email's record is then deleted before the older Dead one's.
     let (message, token) = invite_message(admin.id());

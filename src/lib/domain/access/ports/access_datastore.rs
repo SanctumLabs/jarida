@@ -257,7 +257,7 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: &AccountId,
     ) -> impl Future<Output = Result<Option<PasswordHash>, anyhow::Error>> + Send;
 
-    /// Every Account, with where the email of its usable Invite stands.
+    /// Every Account, with where the email of its current Invite stands.
     fn list_accounts(
         &self,
     ) -> impl Future<Output = Result<Vec<ListedAccount>, anyhow::Error>> + Send;
