@@ -52,7 +52,7 @@ serde_urlencoded = "0.7.1"
 
 [dev-dependencies]
 #testcontainers = "0.28.0"
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "cockroach_db"] }
+testcontainers-modules = { version = "0.16.0", features = ["postgres", "cockroach_db"] }
 fake = "5.1.0"
 quickcheck = "1.1.0"
 quickcheck_macros = "1.2.0"
