@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "jarida: sending an Issue to every Subscriber",
+    "locale": "en",
+    "output": "docs/diagrams/send-issue.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/SanctumLabs/jarida",
+      "provider": "github",
+      "revision": "900889bfd61e1bb884778a4d063fc14ee2920420"
+    },
+    "legend": {
+      "entries": {
+        "dashed": {
+          "label": "only when that case applies"
+        }
+      }
+    }
+  },
+  "participants": [
+    {
+      "id": "pub",
+      "type": "frontend",
+      "label": "Publisher",
+      "sublabel": "owner of the Newsletter",
+      "sources": [
+        {
+          "path": "src/lib/inbound/http/admin/newsletters/issues/handlers.rs",
+          "line": 148,
+          "end_line": 161
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Issue service",
+      "sublabel": "HTTP handler + domain",
+      "sources": [
+        {
+          "path": "src/lib/domain/newsletter/issue_service.rs",
+          "line": 130,
+          "end_line": 205
+        }
+      ]
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "issues, issue_fanouts, outbox",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/issue_datastore.rs",
+          "line": 251,
+          "end_line": 281
+        }
+      ]
+    },
+    {
+      "id": "fan",
+      "type": "backend",
+      "label": "Fan-out worker",
+      "sublabel": "one chunk per transaction",
+      "sources": [
+        {
+          "path": "src/lib/domain/newsletter/issue_fanout.rs",
+          "line": 43,
+          "end_line": 56
+        }
+      ]
+    },
+    {
+      "id": "relay",
+      "type": "backend",
+      "label": "Outbox relay",
+      "sublabel": "bulk lane",
+      "sources": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 95,
+          "end_line": 132
+        }
+      ]
+    },
+    {
+      "id": "resend",
+      "type": "external",
+      "label": "Resend",
+      "sublabel": "email API",
+      "sources": [
+        {
+          "path": "src/lib/outbound/email/resend_email_sender.rs",
+          "line": 185,
+          "end_line": 209
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 300,
+      "label": "Send (one request)"
+    },
+    {
+      "from": 310,
+      "to": 520,
+      "label": "Fan-out (background)"
+    },
+    {
+      "from": 530,
+      "to": 800,
+      "label": "Delivery (background)"
+    }
+  ],
+  "messages": [
+    {
+      "id": "send",
+      "from": "pub",
+      "to": "api",
+      "y": 180,
+      "label": "POST .../issues/{id}/send (version)",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/admin/newsletters/issues/handlers.rs",
+          "line": 148,
+          "end_line": 161
+        }
+      ]
+    },
+    {
+      "id": "save",
+      "from": "api",
+      "to": "db",
+      "y": 230,
+      "label": "render once; Issue Sending + fan-out row + audit",
+      "variant": "default",
+      "note": "one transaction; a stale version is refused",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/issue_datastore.rs",
+          "line": 251,
+          "end_line": 281
+        }
+      ]
+    },
+    {
+      "id": "ack",
+      "from": "api",
+      "to": "pub",
+      "y": 285,
+      "label": "202 Accepted",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/admin/newsletters/issues/handlers.rs",
+          "line": 160,
+          "end_line": 160
+        }
+      ]
+    },
+    {
+      "id": "claim",
+      "from": "fan",
+      "to": "db",
+      "y": 340,
+      "label": "claim a fan-out (SKIP LOCKED, lease)",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/issue_fanout_datastore.rs",
+          "line": 80,
+          "end_line": 105
+        }
+      ]
+    },
+    {
+      "id": "chunk",
+      "from": "fan",
+      "to": "db",
+      "y": 400,
+      "label": "next 1000 Confirmed-at-Send -> Issue Emails",
+      "variant": "emphasis",
+      "note": "dedupe key per Issue and Subscription; cursor moves in the same transaction",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/issue_fanout_datastore.rs",
+          "line": 165,
+          "end_line": 229
+        }
+      ]
+    },
+    {
+      "id": "stop",
+      "from": "db",
+      "to": "fan",
+      "y": 470,
+      "label": "Issue Cancelled or Newsletter Unpublished: stop",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/issue_fanout_datastore.rs",
+          "line": 143,
+          "end_line": 163
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "from": "fan",
+      "to": "db",
+      "y": 505,
+      "label": "last chunk: Issue Sent",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/issue_fanout_datastore.rs",
+          "line": 236,
+          "end_line": 247
+        }
+      ]
+    },
+    {
+      "id": "take",
+      "from": "relay",
+      "to": "db",
+      "y": 560,
+      "label": "claim 100 due (attempt counted first)",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 121,
+          "end_line": 179
+        }
+      ]
+    },
+    {
+      "id": "check",
+      "from": "relay",
+      "to": "db",
+      "y": 615,
+      "label": "still Published, not Cancelled, still Confirmed?",
+      "variant": "default",
+      "note": "read through a 30 s cache; a no ends Discarded",
+      "citations": [
+        {
+          "path": "src/lib/domain/newsletter/issue_delivery.rs",
+          "line": 80,
+          "end_line": 125
+        }
+      ]
+    },
+    {
+      "id": "mail",
+      "from": "relay",
+      "to": "resend",
+      "y": 680,
+      "label": "send, 16 in flight, Idempotency-Key",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/outbound/email/concurrent_issue_mailer.rs",
+          "line": 41,
+          "end_line": 62
+        }
+      ]
+    },
+    {
+      "id": "res",
+      "from": "resend",
+      "to": "relay",
+      "y": 725,
+      "label": "sent / refused / 429",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/outbound/email/resend_email_sender.rs",
+          "line": 185,
+          "end_line": 209
+        }
+      ]
+    },
+    {
+      "id": "settle",
+      "from": "relay",
+      "to": "db",
+      "y": 775,
+      "label": "Delivered, Dead, or retry with backoff",
+      "variant": "default",
+      "note": "a 429 pauses the lane; a young message gets its attempt back",
+      "citations": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 134,
+          "end_line": 196
+        }
+      ]
+    }
+  ]
+}

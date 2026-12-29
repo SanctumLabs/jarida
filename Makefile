@@ -13,3 +13,5 @@ include $(ROOT_DIR)/.make/tools.mk
 include $(ROOT_DIR)/.make/database.mk
 
 include $(ROOT_DIR)/.make/ci.mk
+
+include $(ROOT_DIR)/.make/diagrams.mk

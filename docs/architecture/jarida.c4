@@ -1,0 +1,84 @@
+// jarida's structure. Exported to docs/diagrams/ by `make diagrams`; see README.md in this folder.
+// Draw what is on develop: one binary (jarida_server) that serves the API and runs the background workers.
+
+specification {
+  element person {
+    style {
+      shape person
+    }
+  }
+  element system
+  element component
+  element database {
+    style {
+      shape storage
+    }
+  }
+  element external {
+    style {
+      color secondary
+    }
+  }
+}
+
+model {
+  reader = person 'Reader' {
+    description 'Subscribes from a form, confirms from the email, unsubscribes in one click'
+  }
+  staff = person 'Publisher, Admin or Owner' {
+    description 'Writes Newsletters and Issues; staff review Publishers and moderate'
+  }
+
+  jarida = system 'jarida_server' {
+    description 'Rust, actix-web, sqlx. One binary: the HTTP API plus background workers'
+
+    http = component 'HTTP adapters' {
+      technology 'actix-web'
+      description 'Parse DTOs into domain requests, call a service port, map domain errors to status codes'
+    }
+    domain = component 'Domain services' {
+      technology 'ports and adapters'
+      description 'Subscriptions, Newsletters, Issues, Accounts. Build entities and decide every status change'
+    }
+    fanout = component 'Issue fan-out worker' {
+      technology 'tokio task'
+      description 'Turns one Sent Issue into an Issue Email per Subscriber, a chunk per transaction'
+    }
+    relay = component 'Outbox relay' {
+      technology 'tokio tasks, one per lane'
+      description 'Claims due outbox messages, sends them, retries with backoff. Transactional and bulk lanes'
+    }
+  }
+
+  db = database 'PostgreSQL' {
+    description 'State, the outbox, fan-out cursors and the trigger-written audit trail. The app connects as a role that owns nothing'
+  }
+  resend = external 'Resend' {
+    description 'Email delivery API; remembers each Idempotency-Key for 24 hours'
+  }
+  s3 = external 'S3-compatible storage' {
+    description 'Newsletter images'
+  }
+
+  reader -> jarida.http 'subscribes, confirms, unsubscribes'
+  staff -> jarida.http 'manages Newsletters and Issues (JWT)'
+  jarida.http -> jarida.domain 'calls service ports'
+  jarida.fanout -> jarida.domain 'records the next chunk'
+  jarida.relay -> jarida.domain 'delivers what is due'
+  jarida.domain -> db 'state, audit and owed emails in one transaction; claims with SKIP LOCKED'
+  jarida.domain -> resend 'sends with a per-message Idempotency-Key'
+  jarida.domain -> s3 'stores images'
+}
+
+views {
+  view index {
+    title 'jarida: a newsletter service'
+    include *
+    include jarida.*
+    exclude jarida
+    rank same {
+      jarida.http, jarida.fanout, jarida.relay
+    }
+    autoLayout TopBottom
+  }
+}
