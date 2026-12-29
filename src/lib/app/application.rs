@@ -248,7 +248,8 @@ fn start_outbox_relay(
             bulk_schedule,
             bulk.batch_size,
             bulk_lease,
-        );
+        )
+        .refunding_throttles();
         lanes.push(BackgroundTask(tokio::spawn(run_outbox_relay(
             "bulk",
             service,
@@ -372,24 +373,28 @@ const FORGET_FINISHED_OUTBOX_MESSAGES_EVERY: Duration = Duration::from_secs(60 *
 
 /// Starts the background task that deletes, every [`FORGET_FINISHED_OUTBOX_MESSAGES_EVERY`] and
 /// once at startup, the finished outbox messages past `outbox.settled_retention_days` (Delivered
-/// and Discarded) or `outbox.dead_retention_days` (Dead). It runs on every instance, whether or
+/// and Discarded; `outbox.bulk_retention_hours` for Issue Emails) or `outbox.dead_retention_days`
+/// (Dead). It runs on every instance, whether or
 /// not it runs the relay; concurrent deletes are harmless. A failed run is logged and the next
 /// one tries again.
 ///
 /// # Errors
-/// Returns an error if either retention is invalid.
+/// Returns an error if a retention is invalid.
 fn forget_finished_outbox_messages(
     outbox: &OutboxSettings,
     postgres: PostgresClient,
 ) -> anyhow::Result<BackgroundTask> {
-    let (settled_for, dead_for) = outbox.retention()?;
+    let (settled_for, issues_settled_for, dead_for) = outbox.retention()?;
     let store = OutboxDatastore::new(postgres);
     Ok(BackgroundTask(tokio::spawn(async move {
         let mut every = tokio::time::interval(FORGET_FINISHED_OUTBOX_MESSAGES_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            match store.forget_finished(settled_for, dead_for).await {
+            match store
+                .forget_finished(settled_for, issues_settled_for, dead_for)
+                .await
+            {
                 Ok(forgotten) => tracing::debug!(forgotten, "forgot finished outbox messages"),
                 Err(e) => tracing::warn!(error = ?e, "could not forget finished outbox messages"),
             }

@@ -7,7 +7,9 @@ use super::error::{HttpError, MAX_ERROR_BODY_BYTES, truncated_body};
 use super::pool::PoolPolicy;
 use super::request::RequestOptions;
 use super::response::HttpResponse;
-use super::retry::{Failure, RetryAfter, RetryPolicy, backoff, retry_after, should_retry};
+use super::retry::{
+    Failure, RetryAfter, RetryPolicy, backoff, retry_after, retry_after_seconds, should_retry,
+};
 use bytes::Bytes;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -454,11 +456,12 @@ impl HttpClient {
             .map_err(map_transport_error)?;
         let status = response.status();
         // Read before the body is consumed. Only 429 and 503 say how long to wait.
-        let retry_after = matches!(status.as_u16(), 429 | 503)
+        let asked_wait = matches!(status.as_u16(), 429 | 503)
             .then(|| response.headers().get(RETRY_AFTER))
             .flatten()
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| retry_after(value, &self.limits.retry));
+            .and_then(retry_after_seconds);
+        let retry_after = asked_wait.map(|wanted| retry_after(wanted, &self.limits.retry));
         if status.is_success() {
             let body = read_capped(response, self.limits.max_response_bytes).await?;
             Ok(HttpResponse::new(status.as_u16(), body))
@@ -473,6 +476,7 @@ impl HttpClient {
                 error: HttpError::Status {
                     status: status.as_u16(),
                     body: truncated_body(&body),
+                    retry_after: asked_wait,
                 },
                 retry_after,
             })
@@ -864,7 +868,7 @@ mod tests {
             .unwrap_err();
 
         match error {
-            HttpError::Status { status, body } => {
+            HttpError::Status { status, body, .. } => {
                 assert_eq!(status, 422);
                 assert!(body.len() <= 512);
                 assert!(!body.is_empty());
@@ -963,7 +967,7 @@ mod tests {
             .await;
 
         match result {
-            Err(HttpError::Status { status, body }) => {
+            Err(HttpError::Status { status, body, .. }) => {
                 assert_eq!(status, 422);
                 assert!(!body.is_empty());
                 assert!(body.len() <= MAX_ERROR_BODY_BYTES, "{}", body.len());
@@ -1107,7 +1111,7 @@ mod tests {
         let result = http.get("/things", RequestOptions::new()).await;
 
         match result {
-            Err(HttpError::Status { status, body }) => {
+            Err(HttpError::Status { status, body, .. }) => {
                 assert_eq!(status, 422);
                 assert!(!body.is_empty());
                 assert!(body.len() <= MAX_ERROR_BODY_BYTES, "{}", body.len());

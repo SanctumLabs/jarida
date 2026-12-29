@@ -27,6 +27,9 @@ pub struct RetrySchedule {
     base: TimeDelta,
     cap: TimeDelta,
     max_attempts: u32,
+    /// How much longer than its worst case a message may live before its idempotency key is
+    /// forgotten.
+    slack: TimeDelta,
 }
 
 impl RetrySchedule {
@@ -47,10 +50,11 @@ impl RetrySchedule {
         if max_attempts == 0 {
             return Err(RetryScheduleError::NoAttempts);
         }
-        let schedule = Self {
+        let mut schedule = Self {
             base,
             cap,
             max_attempts,
+            slack: TimeDelta::zero(),
         };
         let worst_case = schedule.worst_case_span() + attempt_budget * max_attempts as i32;
         if worst_case >= key_retention {
@@ -59,11 +63,25 @@ impl RetrySchedule {
                 retention_seconds: key_retention.num_seconds(),
             });
         }
+        schedule.slack = key_retention - worst_case;
         Ok(schedule)
     }
 
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts
+    }
+
+    /// The longest wait between two attempts; a throttle asking for longer waits this long.
+    pub fn cap(&self) -> TimeDelta {
+        self.cap
+    }
+
+    /// How old a message may be and still have a throttled attempt given back, when the
+    /// throttle makes it wait `delay`: what the key retention leaves beyond the worst case, less
+    /// the wait. A message older than this keeps the attempt, so its remaining attempts still end
+    /// before the email service forgets its key. Zero or less refunds nothing.
+    pub fn refund_window(&self, delay: TimeDelta) -> TimeDelta {
+        self.slack - delay
     }
 
     /// The wait after failed attempt `attempt` (1-based): `min(base * 2^(attempt-1), cap)`
@@ -177,5 +195,15 @@ mod tests {
         for _ in 0..1000 {
             assert!((-0.2..=0.2).contains(&random_jitter()));
         }
+    }
+
+    #[test]
+    fn the_refund_window_is_the_retention_left_beyond_the_worst_case_less_the_wait() {
+        let s = default_schedule();
+        let worst_case = s.worst_case_span() + TimeDelta::seconds(120) * 10;
+        assert_eq!(
+            s.refund_window(TimeDelta::minutes(5)),
+            TimeDelta::hours(24) - worst_case - TimeDelta::minutes(5)
+        );
     }
 }
