@@ -156,6 +156,19 @@ outbox:
     state_ttl_seconds: 30
     # Must be at least 2 x ceil(batch_size / concurrency) x the send timeout.
     lease_seconds: 300
+  # Every instance checks the outbox this often and logs a warning for each figure at or past its
+  # threshold. `/metrics` shows the same figures.
+  alerts:
+    check_interval_seconds: 60
+    # A message has been due this long and no relay took it: none runs, or they are too slow.
+    oldest_due_seconds: 300
+    # A transactional message is this old and still unsent: the email service is failing.
+    transactional_oldest_pending_seconds: 600
+    # This many messages died on one lane within an hour.
+    dead_per_hour: 10
+
+# `monitoring.metrics_token` has no default: until APP_MONITORING__METRICS_TOKEN sets one (at least
+# 32 bytes), `/metrics` answers 404. local.yaml and docker.yaml carry development tokens.
 
 # S3-compatible object storage for Newsletter images. Credentials and `cdn_base_url` have no
 # default: local.yaml and docker.yaml carry development values, every other environment sets

@@ -56,3 +56,6 @@ cors:
 storage:
   region: "eu-west-1"
   bucket: "jarida-media"
+
+# To expose `/metrics`, set the token its scraper sends (at least 32 bytes) with
+# APP_MONITORING__METRICS_TOKEN; never commit it. Unset, `/metrics` answers 404.

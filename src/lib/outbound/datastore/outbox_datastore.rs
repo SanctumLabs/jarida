@@ -3,11 +3,13 @@ use chrono::TimeDelta;
 use uuid::Uuid;
 
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
+use crate::domain::outbox::ports::outbox_stats::OutboxStatsPort;
 use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::encoded_payload::EncodedPayload;
 use crate::domain::outbox::values::enums::Completion;
 use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
+use crate::domain::outbox::values::outbox_stats::{LaneStats, OutboxStats};
 use crate::infra::database::postgres_client::PostgresClient;
 
 /// A PostgreSQL-backed implementation of the [`OutboxDatastorePort`] trait, over `outbox_messages`.
@@ -79,6 +81,63 @@ impl OutboxDatastore {
                 return Ok(forgotten);
             }
         }
+    }
+}
+
+impl OutboxStatsPort for OutboxDatastore {
+    /// Each branch of the union reads its own partial index, so the finished messages a large Send
+    /// leaves behind cost nothing here.
+    #[tracing::instrument(name = "Read the outbox figures", skip_all)]
+    async fn stats(&self) -> Result<OutboxStats, anyhow::Error> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT bulk AS "bulk!",
+                count(*) FILTER (WHERE pending) AS "pending!",
+                count(*) FILTER (WHERE pending AND attempts > 0 AND last_error IS NOT NULL)
+                    AS "retrying!",
+                coalesce(extract(epoch FROM max(now() - greatest(available_at, locked_until))
+                    FILTER (WHERE pending AND available_at <= now()
+                        AND (locked_until IS NULL OR locked_until <= now()))), 0)::bigint
+                    AS "oldest_due_seconds!",
+                coalesce(extract(epoch FROM max(now() - created_at)
+                    FILTER (WHERE pending)), 0)::bigint AS "oldest_pending_seconds!",
+                count(*) FILTER (WHERE NOT pending) AS "dead!",
+                count(*) FILTER (WHERE NOT pending AND completed_at > now() - interval '1 hour')
+                    AS "dead_last_hour!"
+            FROM (
+                SELECT kind = 'newsletter_issue' AS bulk, true AS pending, attempts, last_error,
+                    available_at, locked_until, created_at, completed_at
+                FROM outbox_messages WHERE status = 'pending'
+                UNION ALL
+                SELECT kind = 'newsletter_issue', false, attempts, last_error,
+                    available_at, locked_until, created_at, completed_at
+                FROM outbox_messages WHERE status = 'dead'
+            ) AS messages
+            GROUP BY bulk
+            "#
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .context("failed to read the outbox figures")?;
+
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        let mut stats = OutboxStats::default();
+        for row in rows {
+            let lane = LaneStats {
+                pending: count(row.pending),
+                retrying: count(row.retrying),
+                oldest_due: TimeDelta::seconds(row.oldest_due_seconds),
+                oldest_pending: TimeDelta::seconds(row.oldest_pending_seconds),
+                dead: count(row.dead),
+                dead_last_hour: count(row.dead_last_hour),
+            };
+            if row.bulk {
+                stats.bulk = lane;
+            } else {
+                stats.transactional = lane;
+            }
+        }
+        Ok(stats)
     }
 }
 

@@ -24,11 +24,13 @@ use crate::domain::outbox::ports::delivery_handler::{
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::service::OutboxService;
 use crate::inbound::http::api;
+use crate::inbound::http::monitoring::handlers::metrics::MetricsToken;
 use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
 use crate::inbound::http::request_span::RedactingRootSpanBuilder;
 use crate::inbound::worker::issue_fanout::run_issue_fanout;
+use crate::inbound::worker::outbox_monitor::run_outbox_monitor;
 use crate::inbound::worker::outbox_relay::{PanicIsolated, PanicIsolatedBatch, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
@@ -529,6 +531,25 @@ fn run(
         background.push(fanout);
     }
 
+    // Warn when the outbox backs up or its messages die, whether or not this instance relays.
+    let (check_every, thresholds) = configuration
+        .outbox
+        .alerts
+        .validated()
+        .map_err(std::io::Error::other)?;
+    background.push(BackgroundTask(tokio::spawn(run_outbox_monitor(
+        OutboxDatastore::new(postgres_client.clone()),
+        thresholds,
+        check_every,
+    ))));
+    let outbox_stats = web::Data::new(OutboxDatastore::new(postgres_client.clone()));
+    let metrics_token = web::Data::new(MetricsToken::new(
+        configuration
+            .monitoring
+            .validated_metrics_token()
+            .map_err(std::io::Error::other)?,
+    ));
+
     // The outbox relay stops the same way, after finishing its tick in hand.
     let relay = start_outbox_relay(
         configuration,
@@ -581,7 +602,11 @@ fn run(
                 pending_sign_ups.clone(),
                 sign_up_ip_limit.clone(),
             ))
-            .service(monitoring_api::MonitoringApi::scope(health_check.clone()))
+            .service(monitoring_api::MonitoringApi::scope(
+                health_check.clone(),
+                outbox_stats.clone(),
+                metrics_token.clone(),
+            ))
         // .service(SwaggerUi::new("/swagger-ui/{_:.*}")
         //     .url("/api-docs/openapi.json", openapi.clone())
         // )

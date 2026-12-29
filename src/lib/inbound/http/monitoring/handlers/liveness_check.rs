@@ -17,6 +17,9 @@ pub async fn liveness<H: HealthCheckPort>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::outbox::ports::outbox_stats::OutboxStatsPort;
+    use crate::domain::outbox::values::outbox_stats::OutboxStats;
+    use crate::inbound::http::monitoring::handlers::metrics::MetricsToken;
     use crate::inbound::http::monitoring::monitoring_api::MonitoringApi;
     use actix_web::{App, test};
 
@@ -25,6 +28,16 @@ mod tests {
     enum StubHealthCheck {
         Healthy,
         Unreachable,
+    }
+
+    /// These tests never read the outbox figures.
+    #[derive(Clone)]
+    struct NoOutbox;
+
+    impl OutboxStatsPort for NoOutbox {
+        async fn stats(&self) -> Result<OutboxStats, anyhow::Error> {
+            unimplemented!()
+        }
     }
 
     impl HealthCheckPort for StubHealthCheck {
@@ -37,9 +50,11 @@ mod tests {
     }
 
     async fn get_liveness(health_check: StubHealthCheck) -> (u16, String) {
-        let app = test::init_service(
-            App::new().service(MonitoringApi::scope(web::Data::new(health_check))),
-        )
+        let app = test::init_service(App::new().service(MonitoringApi::scope(
+            web::Data::new(health_check),
+            web::Data::new(NoOutbox),
+            web::Data::new(MetricsToken::new(None)),
+        )))
         .await;
         let request = test::TestRequest::get().uri("/liveness").to_request();
         let response = test::call_service(&app, request).await;
