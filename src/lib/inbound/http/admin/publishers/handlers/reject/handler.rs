@@ -101,11 +101,13 @@ mod tests {
             Some(r#"{"reason": "   ", "expected_version": 3}"#),
             Some(r#"{"reason": null, "expected_version": 3}"#),
             Some(too_long.as_str()),
-            None,
         ] {
             let answer = send(&service, &id.to_string(), body).await;
             assert_eq!(answer.status, 400, "{body:?}: {}", answer.body);
         }
+        // A request with no body has no Content-Type, which actix-web answers with 415.
+        let answer = send(&service, &id.to_string(), None).await;
+        assert_eq!(answer.status, 415, "{}", answer.body);
         assert!(service.calls().is_empty(), "{:?}", service.calls());
     }
 
