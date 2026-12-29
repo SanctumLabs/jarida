@@ -25,6 +25,7 @@ docker.run: ## Runs the server in a container against the local Postgres, buildi
 		$(MAKE) docker.build; \
 	fi
 	docker run --rm -t --name=$(DOCKER_IMAGE) --network $(DOCKER_NETWORK) -e APP_ENVIRONMENT=docker \
+		-e APP_APPLICATION__BASE_URL=http://127.0.0.1:$(DOCKER_HOST_PORT) \
 		-p $(DOCKER_HOST_PORT):$(DOCKER_PORT) $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG)
 
 # See local hadolint install instructions: https://github.com/hadolint/hadolint

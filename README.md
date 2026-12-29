@@ -108,8 +108,9 @@ the server has logged the Issue Email.
 **Publisher sign-up cannot be finished with logged emails.** Verification and Invite links set a
 password, so the log deliberately leaves them out. To try those flows, send through
 [Resend](https://resend.com), or a mock of it, by starting the server with all of
-`APP_EMAIL__PROVIDER=resend`, `APP_EMAIL__RESEND__BASE_URL`, `APP_EMAIL__RESEND__API_KEY` and
-`APP_EMAIL__RESEND__TIMEOUT_MILLISECONDS=10000`.
+`APP_EMAIL__PROVIDER=resend`, `APP_EMAIL__RESEND__BASE_URL`, `APP_EMAIL__RESEND__API_KEY`,
+`APP_EMAIL__RESEND__TIMEOUT_MILLISECONDS=10000` and `APP_EMAIL__SENDER`. Resend refuses a sender on a
+domain you have not verified with it.
 
 ## Configuration
 
@@ -119,7 +120,8 @@ Settings are read in this order, each overriding the one before:
 2. `configuration/<APP_ENVIRONMENT>.yaml`: `local` (the default), `docker` or `production`
 3. environment variables starting with `APP_`, with `__` for nesting: `APP_DATABASE__PORT`
 
-The server does not read `.env`. Only the build does, for `DATABASE_URL`; export anything else.
+The server does not read `.env`. Only the build and the `make db.*` targets do, for `DATABASE_URL`;
+export anything else.
 
 `local` and `docker` carry development keys. `production` has none, and refuses to start until these
 are set:
@@ -150,7 +152,7 @@ the settings in more detail.
 |---|---|
 | `make test.unit` | Unit and doc tests. |
 | `make test.integration` | Integration tests. Each starts its own Postgres container, so Docker must be running. |
-| `make ci.check` | Everything CI checks: format, Clippy with warnings as errors, all tests. |
+| `make ci.check` | Most of what CI checks: format, Clippy with warnings as errors, all tests. CI also measures coverage and builds the Docker image. |
 | `make db.migrate.add MIGRATION_NAME=<name>` | Adds a migration. |
 | `make db.prepare` | Refreshes `.sqlx/` after a query changes. Commit the result. |
 | `make db.shell` | Opens `psql` on the local database. |
