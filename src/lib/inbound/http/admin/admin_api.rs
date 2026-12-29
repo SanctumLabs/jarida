@@ -4,6 +4,7 @@ use crate::domain::access::ports::publisher_service::PublisherServicePort;
 use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::domain::newsletter::ports::newsletter_service::NewsletterServicePort;
 use crate::domain::newsletter::ports::subscription_service::SubscriptionServicePort;
+use crate::domain::outbox::ports::dead_messages::DeadMessageServicePort;
 use crate::inbound::http::admin::handlers::invite_admin::handler::invite_admin;
 use crate::inbound::http::admin::handlers::list_accounts::handler::list_accounts;
 use crate::inbound::http::admin::handlers::me::handler::me;
@@ -12,6 +13,7 @@ use crate::inbound::http::admin::handlers::resend_invite::handler::resend_invite
 use crate::inbound::http::admin::handlers::revoke_invite::handler::revoke_invite;
 use crate::inbound::http::admin::newsletters::issues::issue_routes;
 use crate::inbound::http::admin::newsletters::newsletter_routes;
+use crate::inbound::http::admin::outbox::outbox_routes;
 use crate::inbound::http::admin::publishers::publisher_routes;
 use crate::inbound::http::admin::subscriptions::handlers::lookup_subscription::handler::lookup_subscription;
 use crate::inbound::http::admin::subscriptions::handlers::remove_subscription::handler::remove_subscription;
@@ -24,7 +26,7 @@ pub struct AdminApiV1;
 
 impl AdminApiV1 {
     /// Routes for Owners and Admins, for managing Accounts, Newsletters and Subscriptions.
-    /// Handlers extract `web::Data<A>`, `web::Data<N>`, `web::Data<S>` and `web::Data<P>`, which [`ApiV1::scope`] registers: this
+    /// Handlers extract `web::Data<A>`, `web::Data<N>`, `web::Data<S>`, `web::Data<P>` and `web::Data<D>`, which [`ApiV1::scope`] registers: this
     /// scope is mounted inside it, so it needs no app data of its own.
     ///
     /// The whole scope is guarded: every request is authenticated before routing, and anyone who
@@ -37,6 +39,7 @@ impl AdminApiV1 {
         S: SubscriptionServicePort,
         P: PublisherServicePort,
         I: IssueServicePort,
+        D: DeadMessageServicePort,
     >() -> impl HttpServiceFactory + 'static {
         scope("admin")
             .wrap(from_fn(staff_only::<A, _>))
@@ -47,6 +50,7 @@ impl AdminApiV1 {
             .route("/accounts/{id}/invite", delete().to(revoke_invite::<A>))
             .route("/accounts/{id}", delete().to(remove_account::<A>))
             .service(publisher_routes::<P>())
+            .service(outbox_routes::<D>())
             .service(
                 issue_routes::<I>(newsletter_routes::<N>(scope("/newsletters")))
                     .route(
@@ -138,6 +142,12 @@ mod tests {
                 Some(r#"{"reason": "Complaints"}"#),
             ),
             ("POST", format!("{base}/publishers/{id}/reinstate"), None),
+            ("GET", format!("{base}/outbox/dead"), None),
+            (
+                "POST",
+                format!("{base}/outbox/dead/redrive"),
+                Some(r#"{"kind": "admin_invite"}"#),
+            ),
             // A path that names no route is refused too: the guard runs before routing.
             ("GET", format!("{base}/no-such-route"), None),
         ]

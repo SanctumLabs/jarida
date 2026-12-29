@@ -41,6 +41,8 @@ use crate::domain::newsletter::values::image_kind::ImageKind;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
 use crate::domain::newsletter::values::object_key::ObjectKey;
 use crate::domain::newsletter::values::restore_window::RestoreWindow;
+use crate::domain::outbox::ports::dead_messages::DeadMessageServicePort;
+use crate::domain::outbox::values::redrive::{DeadFilter, DeadMessage, RedriveTarget, Redriven};
 use crate::domain::shared::ids::AccountId;
 use crate::domain::shared::values::email::EmailAddress;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
@@ -373,6 +375,7 @@ pub(crate) async fn send_admin_subscriptions(
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
         web::Data::new(UnusedIssueService),
+        web::Data::new(UnusedDeadMessageService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -489,6 +492,30 @@ macro_rules! unimplemented_newsletter_admin_operations {
 /// A [`NewsletterServicePort`] for tests of other resources: every method is `unimplemented!()`.
 #[derive(Debug, Clone)]
 pub(crate) struct UnusedNewsletterService;
+
+/// A [`DeadMessageServicePort`] for tests that never reach an outbox route.
+#[derive(Debug, Clone)]
+pub(crate) struct UnusedDeadMessageService;
+
+impl DeadMessageServicePort for UnusedDeadMessageService {
+    async fn list_dead(
+        &self,
+        _: &DeadFilter,
+        _: Option<i64>,
+        _: u32,
+    ) -> Result<Vec<DeadMessage>, anyhow::Error> {
+        unimplemented!()
+    }
+
+    async fn redrive(
+        &self,
+        _: AccountId,
+        _: &RedriveTarget,
+        _: bool,
+    ) -> Result<Redriven, anyhow::Error> {
+        unimplemented!()
+    }
+}
 
 /// An [`IssueServicePort`] for tests that never reach an Issue route.
 #[derive(Debug, Clone)]
@@ -1229,6 +1256,7 @@ pub(crate) async fn send(
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
         web::Data::new(UnusedIssueService),
+        web::Data::new(UnusedDeadMessageService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1255,6 +1283,7 @@ pub(crate) async fn send_newsletters(
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
         web::Data::new(UnusedIssueService),
+        web::Data::new(UnusedDeadMessageService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1297,6 +1326,7 @@ pub(crate) async fn get_public(
         web::Data::new(service.clone()),
         web::Data::new(UnusedPublisherService),
         web::Data::new(UnusedIssueService),
+        web::Data::new(UnusedDeadMessageService),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))
@@ -1970,6 +2000,7 @@ where
         web::Data::new(newsletters),
         web::Data::new(publishers),
         web::Data::new(UnusedIssueService),
+        web::Data::new(UnusedDeadMessageService),
         pending,
         ip_limit,
     )))
@@ -2093,6 +2124,37 @@ where
         web::Data::new(UnusedNewsletterService),
         web::Data::new(UnusedPublisherService),
         web::Data::new(issues.clone()),
+        web::Data::new(UnusedDeadMessageService),
+        pending_sign_ups(),
+        sign_up_ip_limit(),
+    )))
+    .await;
+    let response = test::call_service(&app, request.to_request()).await;
+    let status = response.status().as_u16();
+    let body = test::read_body(response).await;
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Sends `request` to `/api/v1` with `dead_messages` behind the outbox routes and `access`
+/// deciding who the caller is; every other service is unused.
+pub(crate) async fn send_dead_messages_as<D: DeadMessageServicePort>(
+    access: &StubAccessService,
+    dead_messages: &D,
+    request: actix_web::test::TestRequest,
+) -> (u16, serde_json::Value) {
+    use crate::inbound::http::api::ApiV1;
+    use actix_web::{App, test, web};
+
+    let app = test::init_service(App::new().service(ApiV1::scope(
+        web::Data::new(UnusedSubscriptionService),
+        web::Data::new(access.clone()),
+        web::Data::new(UnusedNewsletterService),
+        web::Data::new(UnusedPublisherService),
+        web::Data::new(UnusedIssueService),
+        web::Data::new(dead_messages.clone()),
         pending_sign_ups(),
         sign_up_ip_limit(),
     )))

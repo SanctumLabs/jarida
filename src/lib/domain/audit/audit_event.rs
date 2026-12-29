@@ -49,6 +49,7 @@ pub enum AuditAction {
     IssueSent,
     IssueCancelled,
     IssueFinishedSending,
+    OutboxRedriven,
 }
 
 impl AuditAction {
@@ -93,6 +94,7 @@ impl AuditAction {
             AuditAction::IssueSent => "issue.sent",
             AuditAction::IssueCancelled => "issue.cancelled",
             AuditAction::IssueFinishedSending => "issue.finished_sending",
+            AuditAction::OutboxRedriven => "outbox.redriven",
         }
     }
 }
@@ -130,6 +132,14 @@ impl Resource {
         Self {
             kind: "subscription",
             id: id.as_uuid().to_string(),
+        }
+    }
+
+    /// The outbox's Dead messages, taken together: one re-drive can change thousands.
+    pub fn dead_messages() -> Self {
+        Self {
+            kind: "outbox",
+            id: "dead".to_string(),
         }
     }
 
@@ -284,6 +294,7 @@ mod tests {
             (AuditAction::IssueSent, "issue.sent"),
             (AuditAction::IssueCancelled, "issue.cancelled"),
             (AuditAction::IssueFinishedSending, "issue.finished_sending"),
+            (AuditAction::OutboxRedriven, "outbox.redriven"),
         ];
         for (action, name) in expected {
             assert_eq!(action.as_str(), name);
