@@ -28,6 +28,8 @@ print.parent: ## Prints the parent directory
 .DEFAULT_GOAL := help
 
 .PHONY: help
+# The recipe uses bash arrays, which /bin/sh does not have where it is dash (Debian, Ubuntu).
+help: SHELL := /bin/bash
 help: ## This help dialog describing all commands
 	@IFS=$$'\n' ; \
 	help_lines=(`fgrep -h "##" $(MAKEFILE_LIST) | fgrep -v fgrep | sed -e 's/\\$$//' | sed -e 's/##/:/'`); \

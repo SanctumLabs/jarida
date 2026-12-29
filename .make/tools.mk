@@ -10,7 +10,7 @@ tools.install.slqxcli: ## Installs sqlx-cli tooling if SQLX_CLI_VERSION is not p
 	@echo "Installing sqlx-cli tool"
 	cargo install --version="~$(SQLX_CLI_VERSION)" sqlx-cli --no-default-features --features rustls,postgres
 
-.PHONY: tools.install.slqxcli
+.PHONY: tools.check.slqxcli
 tools.check.slqxcli: ## Checks if sqlx-cli tooling is installed locally.
 	@if ! command -v sqlx >/dev/null 2>&1; then \
 		echo "${RED} sqlx is not installed. Install the sqlx-cli${RESET}"; \

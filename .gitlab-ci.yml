@@ -1,4 +1,4 @@
-# GitLab CI for jarida-service. See docs/development/ci.md for the variables this pipeline uses.
+# GitLab CI for jarida-service.
 #
 # Every push to a branch, and every tag, runs: fmt, clippy, unit tests, integration tests, coverage,
 # the CI script tests and a Docker build. Pushes to the default branch and v* tags then publish the

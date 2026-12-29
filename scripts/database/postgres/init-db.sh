@@ -7,8 +7,8 @@
 # directory is still empty. The database will be created and owned by POSTGRES_USER.
 #
 # Re-provisioning: because init scripts only run on an empty data volume, run
-# `docker compose down -v` (or `make docker.reset`) to wipe the volume and re-create
-# the databases from scratch.
+# `make docker.reset` to wipe the volumes of every service in compose.yaml, then start Postgres
+# again to re-create the database from scratch.
 
 set -x
 set -eo pipefail

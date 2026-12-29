@@ -1,5 +1,7 @@
 # Newsletters: design
 
+Status: built. Local storage is now Ministack, not the MinIO described here.
+
 Tracked in https://github.com/SanctumLabs/jarida/issues/14. Brief: `docs/superpowers/specs/2026-11-12-newsletters-brief.md` (everything decided there still holds unless this document says otherwise).
 
 ## Intent

@@ -1,3 +1,6 @@
+# The project name, so that the network and volumes are named the same in any directory.
+name: jarida
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -113,7 +116,7 @@ services:
       MINISTACK_REGION: eu-west-1
       # Only S3 is used, so skip the other services' startup.
       SERVICES: s3
-      # Keep uploaded images across restarts; `docker compose down -v` clears them.
+      # Keep uploaded images across restarts; `make docker.reset` clears them.
       S3_PERSIST: "1"
       # The init script runs the aws CLI bundled in the image.
       AWS_ACCESS_KEY_ID: test

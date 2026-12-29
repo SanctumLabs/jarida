@@ -1,5 +1,7 @@
 # Admin authentication, authorization and audit trail: design
 
+Status: built.
+
 ## Intent
 
 Jarida is moving from one Newsletter to many. Admins will create Newsletters through a protected endpoint, and later they will Remove Subscriptions. Both need to know who is acting and whether they may do it, and every Admin action should be traceable from the first migration, because an audit trail added afterwards has gaps.
