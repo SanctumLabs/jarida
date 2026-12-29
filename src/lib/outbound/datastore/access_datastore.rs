@@ -9,6 +9,7 @@ use crate::domain::access::ports::access_datastore::{
     StoredVerification, TakeOverSignUpError, UnpublishCause, VerificationDelivery,
     VerificationState,
 };
+use crate::domain::access::ports::dto::admin::ListedAccount;
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
 use crate::domain::access::values::{
@@ -19,6 +20,7 @@ use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::subscription_datastore::NewsletterSummary;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
+use crate::domain::outbox::values::enums::MessageStatus;
 use crate::domain::outbox::values::outbox_message::OutboxMessage;
 use crate::domain::outbox::values::outbox_payload::OutboxPayload;
 use crate::domain::shared::ids::{AccountId, NewsletterId};
@@ -598,16 +600,48 @@ impl AccessDatastorePort for AccessDatastore {
     }
 
     #[tracing::instrument(name = "List accounts in the database", skip_all)]
-    async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
-        sqlx::query_as!(
-            AccountRow,
-            r#"SELECT id, email, role, status FROM accounts ORDER BY created_at, id"#,
+    async fn list_accounts(&self) -> Result<Vec<ListedAccount>, anyhow::Error> {
+        // An Invite's email has the Invite's id. Joining on it, rather than taking the Account's
+        // newest invite email, matters: Dead rows are kept longer than Delivered ones, so an
+        // older Invite's Dead email can outlive the newer one that arrived.
+        sqlx::query!(
+            r#"
+            SELECT a.id, a.email, a.role, a.status, m.status AS "invite_email?"
+            FROM accounts a
+            LEFT JOIN LATERAL (
+                SELECT id FROM invites
+                WHERE account_id = a.id AND a.status = 'invited'
+                  AND used_at IS NULL AND revoked_at IS NULL
+                ORDER BY created_at DESC
+                LIMIT 1
+            ) i ON true
+            LEFT JOIN outbox_messages m ON m.id = i.id
+            ORDER BY a.created_at, a.id
+            "#,
         )
         .fetch_all(self.client.pool())
         .await
         .context("failed to list accounts")?
         .into_iter()
-        .map(Account::try_from)
+        .map(|row| {
+            let invite_email = row
+                .invite_email
+                .map(|status| {
+                    MessageStatus::parse(&status)
+                        .ok_or_else(|| anyhow!("unknown outbox message status {status}"))
+                })
+                .transpose()?;
+            let account = Account::try_from(AccountRow {
+                id: row.id,
+                email: row.email,
+                role: row.role,
+                status: row.status,
+            })?;
+            Ok(ListedAccount {
+                account,
+                invite_email,
+            })
+        })
         .collect()
     }
 

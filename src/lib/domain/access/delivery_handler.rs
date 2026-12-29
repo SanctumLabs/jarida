@@ -335,6 +335,7 @@ mod tests {
         StoredVerification, TakeOverSignUpError, VerificationDelivery, VerificationState,
     };
     use crate::domain::access::ports::access_mailer::AccessMailerPort;
+    use crate::domain::access::ports::dto::admin::ListedAccount;
     use crate::domain::access::ports::dto::publisher::PublisherDetail;
     use crate::domain::access::ports::outbox_codec::AccessOutboxCodecPort;
     use crate::domain::access::values::{
@@ -421,7 +422,7 @@ mod tests {
             unimplemented!()
         }
 
-        async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
+        async fn list_accounts(&self) -> Result<Vec<ListedAccount>, anyhow::Error> {
             unimplemented!()
         }
 

@@ -475,6 +475,20 @@ impl OutboxDatastorePort for OutboxDatastore {
                 .execute(self.client.pool())
                 .await
             }
+            Completion::Released => {
+                sqlx::query!(
+                    r#"
+                    UPDATE outbox_messages
+                    SET attempts = greatest(attempts - 1, 0),
+                        claim_id = NULL, locked_until = NULL
+                    WHERE id = $1 AND claim_id = $2
+                    "#,
+                    id.as_uuid(),
+                    claim.as_uuid(),
+                )
+                .execute(self.client.pool())
+                .await
+            }
             Completion::Throttled {
                 delay,
                 error,

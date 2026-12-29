@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE outbox_messages\n                    SET attempts = greatest(attempts - 1, 0),\n                        claim_id = NULL, locked_until = NULL\n                    WHERE id = $1 AND claim_id = $2\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14df3db6789a1b0d46d77bbd398c57010d2a5398c0dccd9c1df2be43514f20c5"
+}

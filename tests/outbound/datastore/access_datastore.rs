@@ -15,6 +15,7 @@ use jarida_lib::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, Role,
 };
 use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
+use jarida_lib::domain::outbox::values::enums::MessageStatus;
 use jarida_lib::domain::outbox::values::ids::OutboxMessageId;
 use jarida_lib::domain::shared::values::email::EmailAddress;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
@@ -982,7 +983,13 @@ async fn accounts_are_listed_and_found_by_id() {
     let owner = insert_owner(&store, "ursula@example.com").await;
     let (admin, _) = invite(&store, &owner, "ada@example.com").await;
 
-    let mut listed = store.list_accounts().await.unwrap();
+    let mut listed: Vec<_> = store
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|listed| listed.account)
+        .collect();
     listed.sort_by_key(|a| a.email().to_string());
     assert_eq!(listed, [admin.clone(), owner.clone()]);
     assert_eq!(store.find_account(&admin.id()).await.unwrap(), Some(admin));
@@ -1374,4 +1381,58 @@ async fn a_resent_invite_makes_the_first_one_revoked_through_its_own_row() {
         .unwrap()
         .unwrap();
     assert!(!crossed.token_matches);
+}
+
+#[tokio::test]
+async fn an_invited_account_shows_where_its_usable_invites_email_stands() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let owner = insert_owner(&store, "ursula@example.com").await;
+    let (admin, _) = invite(&store, &owner, "ada@example.com").await;
+    let exec = |sql: &'static str| {
+        let pool = db.pool();
+        let id = admin.id().as_uuid();
+        async move {
+            sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
+        }
+    };
+    let shown = || async {
+        let listed = store.list_accounts().await.unwrap();
+        let of = |id| {
+            listed
+                .iter()
+                .find(|l| l.account.id() == id)
+                .unwrap()
+                .invite_email
+        };
+        assert_eq!(of(owner.id()), None);
+        of(admin.id())
+    };
+
+    assert_eq!(shown().await, Some(MessageStatus::Pending));
+    exec("UPDATE outbox_messages SET status = 'dead', completed_at = now() WHERE subject_id = $1")
+        .await;
+    assert_eq!(shown().await, Some(MessageStatus::Dead));
+
+    // Resent and delivered; the new email's record is then deleted before the older Dead one's.
+    let (message, token) = invite_message(admin.id());
+    store
+        .save_invite(
+            &admin,
+            Some(AccountStatus::Invited),
+            &token,
+            &owner.id(),
+            Utc::now() + TimeDelta::hours(72),
+            &event(
+                Actor::Account(owner.id()),
+                AuditAction::InviteResent,
+                &admin,
+            ),
+            &message,
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown().await, Some(MessageStatus::Pending));
+    exec("DELETE FROM outbox_messages WHERE subject_id = $1 AND status = 'pending'").await;
+    assert_eq!(shown().await, None, "an older Invite's email was shown");
 }

@@ -26,6 +26,12 @@ pub trait BatchDeliveryHandlerPort: Send + Sync + Clone + 'static {
         &self,
         messages: &[ClaimedMessage],
     ) -> impl Future<Output = Vec<DeliveryResult>> + Send;
+
+    /// How many messages to hand to [`Self::deliver_batch`] at a time. Each part of a claimed
+    /// batch is completed before the next starts, and a stop releases the parts not started.
+    fn part_size(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Delivers a batch one message at a time, in order, with the handler it wraps.
@@ -43,5 +49,9 @@ impl<H: DeliveryHandlerPort> BatchDeliveryHandlerPort for Serial<H> {
             results.push(self.0.deliver(message).await);
         }
         results
+    }
+
+    fn part_size(&self) -> usize {
+        1
     }
 }

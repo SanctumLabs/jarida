@@ -54,6 +54,35 @@ pub enum Completion {
         error: String,
         refund_window: TimeDelta,
     },
+    /// The lane was told to stop before it tried this message: it is due again at once, with the
+    /// attempt its claim took given back.
+    Released,
+}
+
+/// Where an outbox message stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageStatus {
+    Pending,
+    Delivered,
+    Discarded,
+    Dead,
+}
+
+impl MessageStatus {
+    pub const ALL: [Self; 4] = [Self::Pending, Self::Delivered, Self::Discarded, Self::Dead];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Discarded => "discarded",
+            Self::Dead => "dead",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == value)
+    }
 }
 
 #[cfg(test)]

@@ -159,11 +159,12 @@ impl<B: BatchDeliveryHandlerPort> Isolated for PanicIsolatedBatch<B> {}
 /// tick that a throttle ended pauses for the wait the email service asked for (only a lane that
 /// refunds throttles reports one). A tick that claimed a full batch is
 /// followed at once by the next; any other waits `poll` or until `stop`. A stop during a tick
-/// lets that tick finish first; the [`PanicIsolated`] deadline bounds it.
+/// lets the delivery in hand finish (one message on a [`Serial`] lane, the whole batch on the
+/// bulk lane; the deadline bounds either) and releases what was not started, attempt and all.
 ///
 /// A claim counts an attempt on every message in the batch before any is delivered, so a message
 /// that crashes the process still runs out of attempts. The cost: when the process is killed
-/// mid-tick (a crash, or a stop that outlasts the orchestrator's grace period), the batch's unsent
+/// mid-tick (a crash, or a delivery in hand that outlasts the grace period), the batch's unsent
 /// messages each lose one attempt without being tried, and wait out the lease before they are
 /// claimed again.
 pub async fn run_outbox_relay<D, H>(
@@ -184,7 +185,10 @@ pub async fn run_outbox_relay<D, H>(
         }
         let mut tick = {
             let service = Arc::clone(&service);
-            AbortOnDrop(tokio::spawn(async move { service.deliver_due().await }))
+            let stop = stop.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                service.deliver_due(move || *stop.borrow()).await
+            }))
         };
         let wait = match (&mut tick.0).await {
             Ok(Ok(Tick {
@@ -583,6 +587,27 @@ mod tests {
         assert_eq!(handler.finished.load(Ordering::SeqCst), 1);
         assert_eq!(datastore.completed(), 1, "the tick in hand was completed");
         assert_eq!(datastore.claim_calls(), 1, "no tick started after stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_releases_the_messages_the_tick_has_not_started() {
+        let datastore = FakeDatastore::answering(vec![Ok(5)]);
+        let handler = FakeHandler::new(Behaviour::Slow(Duration::from_secs(5)));
+        let (relay, stop) = start(&datastore, &handler, 5);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.send(true).unwrap();
+        // One delivery's time, not five.
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the relay did not stop after the message in hand")
+            .unwrap();
+
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+        let mut expected = vec![Completion::Released; 5];
+        expected[0] = Completion::Delivered;
+        assert_eq!(datastore.completions(), expected);
+        assert_eq!(datastore.claim_calls(), 1);
     }
 
     #[tokio::test(start_paused = true)]

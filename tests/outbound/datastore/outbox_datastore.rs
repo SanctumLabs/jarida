@@ -926,3 +926,29 @@ async fn dead_messages_are_listed_newest_first_a_page_at_a_time() {
     let listed = service.list_dead(&of_issue, None, 10).await.unwrap();
     assert_eq!(listed.iter().map(|m| m.id).collect::<Vec<_>>(), [middle]);
 }
+
+#[tokio::test]
+async fn a_released_message_is_due_at_once_with_its_attempt_back() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let id = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let claim = || store.claim_due(5, TimeDelta::seconds(120), &[OutboxKind::AdminInvite]);
+
+    let first = claim().await.unwrap().remove(0);
+    assert_eq!(first.attempts, 1);
+    assert!(claim().await.unwrap().is_empty(), "the lease did not hold");
+    store
+        .complete(&first.id, &first.claim_id, &Completion::Released)
+        .await
+        .unwrap();
+
+    let second = claim().await.unwrap().remove(0);
+    assert_eq!((second.id, second.attempts), (id, 1));
+    // The first claim is over, so it can no longer release what the second holds.
+    assert!(matches!(
+        store
+            .complete(&first.id, &first.claim_id, &Completion::Released)
+            .await,
+        Err(CompleteError::ClaimLost)
+    ));
+}

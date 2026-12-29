@@ -90,9 +90,14 @@ impl<D: OutboxDatastorePort, H: BatchDeliveryHandlerPort> OutboxService<D, H> {
 
     /// Claims one batch and delivers it. Returns how many messages it claimed.
     ///
-    /// A message claimed past its last attempt ends Dead unsent; the rest go to the handler as
-    /// one batch, and each is completed with its own result.
-    pub async fn deliver_due(&self) -> Result<Tick, anyhow::Error> {
+    /// A message claimed past its last attempt ends Dead unsent; the rest go to the handler in
+    /// parts of its [`BatchDeliveryHandlerPort::part_size`], and each is completed with its own
+    /// result before the next part starts. Once `stopping` says so, the parts not started are
+    /// released for another instance to claim at once.
+    pub async fn deliver_due(
+        &self,
+        stopping: impl Fn() -> bool + Send,
+    ) -> Result<Tick, anyhow::Error> {
         let kinds = self.handler.kinds();
         if kinds.is_empty() {
             return Ok(Tick::default());
@@ -114,19 +119,24 @@ impl<D: OutboxDatastorePort, H: BatchDeliveryHandlerPort> OutboxService<D, H> {
             claimed: count,
             pause: None,
         };
-        if due.is_empty() {
-            return Ok(tick);
-        }
-        let mut results = self.handler.deliver_batch(&due).await.into_iter();
-        for message in &due {
-            let result = results
-                .next()
-                .unwrap_or_else(|| DeliveryResult::Retryable(NO_RESULT.to_string()));
-            let completion = self.completion_for(message, result);
-            if let Completion::Throttled { delay, .. } = &completion {
-                tick.pause = tick.pause.max(Some(*delay));
+        for part in due.chunks(self.handler.part_size().max(1)) {
+            if stopping() {
+                for message in part {
+                    self.complete(message, Completion::Released).await;
+                }
+                continue;
             }
-            self.complete(message, completion).await;
+            let mut results = self.handler.deliver_batch(part).await.into_iter();
+            for message in part {
+                let result = results
+                    .next()
+                    .unwrap_or_else(|| DeliveryResult::Retryable(NO_RESULT.to_string()));
+                let completion = self.completion_for(message, result);
+                if let Completion::Throttled { delay, .. } = &completion {
+                    tick.pause = tick.pause.max(Some(*delay));
+                }
+                self.complete(message, completion).await;
+            }
         }
         Ok(tick)
     }
@@ -360,7 +370,7 @@ mod tests {
         let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered]);
 
         let claimed = service(&datastore, &handler)
-            .deliver_due()
+            .deliver_due(|| false)
             .await
             .unwrap()
             .claimed;
@@ -379,7 +389,10 @@ mod tests {
             DeliveryResult::Dead("rejected".into()),
         ]);
 
-        service(&datastore, &handler).deliver_due().await.unwrap();
+        service(&datastore, &handler)
+            .deliver_due(|| false)
+            .await
+            .unwrap();
 
         assert_eq!(
             datastore.completed(),
@@ -396,7 +409,10 @@ mod tests {
         let datastore = FakeDatastore::with(vec![m.clone()]);
         let handler = ScriptedHandler::returning(vec![DeliveryResult::Retryable("503".into())]);
 
-        service(&datastore, &handler).deliver_due().await.unwrap();
+        service(&datastore, &handler)
+            .deliver_due(|| false)
+            .await
+            .unwrap();
 
         let completed = datastore.completed();
         assert_eq!(completed.len(), 1);
@@ -415,7 +431,10 @@ mod tests {
         let datastore = FakeDatastore::with(vec![m.clone()]);
         let handler = ScriptedHandler::returning(vec![DeliveryResult::Retryable("503".into())]);
 
-        service(&datastore, &handler).deliver_due().await.unwrap();
+        service(&datastore, &handler)
+            .deliver_due(|| false)
+            .await
+            .unwrap();
 
         assert_eq!(
             datastore.completed(),
@@ -429,7 +448,10 @@ mod tests {
         let datastore = FakeDatastore::with(vec![m.clone()]);
         let handler = ScriptedHandler::returning(vec![]);
 
-        service(&datastore, &handler).deliver_due().await.unwrap();
+        service(&datastore, &handler)
+            .deliver_due(|| false)
+            .await
+            .unwrap();
 
         assert_eq!(
             datastore.completed(),
@@ -448,7 +470,7 @@ mod tests {
             ScriptedHandler::returning(vec![DeliveryResult::Delivered, DeliveryResult::Delivered]);
 
         let claimed = service(&datastore, &handler)
-            .deliver_due()
+            .deliver_due(|| false)
             .await
             .unwrap()
             .claimed;
@@ -467,7 +489,7 @@ mod tests {
             .only(vec![OutboxKind::AdminInvite]);
 
         let claimed = service(&datastore, &handler)
-            .deliver_due()
+            .deliver_due(|| false)
             .await
             .unwrap()
             .claimed;
@@ -488,7 +510,7 @@ mod tests {
             TimeDelta::seconds(120),
         );
 
-        assert_eq!(service.deliver_due().await.unwrap().claimed, 0);
+        assert_eq!(service.deliver_due(|| false).await.unwrap().claimed, 0);
         assert!(datastore.claims().is_empty());
     }
 
@@ -524,7 +546,7 @@ mod tests {
             TimeDelta::seconds(120),
         );
 
-        assert_eq!(service.deliver_due().await.unwrap().claimed, 3);
+        assert_eq!(service.deliver_due(|| false).await.unwrap().claimed, 3);
 
         let completed = datastore.completed();
         assert_eq!(
@@ -552,7 +574,7 @@ mod tests {
         let handler = ScriptedHandler::returning(vec![throttled(30), throttled(90)]);
         let service = service(&datastore, &handler).refunding_throttles();
 
-        let tick = service.deliver_due().await.unwrap();
+        let tick = service.deliver_due(|| false).await.unwrap();
 
         assert_eq!(tick.pause, Some(TimeDelta::seconds(90)));
         let completed = datastore.completed();
@@ -575,7 +597,10 @@ mod tests {
         let datastore = FakeDatastore::with(vec![a.clone(), last.clone()]);
         let handler = ScriptedHandler::returning(vec![throttled(300), throttled(30)]);
 
-        let tick = service(&datastore, &handler).deliver_due().await.unwrap();
+        let tick = service(&datastore, &handler)
+            .deliver_due(|| false)
+            .await
+            .unwrap();
 
         assert_eq!(tick.pause, None);
         let completed = datastore.completed();
@@ -598,10 +623,38 @@ mod tests {
 
         let tick = service(&datastore, &handler)
             .refunding_throttles()
-            .deliver_due()
+            .deliver_due(|| false)
             .await
             .unwrap();
 
         assert_eq!(tick.pause, Some(TimeDelta::hours(1)));
+    }
+
+    #[tokio::test]
+    async fn a_stop_releases_every_message_not_yet_started() {
+        let (a, b, c) = (
+            message(OutboxKind::AdminInvite, 1),
+            message(OutboxKind::AdminInvite, 1),
+            message(OutboxKind::AdminInvite, 1),
+        );
+        let datastore = FakeDatastore::with(vec![a.clone(), b.clone(), c.clone()]);
+        let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered]);
+
+        // The stop arrives while the first message is being delivered.
+        let started = handler.clone();
+        service(&datastore, &handler)
+            .deliver_due(move || !started.delivered().is_empty())
+            .await
+            .unwrap();
+
+        assert_eq!(handler.delivered(), vec![a.id]);
+        assert_eq!(
+            datastore.completed(),
+            vec![
+                (a.id, Completion::Delivered),
+                (b.id, Completion::Released),
+                (c.id, Completion::Released),
+            ]
+        );
     }
 }

@@ -8,8 +8,8 @@ use crate::domain::access::ports::dto::accept_invite_request::{
     AcceptInviteError, AcceptInviteRequest,
 };
 use crate::domain::access::ports::dto::admin::{
-    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
-    ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
+    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, ListedAccount,
+    RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
 use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::access::ports::dto::login_request::{
@@ -109,7 +109,7 @@ macro_rules! unused_admin_service {
                 &self,
                 _: &crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount,
             ) -> Result<
-                Vec<crate::domain::access::entities::account::Account>,
+                Vec<crate::domain::access::ports::dto::admin::ListedAccount>,
                 crate::domain::access::ports::dto::admin::ListAccountsError,
             > {
                 unimplemented!("this test never lists accounts")
@@ -1084,7 +1084,7 @@ pub(crate) enum Outcome {
 pub(crate) struct StubAccessService {
     pub caller: AuthenticatedAccount,
     pub outcome: Outcome,
-    pub listed: Vec<Account>,
+    pub listed: Vec<ListedAccount>,
     pub calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -1240,7 +1240,7 @@ impl AdminServicePort for StubAccessService {
     async fn list_accounts(
         &self,
         _: &AuthenticatedAccount,
-    ) -> Result<Vec<Account>, ListAccountsError> {
+    ) -> Result<Vec<ListedAccount>, ListAccountsError> {
         self.record("list_accounts".to_string());
         match self.outcome {
             Outcome::Succeeds => Ok(self.listed.clone()),

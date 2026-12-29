@@ -395,6 +395,11 @@ An Account looks like this; `role` is `owner`, `admin` or `publisher`, `status` 
 { "id": "6f1c...", "email": "admin@example.com", "role": "admin", "status": "invited" }
 ```
 
+`GET /accounts` adds `invite_email` to each: where the email of an Invited Account's usable Invite
+stands, `pending`, `delivered` (the email service accepted it), `discarded` or `dead` (given up
+on; resend the Invite). It is `null` for any other Account, after the Invite is revoked, and once
+the email's record is deleted.
+
 - **Inviting** (`POST /accounts`) creates an Invited Admin and emails them an Invite, which expires
   after 72 hours (`auth.invite_expiry_hours`). Inviting an Invited Account sends a fresh Invite;
   inviting a Removed one invites the same Account again; an Active one gets

@@ -2,6 +2,7 @@ use crate::domain::access::entities::account::Account;
 use crate::domain::access::entities::id::{InviteId, LoginAttemptId, SessionId};
 use crate::domain::access::entities::publisher_profile::PublisherProfile;
 use crate::domain::access::outbox::AccessOutbox;
+use crate::domain::access::ports::dto::admin::ListedAccount;
 use crate::domain::access::ports::dto::publisher::PublisherDetail;
 use crate::domain::access::values::{
     AccountStatus, InviteToken, PasswordHash, RefreshToken, ReviewStatus, VerificationToken,
@@ -256,7 +257,10 @@ pub trait AccessDatastorePort: Send + Sync + Clone + 'static {
         id: &AccountId,
     ) -> impl Future<Output = Result<Option<PasswordHash>, anyhow::Error>> + Send;
 
-    fn list_accounts(&self) -> impl Future<Output = Result<Vec<Account>, anyhow::Error>> + Send;
+    /// Every Account, with where the email of its usable Invite stands.
+    fn list_accounts(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ListedAccount>, anyhow::Error>> + Send;
 
     /// Store a new Active Owner with its password hash.
     ///
