@@ -9,10 +9,8 @@ DOCKER_IMAGE ?= jarida-service
 DOCKER_IMAGE_TAG ?= local
 DOCKER_PORT ?= 8900
 DOCKER_HOST_PORT ?= 8900
-
-.PHONY: docker.create.envfile
-docker.create.envfile: ## Create a docker environment file
-	if [ ! -f .env.docker ]; then cp .env.example .env.docker; fi
+# The network compose.yaml creates.
+DOCKER_NETWORK ?= jarida_default
 
 .PHONY: docker.build
 docker.build: ## Build Docker image, DOCKER_FILE and DOCKER_IMAGE_TAG are optional e.g make docker.build DOCKER_FILE=Dockerfile DOCKER_IMAGE_TAG=dev
@@ -21,16 +19,13 @@ docker.build: ## Build Docker image, DOCKER_FILE and DOCKER_IMAGE_TAG are option
 	@echo "${GREEN} Done building Docker image"
 
 .PHONY: docker.run
-docker.run: docker.create.envfile ## Run the Docker container e.g make docker.run
+# Joins the compose network, where configuration/docker.yaml finds Postgres and Ministack by name.
+docker.run: ## Runs the server in a container against the local Postgres, building the image if it is missing. Needs `docker compose up -d postgres` and the migrations first, e.g. make docker.run DOCKER_HOST_PORT=8901
 	@if ! docker image inspect $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG) >/dev/null 2>&1; then \
-		echo "${GREEN} Building Docker Image $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG)"; \
-		docker build -f $(DOCKER_FILE) . -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
-		echo "${GREEN} Done building docker Image $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG), running container"; \
-		docker run --env-file .env.docker -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
-	else \
-		echo "${GREEN} Running docker image on $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG) on host port $(DOCKER_HOST_PORT)"; \
-		docker run --env-file .env.docker -p $(DOCKER_HOST_PORT):$(DOCKER_PORT) --name=$(DOCKER_IMAGE) -t $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
+		$(MAKE) docker.build; \
 	fi
+	docker run --rm -t --name=$(DOCKER_IMAGE) --network $(DOCKER_NETWORK) -e APP_ENVIRONMENT=docker \
+		-p $(DOCKER_HOST_PORT):$(DOCKER_PORT) $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG)
 
 # See local hadolint install instructions: https://github.com/hadolint/hadolint
 .PHONY: docker.lint
@@ -83,9 +78,9 @@ docker.slim.xray: ## Runs an xray command using slim on the docker image, usage:
 		docker run -it --rm -v /var/run/docker.sock:/var/run/docker.sock dslim/slim xray $(DOCKER_IMAGE):$(DOCKER_IMAGE_TAG); \
 	fi
 
-PROFILES ?= database,broker,cache
+PROFILES ?= database,storage
 .PHONY: docker.up
-docker.up: docker.create.envfile ## Start Docker services in specified profiles e.g. make docker.up PROFILES=database
+docker.up: ## Start Docker services in specified profiles e.g. make docker.up PROFILES=database
 	@echo "${GREEN} Building and starting docker services in profiles $(PROFILES)"
 	COMPOSE_PROFILES=$(PROFILES) docker compose up --build
 
@@ -99,12 +94,13 @@ docker.up.dry: ## Start Docker services in dry run mode in specified profiles e.
 	@echo "${GREEN} Building and starting docker services in detach mode"
 	COMPOSE_PROFILES=$(PROFILES) docker compose up --dry-run
 
+# Every service is in a profile, and `docker compose down` skips the profiles it is not given.
 .PHONY: docker.down
 docker.down: ## Stops the Docker services running e.g. make docker.down
 	@echo "${GREEN} Shutting down docker services"
-	docker compose down
+	docker compose --profile '*' down
 
 .PHONY: docker.reset
 docker.reset: confirm ## Stops the Docker services running and deletes the data volumes attached e.g make docker.reset
 	@echo "${GREEN} Shutting down docker services and deleting volumes attached"
-	docker compose down -v
+	docker compose --profile '*' down -v
