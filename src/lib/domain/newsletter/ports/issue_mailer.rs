@@ -9,6 +9,7 @@ use crate::domain::outbox::values::enums::SendError;
 use crate::domain::outbox::values::ids::OutboxMessageId;
 
 /// One Subscriber's copy of a Sent Issue, as the mailer needs it.
+#[derive(Clone, Copy)]
 pub struct IssueEmail<'a> {
     pub newsletter_id: &'a NewsletterId,
     pub newsletter_name: &'a NewsletterName,
@@ -20,6 +21,15 @@ pub struct IssueEmail<'a> {
     /// The Subscription's token, for the footer's Unsubscribe link and the one-click
     /// `List-Unsubscribe` header.
     pub unsubscribe_token: &'a UnsubscribeToken,
+}
+
+/// One message of a batch: the outbox message's id, which is its idempotency key, and the
+/// Subscriber's copy of the Issue.
+#[derive(Clone, Copy)]
+pub struct IssueBatchItem<'a> {
+    pub key: &'a OutboxMessageId,
+    pub subscriber: &'a Subscriber,
+    pub email: IssueEmail<'a>,
 }
 
 /// `IssueMailerPort` hands Issue Emails to the email service on behalf of the outbox.
@@ -40,4 +50,22 @@ pub trait IssueMailerPort: Send + Sync + Clone + 'static {
         subscriber: &Subscriber,
         email: IssueEmail<'_>,
     ) -> impl Future<Output = Result<(), SendError>> + Send;
+
+    /// Send a batch of Issue Emails, answering one result per item, in order, so one refused
+    /// address never fails the rest. Each item keeps its own idempotency key, so a whole-batch
+    /// failure may be retried item by item. By default the items go out one at a time with
+    /// [`IssueMailerPort::send_issue`]; an adapter for a batch endpoint, or one that sends
+    /// concurrently, overrides it.
+    fn send_batch(
+        &self,
+        items: &[IssueBatchItem<'_>],
+    ) -> impl Future<Output = Vec<Result<(), SendError>>> + Send {
+        async move {
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                results.push(self.send_issue(item.key, item.subscriber, item.email).await);
+            }
+            results
+        }
+    }
 }

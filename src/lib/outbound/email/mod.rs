@@ -2,6 +2,7 @@ use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 
+pub mod concurrent_issue_mailer;
 pub mod email_sender;
 pub mod issue_email;
 pub mod list_headers;

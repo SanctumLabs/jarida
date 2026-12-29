@@ -1,5 +1,6 @@
 pub mod access_datastore;
 pub(crate) mod audit;
+pub mod cached_issue_delivery_reads;
 pub mod issue_datastore;
 pub mod issue_delivery_datastore;
 pub mod issue_fanout_datastore;

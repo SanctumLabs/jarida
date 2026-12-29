@@ -48,6 +48,79 @@ pub struct OutboxSettings {
     /// verification link already sent.
     #[serde(default)]
     pub token_key: Option<SecretString>,
+    /// The bulk lane, which carries Issue Emails apart from transactional mail.
+    pub bulk: BulkSettings,
+}
+
+/// The relay's bulk lane: Issue Emails, claimed in large batches and sent concurrently, so a
+/// blast never holds up a Confirmation Request and a Confirmation Request never slows a blast.
+#[derive(Debug, Deserialize, Clone)]
+pub struct BulkSettings {
+    /// Whether this instance runs the bulk lane. Off everywhere, Issue Emails queue unsent.
+    pub enabled: bool,
+    /// How many Issue Emails one tick claims and hands to the email service. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub batch_size: u32,
+    /// How many single sends are in flight at once while the email service has no batch
+    /// endpoint. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub concurrency: u32,
+    /// How long an Issue's and its Newsletter's state is cached: how long a blast runs on after a
+    /// Cancel or Unpublish. 0 reads them every batch.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub state_ttl_seconds: u64,
+    /// How long a claim holds a bulk message. At least
+    /// `2 x ceil(batch_size / concurrency) x the send timeout`.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub lease_seconds: u64,
+}
+
+impl BulkSettings {
+    /// How many rounds of concurrent sends one batch takes at most.
+    fn rounds(&self) -> u32 {
+        self.batch_size.div_ceil(self.concurrency.max(1))
+    }
+
+    /// How long one bulk batch may run before it is aborted and retried: twice a round of sends
+    /// per round. The lease check requires the lease to cover it.
+    pub fn deadline(&self, send_timeout: Duration) -> Duration {
+        send_timeout.saturating_mul(self.rounds()).saturating_mul(2)
+    }
+
+    /// The state cache's TTL.
+    pub fn state_ttl(&self) -> Duration {
+        Duration::from_secs(self.state_ttl_seconds)
+    }
+
+    /// The lease, once the batch size and concurrency are valid and it covers a whole batch cut
+    /// off at its deadline.
+    ///
+    /// # Errors
+    /// Returns an error naming the setting if `batch_size` or `concurrency` is 0, or if
+    /// `lease_seconds` is shorter than `2 x ceil(batch_size / concurrency) x send_timeout`.
+    pub fn validated_lease(&self, send_timeout: Duration) -> anyhow::Result<TimeDelta> {
+        if self.batch_size == 0 {
+            anyhow::bail!("outbox.bulk.batch_size must be at least 1");
+        }
+        if self.concurrency == 0 {
+            anyhow::bail!("outbox.bulk.concurrency must be at least 1");
+        }
+        let minimum = self.deadline(send_timeout);
+        if Duration::from_secs(self.lease_seconds) < minimum {
+            anyhow::bail!(
+                "outbox.bulk.lease_seconds is {} but must be at least {} (2 x ceil(outbox.bulk.batch_size {} / outbox.bulk.concurrency {}) x the {} s send timeout)",
+                self.lease_seconds,
+                minimum.as_secs_f64().ceil(),
+                self.batch_size,
+                self.concurrency,
+                send_timeout.as_secs_f64(),
+            );
+        }
+        i64::try_from(self.lease_seconds)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .ok_or_else(|| anyhow::anyhow!("outbox.bulk.lease_seconds is too long"))
+    }
 }
 
 impl OutboxSettings {
@@ -57,6 +130,22 @@ impl OutboxSettings {
     /// Returns an error if a duration is too long to count, or the schedule is invalid or its
     /// worst case reaches `provider_key_retention_hours`.
     pub fn retry_schedule(&self) -> anyhow::Result<RetrySchedule> {
+        self.retry_schedule_holding("lease_seconds", self.lease_seconds)
+    }
+
+    /// The retry schedule of the bulk lane, whose claims hold for `outbox.bulk.lease_seconds`.
+    ///
+    /// # Errors
+    /// As [`OutboxSettings::retry_schedule`].
+    pub fn bulk_retry_schedule(&self) -> anyhow::Result<RetrySchedule> {
+        self.retry_schedule_holding("bulk.lease_seconds", self.bulk.lease_seconds)
+    }
+
+    fn retry_schedule_holding(
+        &self,
+        lease_name: &str,
+        lease: u64,
+    ) -> anyhow::Result<RetrySchedule> {
         let seconds = |name: &str, value: u64| {
             i64::try_from(value)
                 .ok()
@@ -71,7 +160,7 @@ impl OutboxSettings {
             seconds("backoff_base_seconds", self.backoff_base_seconds)?,
             seconds("backoff_max_seconds", self.backoff_max_seconds)?,
             self.max_attempts,
-            seconds("lease_seconds", self.lease_seconds)?,
+            seconds(lease_name, lease)?,
             retention,
         )
         .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
@@ -172,7 +261,48 @@ mod tests {
             settled_retention_days: 7,
             dead_retention_days: 30,
             token_key: Some(SecretString::from("k".repeat(32))),
+            bulk: BulkSettings {
+                enabled: true,
+                batch_size: 100,
+                concurrency: 16,
+                state_ttl_seconds: 30,
+                lease_seconds: 300,
+            },
         }
+    }
+
+    #[test]
+    fn the_default_bulk_lease_fits_seven_rounds_of_ten_second_sends() {
+        // ceil(100 / 16) = 7 rounds; 300 s >= 2 x 7 x 10 s = 140 s
+        let bulk = defaults().bulk;
+        assert_eq!(
+            bulk.deadline(Duration::from_secs(10)),
+            Duration::from_secs(140)
+        );
+        assert_eq!(
+            bulk.validated_lease(Duration::from_secs(10)).unwrap(),
+            TimeDelta::seconds(300)
+        );
+        assert!(defaults().bulk_retry_schedule().is_ok());
+    }
+
+    #[test]
+    fn a_short_bulk_lease_or_zero_concurrency_is_refused_naming_the_setting() {
+        let mut bulk = defaults().bulk;
+        bulk.lease_seconds = 139;
+        let error = bulk
+            .validated_lease(Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outbox.bulk.lease_seconds"), "{error}");
+        assert!(error.contains("at least 140"), "{error}");
+
+        bulk.concurrency = 0;
+        let error = bulk
+            .validated_lease(Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outbox.bulk.concurrency"), "{error}");
     }
 
     #[test]
