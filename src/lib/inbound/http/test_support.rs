@@ -515,6 +515,25 @@ impl IssueServicePort for UnusedIssueService {
         unimplemented!()
     }
 
+    async fn send(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+        _expected: crate::domain::newsletter::values::issue_version::IssueVersion,
+    ) -> Result<Issue, crate::domain::newsletter::ports::dto::issue::SendIssueError> {
+        unimplemented!()
+    }
+
+    async fn cancel(
+        &self,
+        _caller: &AuthenticatedAccount,
+        _newsletter_id: &NewsletterId,
+        _id: &IssueId,
+    ) -> Result<Issue, crate::domain::newsletter::ports::dto::issue::CancelIssueError> {
+        unimplemented!()
+    }
+
     async fn delete(
         &self,
         _caller: &AuthenticatedAccount,

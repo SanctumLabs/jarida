@@ -120,6 +120,10 @@ where
                 self.deliver_confirmation_request(message, &subscription_id, &token)
                     .await
             }
+            // Issue Emails are routed to the IssueDelivery handler by kind, so none arrives here.
+            NewsletterOutbox::IssueEmail { .. } => {
+                DeliveryResult::Dead("an issue email reached the confirmation handler".to_string())
+            }
         }
     }
 }

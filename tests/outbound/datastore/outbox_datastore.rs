@@ -381,6 +381,71 @@ async fn a_retry_stays_pending_and_is_due_after_the_delay() {
     );
 }
 
+/// A throttled message gives back the attempt its claim took, unless it is older than the
+/// refund window, and is due again after the wait.
+#[tokio::test]
+async fn a_throttle_refunds_the_attempt_only_inside_the_refund_window() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let young = record(&db, OutboxKind::NewsletterIssue, Uuid::new_v4()).await;
+    let old = record(&db, OutboxKind::NewsletterIssue, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET created_at = now() - interval '2 hours' WHERE id = $1",
+        old,
+    )
+    .await;
+    let claimed = store.claim_due(2, LEASE, &OutboxKind::ALL).await.unwrap();
+    assert_eq!(claimed.len(), 2);
+
+    for message in &claimed {
+        assert_ok!(
+            store
+                .complete(
+                    &message.id,
+                    &message.claim_id,
+                    &Completion::Throttled {
+                        delay: TimeDelta::seconds(60),
+                        error: "throttled for 60 s".into(),
+                        refund_window: TimeDelta::hours(1),
+                    },
+                )
+                .await
+        );
+    }
+
+    let attempts = |id: OutboxMessageId| {
+        let db = &db;
+        async move {
+            let row = sqlx::query(
+                "SELECT attempts, status, last_error,                  extract(epoch FROM (available_at - now()))::float8 AS wait                  FROM outbox_messages WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&db.pool())
+            .await
+            .unwrap();
+            assert_eq!(row.get::<String, _>("status"), "pending");
+            assert_eq!(
+                row.get::<Option<String>, _>("last_error").as_deref(),
+                Some("throttled for 60 s")
+            );
+            let wait = row.get::<f64, _>("wait");
+            assert!((55.0..=60.5).contains(&wait), "wait was {wait}");
+            row.get::<i32, _>("attempts")
+        }
+    };
+    assert_eq!(
+        attempts(young).await,
+        0,
+        "the young message's attempt was not refunded"
+    );
+    assert_eq!(
+        attempts(old).await,
+        1,
+        "the old message's attempt was refunded"
+    );
+}
+
 /// A message whose lease ran out on its last attempt (its relay was killed mid-delivery) is
 /// claimed again with one attempt past the limit, which the service ends dead without sending.
 #[tokio::test]
@@ -404,15 +469,16 @@ async fn an_expired_lease_on_the_last_attempt_is_claimed_past_the_limit() {
 }
 
 /// Finished rows are deleted once their retention passes: Delivered and Discarded after the
-/// settled retention, Dead after the longer dead retention. Pending rows are never deleted.
+/// settled retention (Issue Emails after their shorter one), Dead after the longer dead
+/// retention. Pending rows are never deleted.
 #[tokio::test]
 async fn forget_finished_deletes_only_rows_past_their_retention() {
     let db = spawn_db().await;
     let store = store(&db);
-    let finished = |status: &'static str, days: i32| {
+    let finished_as = |kind: OutboxKind, status: &'static str, days: i32| {
         let db = &db;
         async move {
-            let id = record(db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+            let id = record(db, kind, Uuid::new_v4()).await;
             sqlx::query(
                 "UPDATE outbox_messages SET status = $2, \
                  completed_at = now() - make_interval(days => $3) WHERE id = $1",
@@ -426,6 +492,11 @@ async fn forget_finished_deletes_only_rows_past_their_retention() {
             id
         }
     };
+    let finished = |status, days| finished_as(OutboxKind::AdminInvite, status, days);
+    let _old_issue_email = finished_as(OutboxKind::NewsletterIssue, "delivered", 3).await;
+    let _old_discarded_issue_email = finished_as(OutboxKind::NewsletterIssue, "discarded", 3).await;
+    let new_issue_email = finished_as(OutboxKind::NewsletterIssue, "delivered", 1).await;
+    let dead_issue_email = finished_as(OutboxKind::NewsletterIssue, "dead", 3).await;
     let _old_delivered = finished("delivered", 8).await;
     let new_delivered = finished("delivered", 6).await;
     let _old_discarded = finished("discarded", 8).await;
@@ -441,21 +512,31 @@ async fn forget_finished_deletes_only_rows_past_their_retention() {
     .await;
 
     let forgotten = store
-        .forget_finished(TimeDelta::days(7), TimeDelta::days(30))
+        .forget_finished(
+            TimeDelta::days(7),
+            TimeDelta::hours(48),
+            TimeDelta::days(30),
+        )
         .await
         .unwrap();
 
-    assert_eq!(forgotten, 3);
+    assert_eq!(forgotten, 5);
     let left: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM outbox_messages")
         .fetch_all(&db.pool())
         .await
         .unwrap()
         .into_iter()
         .collect();
-    let expected: HashSet<Uuid> = [new_delivered, new_dead, pending]
-        .iter()
-        .map(|id| id.as_uuid())
-        .collect();
+    let expected: HashSet<Uuid> = [
+        new_delivered,
+        new_dead,
+        pending,
+        new_issue_email,
+        dead_issue_email,
+    ]
+    .iter()
+    .map(|id| id.as_uuid())
+    .collect();
     assert_eq!(
         left, expected,
         "only the rows still within their retention, and pending ones, are left"

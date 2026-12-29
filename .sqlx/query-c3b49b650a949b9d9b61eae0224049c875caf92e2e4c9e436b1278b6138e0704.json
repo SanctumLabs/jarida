@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM subscriptions\n            WHERE newsletter_id = $1 AND status = 'confirmed' AND confirmed_at <= $2\n              AND ($3::uuid IS NULL OR id > $3)\n            ORDER BY id\n            LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "subscriptions",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c3b49b650a949b9d9b61eae0224049c875caf92e2e4c9e436b1278b6138e0704"
+}

@@ -35,7 +35,7 @@ pub(crate) async fn record(
         actor.kind(),
         actor.account_id().map(|id| id.as_uuid()),
         actor.subscriber_id().map(|id| id.as_uuid()),
-        actor.os_user(),
+        actor.detail(),
         event.action().as_str(),
         event.resource().kind(),
         event.resource().id(),

@@ -1,10 +1,10 @@
 use crate::domain::newsletter::ports::dto::issue::{
-    CreateIssueError, EditIssueError, GetIssueError,
+    CancelIssueError, CreateIssueError, EditIssueError, GetIssueError, SendIssueError,
 };
 use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::inbound::http::admin::newsletters::issues::dto::{
     CreateIssueRequestDto, IssueResponseDto, ListIssuesRequestDto, ParseIssueHttpRequestError,
-    UpdateIssueRequestDto,
+    SendIssueRequestDto, UpdateIssueRequestDto,
 };
 use crate::inbound::http::admin::newsletters::issues::issue_id;
 use crate::inbound::http::auth::guard::Caller;
@@ -40,6 +40,35 @@ impl From<EditIssueError> for ApiError {
             | EditIssueError::NotDraft(_)
             | EditIssueError::Stale { .. } => Self::Conflict(e.to_string()),
             EditIssueError::Unknown(cause) => cause.into(),
+        }
+    }
+}
+
+impl From<SendIssueError> for ApiError {
+    fn from(e: SendIssueError) -> Self {
+        match e {
+            SendIssueError::Forbidden | SendIssueError::NotOwner => Self::Forbidden(e.to_string()),
+            SendIssueError::NotFound => Self::NotFound(e.to_string()),
+            SendIssueError::NewsletterDeleted
+            | SendIssueError::NewsletterNotPublished
+            | SendIssueError::NotDraft(_)
+            | SendIssueError::Stale { .. }
+            | SendIssueError::MissingPostalAddress(_) => Self::Conflict(e.to_string()),
+            SendIssueError::TooLarge(_) => Self::BadRequest(e.to_string()),
+            SendIssueError::Unknown(cause) => cause.into(),
+        }
+    }
+}
+
+impl From<CancelIssueError> for ApiError {
+    fn from(e: CancelIssueError) -> Self {
+        match e {
+            CancelIssueError::Forbidden => Self::Forbidden(e.to_string()),
+            CancelIssueError::NotFound => Self::NotFound(e.to_string()),
+            CancelIssueError::NewsletterDeleted | CancelIssueError::NotSending(_) => {
+                Self::Conflict(e.to_string())
+            }
+            CancelIssueError::Unknown(cause) => cause.into(),
         }
     }
 }
@@ -114,6 +143,36 @@ pub async fn update_issue<I: IssueServicePort>(
     Ok(ApiSuccess::new(StatusCode::OK, (&issue).into()))
 }
 
+/// Sends a Draft: `202 Accepted`, since its Issue Emails go out after the response.
+#[tracing::instrument(name = "Send issue request", skip_all)]
+pub async fn send_issue<I: IssueServicePort>(
+    Caller(caller): Caller,
+    path: web::Path<(String, String)>,
+    request: web::Json<SendIssueRequestDto>,
+    issue_service: web::Data<I>,
+) -> Result<ApiSuccess<IssueResponseDto>, ApiError> {
+    let (newsletter, issue) = path.into_inner();
+    let (newsletter, issue) = (newsletter_id(&newsletter)?, issue_id(&issue)?);
+    let expected = request.try_into_domain()?;
+    let issue = issue_service
+        .send(&caller, &newsletter, &issue, expected)
+        .await?;
+    Ok(ApiSuccess::new(StatusCode::ACCEPTED, (&issue).into()))
+}
+
+/// Cancels a Sending Issue.
+#[tracing::instrument(name = "Cancel issue request", skip_all)]
+pub async fn cancel_issue<I: IssueServicePort>(
+    Caller(caller): Caller,
+    path: web::Path<(String, String)>,
+    issue_service: web::Data<I>,
+) -> Result<ApiSuccess<IssueResponseDto>, ApiError> {
+    let (newsletter, issue) = path.into_inner();
+    let (newsletter, issue) = (newsletter_id(&newsletter)?, issue_id(&issue)?);
+    let issue = issue_service.cancel(&caller, &newsletter, &issue).await?;
+    Ok(ApiSuccess::new(StatusCode::OK, (&issue).into()))
+}
+
 /// Deletes a Draft.
 #[tracing::instrument(name = "Delete issue request", skip_all)]
 pub async fn delete_issue<I: IssueServicePort>(
@@ -135,7 +194,8 @@ mod tests {
     use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
     use crate::domain::newsletter::entities::newsletter::Stamp;
     use crate::domain::newsletter::ports::dto::issue::{
-        CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+        CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
+        SendIssueError,
     };
     use crate::domain::newsletter::ports::dto::newsletter::Page;
     use crate::domain::newsletter::ports::issue_service::IssueServicePort;
@@ -157,6 +217,8 @@ mod tests {
         Forbidden,
         NotDraft,
         Stale,
+        NotOwner,
+        NotPublished,
     }
 
     #[derive(Clone)]
@@ -203,6 +265,24 @@ mod tests {
                     expected: 1,
                     current: 2,
                 }),
+                Answer::NotOwner | Answer::NotPublished => {
+                    unreachable!("edits are never refused this way")
+                }
+            }
+        }
+
+        fn send_error(&self) -> Option<SendIssueError> {
+            match self.answer {
+                Answer::Succeeds => None,
+                Answer::NotFound => Some(SendIssueError::NotFound),
+                Answer::Forbidden => Some(SendIssueError::Forbidden),
+                Answer::NotDraft => Some(SendIssueError::NotDraft(IssueStatus::Sent)),
+                Answer::Stale => Some(SendIssueError::Stale {
+                    expected: 1,
+                    current: 2,
+                }),
+                Answer::NotOwner => Some(SendIssueError::NotOwner),
+                Answer::NotPublished => Some(SendIssueError::NewsletterNotPublished),
             }
         }
     }
@@ -249,6 +329,43 @@ mod tests {
                         .subject
                         .unwrap_or_else(|| IssueSubject::new("Kept").unwrap()),
                     &IssueBody::new("Kept").unwrap(),
+                )),
+            }
+        }
+
+        async fn send(
+            &self,
+            _caller: &AuthenticatedAccount,
+            newsletter_id: &NewsletterId,
+            id: &IssueId,
+            expected: crate::domain::newsletter::values::issue_version::IssueVersion,
+        ) -> Result<Issue, SendIssueError> {
+            self.record(format!("send {} v{}", id.as_uuid(), expected.get()));
+            match self.send_error() {
+                Some(e) => Err(e),
+                None => Ok(Self::issue(
+                    newsletter_id,
+                    &IssueSubject::new("First").unwrap(),
+                    &IssueBody::new("Hello").unwrap(),
+                )),
+            }
+        }
+
+        async fn cancel(
+            &self,
+            _caller: &AuthenticatedAccount,
+            newsletter_id: &NewsletterId,
+            id: &IssueId,
+        ) -> Result<Issue, CancelIssueError> {
+            self.record(format!("cancel {}", id.as_uuid()));
+            match self.answer {
+                Answer::NotFound => Err(CancelIssueError::NotFound),
+                Answer::Forbidden => Err(CancelIssueError::Forbidden),
+                Answer::NotDraft => Err(CancelIssueError::NotSending(IssueStatus::Sent)),
+                _ => Ok(Self::issue(
+                    newsletter_id,
+                    &IssueSubject::new("First").unwrap(),
+                    &IssueBody::new("Hello").unwrap(),
                 )),
             }
         }
@@ -469,6 +586,81 @@ mod tests {
             assert_eq!(status, expected, "{answer:?}: {body}");
             let (status, _) = as_owner(&service, request("DELETE", &one, None)).await;
             assert_eq!(status, expected, "{answer:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn sending_answers_202_and_passes_the_version_read() {
+        let service = StubIssueService::new(Answer::Succeeds);
+        let issue = uuid::Uuid::new_v4();
+        let send = |scope: &str| {
+            request(
+                "POST",
+                &format!("{scope}/{}/issues/{issue}/send", uuid::Uuid::new_v4()),
+                Some(r#"{"version": 4}"#),
+            )
+        };
+        let (status, body) = as_owner(&service, send(ADMIN)).await;
+        assert_eq!(status, 202, "{body}");
+        let (status, body) = as_publisher(&service, send(PUBLISHER)).await;
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(
+            service.calls(),
+            [format!("send {issue} v4"), format!("send {issue} v4")]
+        );
+    }
+
+    #[actix_web::test]
+    async fn a_send_without_the_version_it_read_is_400_and_reaches_no_service() {
+        let service = StubIssueService::new(Answer::Succeeds);
+        let uri = format!(
+            "{ADMIN}/{}/issues/{}/send",
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4()
+        );
+        for body in ["{}", r#"{"version": 0}"#] {
+            let (status, _) = as_owner(&service, request("POST", &uri, Some(body))).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        assert!(service.calls().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn send_refusals_map_to_their_status_codes() {
+        let uri = format!(
+            "{ADMIN}/{}/issues/{}/send",
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4()
+        );
+        for (answer, expected) in [
+            (Answer::NotFound, 404),
+            (Answer::Forbidden, 403),
+            (Answer::NotOwner, 403),
+            (Answer::NotDraft, 409),
+            (Answer::Stale, 409),
+            (Answer::NotPublished, 409),
+        ] {
+            let service = StubIssueService::new(answer);
+            let (status, body) =
+                as_owner(&service, request("POST", &uri, Some(r#"{"version": 1}"#))).await;
+            assert_eq!(status, expected, "{answer:?}: {body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn cancelling_answers_200_and_refusals_map_to_their_status_codes() {
+        let issue = uuid::Uuid::new_v4();
+        let uri = format!("{ADMIN}/{}/issues/{issue}/cancel", uuid::Uuid::new_v4());
+        for (answer, expected) in [
+            (Answer::Succeeds, 200),
+            (Answer::NotFound, 404),
+            (Answer::Forbidden, 403),
+            (Answer::NotDraft, 409),
+        ] {
+            let service = StubIssueService::new(answer);
+            let (status, body) = as_owner(&service, request("POST", &uri, None)).await;
+            assert_eq!(status, expected, "{answer:?}: {body}");
+            assert_eq!(service.calls(), [format!("cancel {issue}")]);
         }
     }
 

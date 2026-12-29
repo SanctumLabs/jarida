@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+use crate::domain::outbox::ports::delivery_handler::{
+    BatchDeliveryHandlerPort, DeliveryHandlerPort, Serial,
+};
 use crate::domain::outbox::ports::outbox_datastore::OutboxDatastorePort;
-use crate::domain::outbox::service::OutboxService;
+use crate::domain::outbox::service::{OutboxService, Tick};
 use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::enums::DeliveryResult;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
@@ -82,11 +84,80 @@ impl<H: DeliveryHandlerPort> DeliveryHandlerPort for PanicIsolated<H> {
     }
 }
 
+/// Runs a whole batch in its own task with a deadline, for a handler that sends the batch at
+/// once (the bulk lane). A panic or a batch still running at the deadline reports every message
+/// in it as [`DeliveryResult::Retryable`], with [`HANDLER_PANICKED`] or [`HANDLER_TIMED_OUT`]; the
+/// email service's per-message idempotency keys make resending the ones that did go out safe.
+#[derive(Debug, Clone)]
+pub struct PanicIsolatedBatch<B> {
+    handler: B,
+    deadline: Duration,
+}
+
+impl<B: BatchDeliveryHandlerPort> PanicIsolatedBatch<B> {
+    pub fn new(handler: B, deadline: Duration) -> Self {
+        Self { handler, deadline }
+    }
+}
+
+impl<B: BatchDeliveryHandlerPort> BatchDeliveryHandlerPort for PanicIsolatedBatch<B> {
+    fn kinds(&self) -> Vec<OutboxKind> {
+        self.handler.kinds()
+    }
+
+    async fn deliver_batch(&self, messages: &[ClaimedMessage]) -> Vec<DeliveryResult> {
+        let handler = self.handler.clone();
+        let owned = messages.to_vec();
+        let mut delivery = AbortOnDrop(tokio::spawn(
+            async move { handler.deliver_batch(&owned).await },
+        ));
+        let failed =
+            |reason: &str| vec![DeliveryResult::Retryable(reason.to_string()); messages.len()];
+        let Ok(joined) = tokio::time::timeout(self.deadline, &mut delivery.0).await else {
+            tracing::error!(
+                messages = messages.len(),
+                deadline_ms = u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX),
+                "an outbox batch ran past its deadline; every message in it will be retried"
+            );
+            return failed(HANDLER_TIMED_OUT);
+        };
+        match joined {
+            Ok(results) => results,
+            Err(error) => {
+                tracing::error!(
+                    messages = messages.len(),
+                    panicked = error.is_panic(),
+                    "an outbox batch panicked or was cancelled; every message in it will be retried"
+                );
+                failed(HANDLER_PANICKED)
+            }
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A handler the relay may run: one whose deliveries are panic-isolated and bounded by a
+/// deadline, so a tick never outlives the lease. Only [`Serial`] over [`PanicIsolated`] and
+/// [`PanicIsolatedBatch`] are.
+pub trait Isolated: BatchDeliveryHandlerPort + sealed::Sealed {}
+
+impl<H: DeliveryHandlerPort> sealed::Sealed for Serial<PanicIsolated<H>> {}
+impl<H: DeliveryHandlerPort> Isolated for Serial<PanicIsolated<H>> {}
+impl<B: BatchDeliveryHandlerPort> sealed::Sealed for PanicIsolatedBatch<B> {}
+impl<B: BatchDeliveryHandlerPort> Isolated for PanicIsolatedBatch<B> {}
+
 /// Delivers due messages until `stop` says `true` (or its sender is dropped).
 ///
+/// `lane` names the loop in its logs: each instance runs one per lane (transactional and bulk).
+///
 /// Each tick runs [`OutboxService::deliver_due`] in its own task, and the handler is
-/// [`PanicIsolated`], so a panic in one delivery costs only that message one attempt; a panic
-/// elsewhere in the tick is logged and the loop carries on, as it does after a failed tick. A tick that claimed a full batch is
+/// [`Isolated`], so a panic in a delivery costs only its messages one attempt; a panic
+/// elsewhere in the tick is logged and the loop carries on, as it does after a failed tick. A
+/// tick that a throttle ended pauses for the wait the email service asked for (only a lane that
+/// refunds throttles reports one). A tick that claimed a full batch is
 /// followed at once by the next; any other waits `poll` or until `stop`. A stop during a tick
 /// lets that tick finish first; the [`PanicIsolated`] deadline bounds it.
 ///
@@ -96,12 +167,13 @@ impl<H: DeliveryHandlerPort> DeliveryHandlerPort for PanicIsolated<H> {
 /// messages each lose one attempt without being tried, and wait out the lease before they are
 /// claimed again.
 pub async fn run_outbox_relay<D, H>(
-    service: OutboxService<D, PanicIsolated<H>>,
+    lane: &'static str,
+    service: OutboxService<D, H>,
     poll: Duration,
     mut stop: watch::Receiver<bool>,
 ) where
     D: OutboxDatastorePort,
-    H: DeliveryHandlerPort,
+    H: Isolated,
 {
     let batch_size = usize::try_from(service.batch_size()).unwrap_or(usize::MAX);
     // Shared so each tick's task can own a handle to it.
@@ -114,22 +186,31 @@ pub async fn run_outbox_relay<D, H>(
             let service = Arc::clone(&service);
             AbortOnDrop(tokio::spawn(async move { service.deliver_due().await }))
         };
-        let full_batch = match (&mut tick.0).await {
-            Ok(Ok(claimed)) => claimed > 0 && claimed >= batch_size,
+        let wait = match (&mut tick.0).await {
+            Ok(Ok(Tick {
+                pause: Some(pause), ..
+            })) => {
+                let pause = pause.to_std().unwrap_or_default();
+                tracing::warn!(
+                    lane,
+                    pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                    "the email service is throttling us; the lane pauses"
+                );
+                pause
+            }
+            Ok(Ok(Tick { claimed, .. })) if claimed > 0 && claimed >= batch_size => continue,
+            Ok(Ok(_)) => poll,
             Ok(Err(error)) => {
-                tracing::error!(error = ?error, "the outbox relay's tick failed");
-                false
+                tracing::error!(lane, error = ?error, "the outbox relay's tick failed");
+                poll
             }
             Err(error) => {
-                tracing::error!(error = ?error, "the outbox relay's tick panicked");
-                false
+                tracing::error!(lane, error = ?error, "the outbox relay's tick panicked");
+                poll
             }
         };
-        if full_batch {
-            continue;
-        }
         tokio::select! {
-            () = tokio::time::sleep(poll) => {}
+            () = tokio::time::sleep(wait) => {}
             changed = stop.changed() => {
                 if changed.is_err() {
                     // Nobody can stop it any more, and nobody is waiting for it.
@@ -250,6 +331,8 @@ mod tests {
         PanicOnce,
         /// Takes this long to deliver.
         Slow(Duration),
+        /// The email service asks for this many seconds' wait.
+        Throttle(i64),
     }
 
     #[derive(Clone)]
@@ -279,6 +362,11 @@ mod tests {
             match self.behaviour {
                 Behaviour::PanicOnce if call == 0 => panic!("the handler broke"),
                 Behaviour::Slow(took) => tokio::time::sleep(took).await,
+                Behaviour::Throttle(seconds) => {
+                    return DeliveryResult::Throttled {
+                        retry_after: TimeDelta::seconds(seconds),
+                    };
+                }
                 _ => {}
             }
             self.finished.fetch_add(1, Ordering::SeqCst);
@@ -294,6 +382,15 @@ mod tests {
         handler: &FakeHandler,
         batch_size: u32,
     ) -> (JoinHandle<()>, watch::Sender<bool>) {
+        start_lane(datastore, handler, batch_size, false)
+    }
+
+    fn start_lane(
+        datastore: &FakeDatastore,
+        handler: &FakeHandler,
+        batch_size: u32,
+        refunding: bool,
+    ) -> (JoinHandle<()>, watch::Sender<bool>) {
         let schedule = RetrySchedule::new(
             TimeDelta::seconds(10),
             TimeDelta::hours(1),
@@ -304,13 +401,21 @@ mod tests {
         .unwrap();
         let service = OutboxService::new(
             datastore.clone(),
-            PanicIsolated::new(handler.clone(), DEADLINE),
+            Serial(PanicIsolated::new(handler.clone(), DEADLINE)),
             schedule,
             batch_size,
             TimeDelta::seconds(120),
         );
+        let service = if refunding {
+            service.refunding_throttles()
+        } else {
+            service
+        };
         let (stop, stopped) = watch::channel(false);
-        (tokio::spawn(run_outbox_relay(service, POLL, stopped)), stop)
+        (
+            tokio::spawn(run_outbox_relay("test", service, POLL, stopped)),
+            stop,
+        )
     }
 
     #[tokio::test(start_paused = true)]
@@ -498,5 +603,61 @@ mod tests {
             "the delivery ran on"
         );
         assert_eq!(datastore.completed(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_lane_claims_nothing_until_the_wait_is_over() {
+        // Even a full batch waits: the throttle wins over draining the queue.
+        let datastore = FakeDatastore::answering(vec![Ok(2), Ok(2)]);
+        let handler = FakeHandler::new(Behaviour::Throttle(600));
+        let (relay, stop) = start_lane(&datastore, &handler, 2, true);
+
+        tokio::time::sleep(POLL * 2).await;
+        assert_eq!(
+            datastore.claim_calls(),
+            1,
+            "the lane claimed during the pause"
+        );
+
+        tokio::time::sleep(Duration::from_secs(600) - POLL * 2 + Duration::from_secs(1)).await;
+        assert_eq!(datastore.claim_calls(), 2);
+        stop.send(true).unwrap();
+        relay.await.unwrap();
+    }
+
+    /// A batch handler that panics, or hangs, on every batch.
+    #[derive(Clone)]
+    struct BrokenBatch(Behaviour);
+
+    impl BatchDeliveryHandlerPort for BrokenBatch {
+        fn kinds(&self) -> Vec<OutboxKind> {
+            vec![OutboxKind::NewsletterIssue]
+        }
+
+        async fn deliver_batch(&self, messages: &[ClaimedMessage]) -> Vec<DeliveryResult> {
+            match self.0 {
+                Behaviour::Slow(took) => tokio::time::sleep(took).await,
+                _ => panic!("the batch broke"),
+            }
+            vec![DeliveryResult::Delivered; messages.len()]
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_panics_or_hangs_retries_every_message_in_it() {
+        let messages = vec![message(1), message(1), message(1)];
+        for (behaviour, reason) in [
+            (Behaviour::PanicOnce, HANDLER_PANICKED),
+            (Behaviour::Slow(DEADLINE * 10), HANDLER_TIMED_OUT),
+        ] {
+            let isolated = PanicIsolatedBatch::new(BrokenBatch(behaviour), DEADLINE);
+
+            let results = isolated.deliver_batch(&messages).await;
+
+            assert_eq!(
+                results,
+                vec![DeliveryResult::Retryable(reason.to_string()); 3]
+            );
+        }
     }
 }

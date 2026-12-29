@@ -5,7 +5,7 @@
 //! tests wait for them. Status-code mapping and request validation are covered by the handlers'
 //! in-process tests.
 
-use crate::conf::test_app::{TestApp, spawn_app};
+use crate::conf::test_app::{TestApp, spawn_app, spawn_app_with};
 use jarida_lib::app::cli;
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use sqlx::Row;
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 /// The query operators run (`make db.audit.unmatched`), read from the file so the test exercises it.
@@ -319,17 +319,22 @@ async fn public_status(app: &TestApp, id: &str) -> u16 {
 
 /// Subscribes the subscriber to `id` and confirms with the token from the email.
 async fn subscribe_and_confirm(app: &TestApp, id: &str) {
+    subscribe_and_confirm_as(app, id, SUBSCRIBER_EMAIL).await;
+}
+
+/// Subscribes `email` to `id` and confirms with the token from the email.
+async fn subscribe_and_confirm_as(app: &TestApp, id: &str, email: &str) {
     let subscribed = status(
         app,
         Method::POST,
         &format!("/newsletters/{id}/subscriptions"),
         None,
-        Some(json!({"name": "le guin", "email": SUBSCRIBER_EMAIL})),
+        Some(json!({"name": "le guin", "email": email})),
     )
     .await;
     assert_eq!(subscribed, 202);
     let token = app
-        .confirmation_tokens(SUBSCRIBER_EMAIL)
+        .confirmation_tokens(email)
         .await
         .pop()
         .expect("No confirmation email was sent.");
@@ -1234,4 +1239,291 @@ async fn publishers_write_draft_issues_in_their_own_newsletters() {
         .await
         .expect("Failed to run the detection query.");
     assert!(unmatched.is_empty(), "unmatched changes: {unmatched:?}");
+}
+
+/// GETs Issue `id` of `newsletter` until its status leaves `sending`, and returns it.
+async fn settled_issue(app: &TestApp, publisher: &str, newsletter: &str, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let issue = data(
+            app,
+            Method::GET,
+            &format!("/publisher/newsletters/{newsletter}/issues/{id}"),
+            Some(publisher),
+            None,
+            200,
+        )
+        .await;
+        if issue["status"] != "sending" {
+            return issue;
+        }
+        assert!(Instant::now() < deadline, "the issue is still sending");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_owner_sends_an_issue_to_its_confirmed_subscribers() {
+    let app = spawn_app().await;
+    let Staff { admin, .. } = staff(&app).await;
+    let (ada, _) = verified_publisher(&app, &admin, PUBLISHER_EMAIL, "Ada").await;
+    let newsletter = create(&app, "/publisher", &ada, "Engine Notes").await;
+    let issues = format!("/publisher/newsletters/{newsletter}/issues");
+    let draft = data(
+        &app,
+        Method::POST,
+        &issues,
+        Some(&ada),
+        Some(json!({"subject": "Issue #1", "body": "# Hello\n\nIt *works*."})),
+        201,
+    )
+    .await;
+    let id = draft["id"].as_str().expect("no data.id").to_string();
+    let send_issue = |token: String, version: Value| {
+        let app = &app;
+        let uri = format!("{issues}/{id}/send");
+        async move {
+            status(
+                app,
+                Method::POST,
+                &uri,
+                Some(&token),
+                Some(json!({ "version": version })),
+            )
+            .await
+        }
+    };
+
+    // Not before the Newsletter is Published.
+    assert_eq!(send_issue(ada.clone(), draft["version"].clone()).await, 409);
+    assert_eq!(
+        publisher_action(&app, &ada, &newsletter, "publish").await,
+        200
+    );
+    subscribe_and_confirm(&app, &newsletter).await;
+
+    // Staff may write and Cancel, but not Send.
+    assert_eq!(
+        status(
+            &app,
+            Method::POST,
+            &format!("/admin/newsletters/{newsletter}/issues/{id}/send"),
+            Some(&admin),
+            Some(json!({"version": draft["version"]})),
+        )
+        .await,
+        403
+    );
+    // A version the Issue has moved on from is refused.
+    assert_eq!(send_issue(ada.clone(), json!(7)).await, 409);
+
+    let sending = data(
+        &app,
+        Method::POST,
+        &format!("{issues}/{id}/send"),
+        Some(&ada),
+        Some(json!({"version": draft["version"]})),
+        202,
+    )
+    .await;
+    assert_eq!(sending["status"], "sending");
+    assert_eq!(
+        send_issue(ada.clone(), sending["version"].clone()).await,
+        409
+    );
+
+    let email = app
+        .wait_for_emails(SUBSCRIBER_EMAIL, "Issue #1", 1)
+        .await
+        .pop()
+        .unwrap();
+    assert!(email.starts_with("Hello"), "{email}");
+    assert!(email.contains("1 Ngong Road\nNairobi"), "{email}");
+    assert!(email.contains("Unsubscribe: "), "{email}");
+
+    let sent = settled_issue(&app, &ada, &newsletter, &id).await;
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["audience_count"], 1);
+    // A Sent Issue is past Cancelling.
+    assert_eq!(
+        status(
+            &app,
+            Method::POST,
+            &format!("/admin/newsletters/{newsletter}/issues/{id}/cancel"),
+            Some(&admin),
+            None,
+        )
+        .await,
+        409
+    );
+}
+
+/// A verified Publisher's Published Newsletter with Confirmed Subscribers `readers`, and an Issue
+/// with `subject` Sent to them. Returns the Publisher's token, the Newsletter's id and the
+/// Issue's id.
+async fn send_to_readers(
+    app: &TestApp,
+    readers: &[String],
+    subject: &str,
+) -> (String, String, String) {
+    let Staff { admin, .. } = staff(app).await;
+    let (ada, _) = verified_publisher(app, &admin, PUBLISHER_EMAIL, "Ada").await;
+    let newsletter = create(app, "/publisher", &ada, "Engine Notes").await;
+    assert_eq!(
+        publisher_action(app, &ada, &newsletter, "publish").await,
+        200
+    );
+    for reader in readers {
+        subscribe_and_confirm_as(app, &newsletter, reader).await;
+    }
+    let issues = format!("/publisher/newsletters/{newsletter}/issues");
+    let draft = data(
+        app,
+        Method::POST,
+        &issues,
+        Some(&ada),
+        Some(json!({"subject": subject, "body": "News."})),
+        201,
+    )
+    .await;
+    let id = draft["id"].as_str().expect("no data.id").to_string();
+    data(
+        app,
+        Method::POST,
+        &format!("{issues}/{id}/send"),
+        Some(&ada),
+        Some(json!({"version": draft["version"]})),
+        202,
+    )
+    .await;
+    (ada, newsletter, id)
+}
+
+fn readers(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|n| format!("reader{n}@example.com"))
+        .collect()
+}
+
+/// How many of the Issue Emails recorded for the Send ended with `status`.
+async fn issue_emails(app: &TestApp, status: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM outbox_messages WHERE kind = 'newsletter_issue' AND status = $1",
+    )
+    .bind(status)
+    .fetch_one(&app.get_test_db().pool())
+    .await
+    .expect("Failed to count the issue emails.")
+}
+
+#[tokio::test]
+async fn a_blast_reaches_every_confirmed_subscriber_over_several_batches() {
+    // Small batches and chunks, so the blast takes several of each.
+    let app = spawn_app_with(|c| {
+        c.outbox.bulk.batch_size = 2;
+        c.outbox.bulk.concurrency = 2;
+        c.issues.fanout_chunk_size = 2;
+        c.issues.fanout_poll_interval_milliseconds = 20;
+    })
+    .await;
+    let readers = readers(5);
+
+    let (ada, newsletter, id) = send_to_readers(&app, &readers, "The blast").await;
+
+    for reader in &readers {
+        app.wait_for_emails(reader, "The blast", 1).await;
+    }
+    let sent = settled_issue(&app, &ada, &newsletter, &id).await;
+    assert_eq!(sent["status"], "sent");
+    assert_eq!(sent["audience_count"], 5);
+    app.settle_outbox().await;
+    assert_eq!(issue_emails(&app, "delivered").await, 5);
+    for reader in &readers {
+        assert_eq!(app.emails(reader, "The blast").await.len(), 1, "{reader}");
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_request_is_not_held_up_by_a_blast() {
+    // No instance takes bulk work, so the blast stays queued: a Confirmation Request that still
+    // goes out was not waiting behind it.
+    let app = spawn_app_with(|c| c.outbox.bulk.enabled = false).await;
+    let readers = readers(3);
+    let (_, newsletter, _) = send_to_readers(&app, &readers, "Queued blast").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while issue_emails(&app, "pending").await < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the fan-out did not record the blast"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let subscribed = status(
+        &app,
+        Method::POST,
+        &format!("/newsletters/{newsletter}/subscriptions"),
+        None,
+        Some(json!({"name": "late", "email": "late@example.com"})),
+    )
+    .await;
+    assert_eq!(subscribed, 202);
+
+    app.wait_for_emails(
+        "late@example.com",
+        "Confirm your subscription to Engine Notes",
+        1,
+    )
+    .await;
+    assert_eq!(issue_emails(&app, "pending").await, 3);
+    assert!(app.emails(&readers[0], "Queued blast").await.is_empty());
+}
+
+#[tokio::test]
+async fn unpublishing_mid_blast_discards_the_rest() {
+    // One email at a time, each taking a while, and no cache: the Unpublish lands mid-blast and
+    // takes effect at the next batch.
+    let app = spawn_app_with(|c| {
+        c.outbox.bulk.batch_size = 1;
+        c.outbox.bulk.concurrency = 1;
+        c.outbox.bulk.state_ttl_seconds = 0;
+    })
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_string_contains("Slow news"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "slow"}))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .with_priority(1)
+        .mount(app.email_server())
+        .await;
+    let readers = readers(6);
+    let (ada, newsletter, _) = send_to_readers(&app, &readers, "Slow news").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while issue_emails(&app, "delivered").await < 1 {
+        assert!(Instant::now() < deadline, "no issue email went out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        publisher_action(&app, &ada, &newsletter, "unpublish").await,
+        200
+    );
+    app.settle_outbox().await;
+
+    let delivered = issue_emails(&app, "delivered").await;
+    let discarded = issue_emails(&app, "discarded").await;
+    assert_eq!(delivered + discarded, 6);
+    // At most the send in flight at the Unpublish went out after it.
+    assert!(delivered <= 2, "{delivered} delivered");
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT outcome_reason FROM outbox_messages WHERE status = 'discarded'",
+    )
+    .fetch_all(&app.get_test_db().pool())
+    .await
+    .unwrap();
+    assert_eq!(reasons, vec!["newsletter not published".to_string()]);
 }

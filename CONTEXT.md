@@ -141,7 +141,7 @@ To prove ownership of the Email Address by presenting the Confirmation Token, mo
 _Avoid_: verify, activate, validate
 
 **Unsubscribe Token**:
-The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, and it can be rebuilt at any time. It reaches Subscribers in the link and the `List-Unsubscribe` header of every Issue Email, once Issues are Sent (SanctumLabs/jarida#13); no email carries it today. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
+The secret that lets a Subscriber Unsubscribe one Subscription. Each Subscription has its own, and it can be rebuilt at any time. It reaches Subscribers in the link and the `List-Unsubscribe` header of every Issue Email. It is distinct from the Confirmation Token: it never Confirms, and a Confirmation Token never Unsubscribes.
 _Avoid_: unsubscribe link (the link only carries the token), opt-out code
 
 **Unknown Token**:
@@ -175,7 +175,7 @@ One piece of writing a Newsletter sends to its Subscribers. It has a Subject (1 
 _Avoid_: post, edition, email, campaign, broadcast
 
 **Issue Status**:
-Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
+Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending, by an Account, or by the System when its Newsletter stops being Published; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
 _Avoid_: published, scheduled, archived
 
 **Send**:
@@ -183,11 +183,11 @@ To make an Issue go to its Newsletter's Subscribers. Only the Newsletter's ownin
 _Avoid_: publish, release, blast
 
 **Audience**:
-The Subscriptions an Issue is owed to: those to its Newsletter that were Confirmed at or before the moment of Send. It is fixed at Send.
+The Subscriptions an Issue is owed to: those to its Newsletter that were Confirmed at or before the moment of Send. No Subscription joins it after Send; one that ends before its Issue Email goes out leaves it (the email is Discarded).
 _Avoid_: recipients, list, segment
 
 **Issue Email**:
-The Outbox Message that owes one Issue to one Subscription. It carries that Subscription's Unsubscribe Token, and its owning Publisher's Postal Address in the footer.
+The Outbox Message that owes one Issue to one Subscription. It carries that Subscription's Unsubscribe Token, and its owning Publisher's Postal Address in the footer. Issue Emails yield to every other Outbox Message: a Confirmation Request recorded during a large Send still goes out first. One goes out only while its Issue is not Cancelled, its Subscription is still Confirmed and its Newsletter is still Published; otherwise it is Discarded.
 _Avoid_: newsletter email, blast email
 
 ### Delivery
@@ -310,7 +310,7 @@ One login. It lasts as long as its chain of refresh tokens. Logging out ends a S
 _Avoid_: connection, token
 
 **Actor**:
-Who performed an action: an Account, the CLI, or a Subscriber acting through Subscribe, Confirm or Unsubscribe.
+Who performed an action: an Account, the CLI, a Subscriber acting through Subscribe, Confirm or Unsubscribe, or the System finishing work an Actor started (the fan-out marking an Issue Sent).
 _Avoid_: user, caller
 
 **Audit Event**:

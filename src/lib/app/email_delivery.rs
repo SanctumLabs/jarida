@@ -5,11 +5,11 @@ use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::enums::DeliveryResult;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
-/// The one delivery handler the relay runs: it owns every kind its context handlers own, and
+/// The transactional lane's delivery handler: it owns every kind its context handlers own, and
 /// hands a message to the handler whose `kinds()` hold its kind. Each later context adds a
-/// handler here.
+/// handler here. Issue Emails are not among them: they go out on the bulk lane.
 #[derive(Debug, Clone)]
-pub struct EmailDelivery<N: DeliveryHandlerPort, A: DeliveryHandlerPort> {
+pub struct EmailDelivery<N, A> {
     newsletter: N,
     access: A,
 }

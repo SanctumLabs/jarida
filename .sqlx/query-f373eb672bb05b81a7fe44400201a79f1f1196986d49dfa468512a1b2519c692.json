@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, newsletter_id, subject, body, status, created_at, created_by, sent_at,\n                sent_by, cancelled_at, cancelled_by, rendered_html, rendered_text, version\n            FROM issues WHERE id = $1 AND newsletter_id = $2",
+  "query": "SELECT i.id, i.newsletter_id, i.subject, i.body, i.status, i.created_at, i.created_by,\n                i.sent_at, i.sent_by, i.cancelled_at, i.cancelled_by, i.rendered_html,\n                i.rendered_text, i.postal_address, i.version,\n                coalesce(f.audience_count, 0) AS \"audience_count!\"\n            FROM issues i LEFT JOIN issue_fanouts f ON f.issue_id = i.id\n            WHERE i.newsletter_id = $1\n            ORDER BY i.created_at DESC, i.id DESC\n            LIMIT $2 OFFSET $3",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,17 @@
       },
       {
         "ordinal": 13,
+        "name": "postal_address",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "issues",
+            "name": "postal_address"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -156,12 +167,19 @@
             "name": "version"
           }
         }
+      },
+      {
+        "ordinal": 15,
+        "name": "audience_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Int8",
+        "Int8"
       ]
     },
     "nullable": [
@@ -178,8 +196,10 @@
       true,
       true,
       true,
-      false
+      true,
+      false,
+      null
     ]
   },
-  "hash": "c73348e9fddb9d0da3e8b9c73c9daf56732b5fde8e60a17dcd6ad380fe839c66"
+  "hash": "f373eb672bb05b81a7fe44400201a79f1f1196986d49dfa468512a1b2519c692"
 }

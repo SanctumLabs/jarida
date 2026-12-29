@@ -2,6 +2,7 @@ use crate::domain::access::ports::access_mailer::AccessMailerPort;
 use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
 use crate::domain::newsletter::entities::subscriber::Subscriber;
 use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
+use crate::domain::newsletter::ports::issue_mailer::{IssueEmail, IssueMailerPort};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::newsletter::values::newsletter_name::NewsletterName;
 use crate::domain::outbox::values::enums::SendError;
@@ -10,7 +11,7 @@ use crate::domain::shared::values::email::EmailAddress;
 use crate::infra::clients::http::error::HttpError;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::clients::http::request::RequestOptions;
-use crate::outbound::email::list_headers::ListHeaders;
+use crate::outbound::email::issue_email::{IssueLinks, issue_message};
 use crate::outbound::email::{
     ALREADY_REGISTERED_MESSAGE, ALREADY_REGISTERED_SUBJECT, INVITE_SUBJECT, REINSTATED_MESSAGE,
     REINSTATED_SUBJECT, REJECTED_INTRO, REJECTED_SUBJECT, SUSPENDED_INTRO, SUSPENDED_SUBJECT,
@@ -37,6 +38,8 @@ pub struct ResendEmailSender {
     invite_url: String,
     /// The page that verifies an Email Address, used to build the verification link.
     verification_url: String,
+    /// Where an Issue Email's unsubscribe links point.
+    issue_links: IssueLinks,
 }
 
 /// The body of `POST /emails`.
@@ -59,6 +62,7 @@ impl ResendEmailSender {
         app_base_url: String,
         invite_url: String,
         verification_url: String,
+        issue_links: IssueLinks,
     ) -> Self {
         Self {
             http_client,
@@ -66,6 +70,7 @@ impl ResendEmailSender {
             app_base_url,
             invite_url,
             verification_url,
+            issue_links,
         }
     }
 
@@ -95,7 +100,8 @@ impl ResendEmailSender {
     /// body, the address or the token. The one thing read from a body is the `name` of a 409.
     ///
     /// Every `HttpError` variant: `Timeout`, `Connection`, `CircuitOpen` and `Decode` are retryable;
-    /// `Status` is retryable for 408, 429, 5xx, a 409 `concurrent_idempotent_requests`, and 401
+    /// `Status` 429 with a `Retry-After` in seconds is throttled (the HTTP client has already
+    /// waited out any wait within its own retry budget); `Status` is retryable for 408, 429, 5xx, a 409 `concurrent_idempotent_requests`, and 401
     /// and 403 (a bad API key or an unverified sending domain: our fault, which an operator can
     /// fix within the retry schedule), and rejected otherwise; `InvalidRequest` is rejected; `ResponseTooLarge` is a 2xx that the
     /// caller accepts before classifying (retryable here, should it ever arrive).
@@ -109,7 +115,14 @@ impl ResendEmailSender {
             HttpError::InvalidRequest { .. } => {
                 SendError::Rejected("the request could not be built (a local error)".to_string())
             }
-            HttpError::Status { status, body } => match status {
+            HttpError::Status {
+                status: 429,
+                retry_after: Some(wait),
+                ..
+            } => SendError::Throttled {
+                retry_after: chrono::TimeDelta::from_std(wait).unwrap_or(chrono::TimeDelta::MAX),
+            },
+            HttpError::Status { status, body, .. } => match status {
                 409 => match Self::conflict_name(&body).as_deref() {
                     Some("concurrent_idempotent_requests") => SendError::Retryable(
                         "Resend is still processing this idempotency key (409)".to_string(),
@@ -167,27 +180,27 @@ impl ResendEmailSender {
     }
 }
 
-impl ResendEmailSender {
-    /// Sends one message that belongs to a list, with its [`ListHeaders`], keyed by its Outbox
-    /// Message so the email service drops a repeat. Issue Emails go this way.
-    #[tracing::instrument(name = "Sending a list email through Resend", skip_all)]
-    pub async fn send_list_email(
+impl IssueMailerPort for ResendEmailSender {
+    #[tracing::instrument(name = "Sending an issue email through Resend", skip_all)]
+    async fn send_issue(
         &self,
         key: &OutboxMessageId,
-        to: &EmailAddress,
-        subject: &str,
-        html: &str,
-        text: &str,
-        list_headers: &ListHeaders,
+        subscriber: &Subscriber,
+        email: IssueEmail<'_>,
     ) -> Result<(), SendError> {
+        let message = issue_message(&self.issue_links, &email);
         let body = SendEmailRequest {
             from: &self.sender,
-            to: [to.as_ref()],
-            subject,
-            html,
-            text,
-            headers: list_headers.pairs().into_iter().collect(),
+            to: [subscriber.email().as_ref()],
+            subject: &message.subject,
+            html: &message.html,
+            text: &message.text,
+            headers: message
+                .list_headers
+                .map(|headers| headers.pairs().into_iter().collect())
+                .unwrap_or_default(),
         };
+        // The message id is the key of every attempt, so Resend drops a repeat.
         let options = RequestOptions::new().with_idempotency_key(key.as_uuid().to_string());
         self.deliver(&body, options).await
     }
@@ -353,7 +366,7 @@ impl ResendEmailSender {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResendEmailSender, SendEmailRequest};
+    use super::{IssueLinks, ResendEmailSender, SendEmailRequest};
     use crate::domain::access::values::{InviteToken, Reason, VerificationToken};
     use crate::domain::newsletter::entities::subscriber::Subscriber;
     use crate::domain::newsletter::ports::confirmation_mailer::ConfirmationMailerPort;
@@ -389,6 +402,12 @@ mod tests {
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
             "https://publish.example.com/verify".to_string(),
+            IssueLinks::new(
+                "https://api.example.com",
+                "https://jarida.example.com/unsubscribe".to_string(),
+                "Jarida <newsletter@example.com>",
+            )
+            .unwrap(),
         )
     }
 
@@ -463,21 +482,31 @@ mod tests {
         assert!(html.contains("Weekly Rust &amp; Friends"), "{body}");
     }
 
-    /// An Issue Email's list headers reach the email service as message headers, and a
-    /// message without them sends no `headers` at all.
+    /// An Issue Email reaches the email service with its footer and its list headers, keyed by
+    /// its message; a message without list headers sends no `headers` at all.
     #[tokio::test]
-    async fn a_list_email_carries_its_list_headers_to_the_email_service() {
-        use crate::outbound::email::list_headers::ListHeaders;
+    async fn an_issue_email_carries_its_footer_and_list_headers_to_the_email_service() {
+        use crate::domain::access::values::PostalAddress;
+        use crate::domain::newsletter::entities::id::{NewsletterId, SubscriptionId};
+        use crate::domain::newsletter::ports::issue_mailer::{IssueEmail, IssueMailerPort};
+        use crate::domain::newsletter::values::issue_subject::IssueSubject;
+        use crate::domain::newsletter::values::rendition::Rendition;
+        use crate::domain::newsletter::values::unsubscribe_token::UnsubscribeToken;
         let server = MockServer::start().await;
-        let url = "https://api.example.com/api/v1/subscriptions/unsubscribe/one-click?token=a.b";
+        let newsletter_id = NewsletterId::new();
+        let token = UnsubscribeToken::from_parts(SubscriptionId::new(), "mac").unwrap();
+        let one_click = format!(
+            "https://api.example.com/api/v1/subscriptions/unsubscribe/one-click?token={}",
+            token.as_str()
+        );
         Mock::given(method("POST"))
             .and(path("/emails"))
             .and(body_partial_json(serde_json::json!({
                 "to": ["ursula@example.com"],
                 "subject": "Issue 1",
                 "headers": {
-                    "List-Id": "<weekly-rust.lists.example.com>",
-                    "List-Unsubscribe": format!("<{url}>"),
+                    "List-Id": format!("<{}.example.com>", newsletter_id.as_uuid()),
+                    "List-Unsubscribe": format!("<{one_click}>"),
                     "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
                 },
             })))
@@ -493,21 +522,33 @@ mod tests {
             .await;
         let sender = sender(&server, Duration::from_secs(5));
         let key = OutboxMessageId::new();
+        let name = NewsletterName::new("Weekly Rust").unwrap();
+        let subject = IssueSubject::new("Issue 1").unwrap();
+        let rendition = Rendition::new("<p>Hello</p>".into(), "Hello".into()).unwrap();
+        let address = PostalAddress::new("1 Main St, Nairobi").unwrap();
 
         assert_ok!(
             sender
-                .send_list_email(
+                .send_issue(
                     &key,
-                    ursula().email(),
-                    "Issue 1",
-                    "<p>Hello</p>",
-                    "Hello",
-                    &ListHeaders::new(url, "weekly-rust.lists.example.com").unwrap(),
+                    &ursula(),
+                    IssueEmail {
+                        newsletter_id: &newsletter_id,
+                        newsletter_name: &name,
+                        subject: &subject,
+                        rendition: &rendition,
+                        postal_address: &address,
+                        unsubscribe_token: &token,
+                    },
                 )
                 .await
         );
         let requests = server.received_requests().await.unwrap();
         assert_eq!(idempotency_keys(&requests), vec![key.as_uuid().to_string()]);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        let html = body["html"].as_str().unwrap();
+        assert!(html.starts_with("<p>Hello</p>"), "{body}");
+        assert!(html.contains("1 Main St, Nairobi"), "{body}");
 
         // Every other email sends no headers object.
         assert_ok!(post_email(&sender).await);
@@ -648,6 +689,12 @@ mod tests {
             "http://127.0.0.1:8900".to_string(),
             "https://admin.example.com/invite".to_string(),
             "https://publish.example.com/verify".to_string(),
+            IssueLinks::new(
+                "https://api.example.com",
+                "https://jarida.example.com/unsubscribe".to_string(),
+                "Jarida <newsletter@example.com>",
+            )
+            .unwrap(),
         );
 
         let error = send_error(&sender).await;
@@ -1241,5 +1288,29 @@ mod tests {
 
     fn ada() -> EmailAddress {
         EmailAddress::new("ada@example.com").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_429_asking_to_wait_past_the_clients_budget_is_throttled_for_that_long() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "120")
+                    .set_body_string(SECRET_BODY),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = send_error(&sender(&server, Duration::from_secs(5))).await;
+
+        chain(&error);
+        assert_eq!(
+            error,
+            SendError::Throttled {
+                retry_after: chrono::TimeDelta::seconds(120)
+            }
+        );
     }
 }

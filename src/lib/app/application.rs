@@ -1,4 +1,5 @@
 use crate::app::config::email_settings::EmailProvider;
+use crate::app::config::issue_settings::IssueSettings;
 use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
@@ -10,12 +11,16 @@ use crate::domain::access::publisher_service::PublisherService;
 use crate::domain::access::service::AccessService;
 use crate::domain::access::values::{InviteExpiry, LoginRateLimit, RefreshTokenLifetime};
 use crate::domain::newsletter::delivery_handler::NewsletterDelivery;
+use crate::domain::newsletter::issue_delivery::IssueDelivery;
+use crate::domain::newsletter::issue_fanout::IssueFanout;
 use crate::domain::newsletter::issue_service::IssueService;
 use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
-use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+use crate::domain::outbox::ports::delivery_handler::{
+    BatchDeliveryHandlerPort, DeliveryHandlerPort, Serial,
+};
 use crate::domain::outbox::ports::message_tokens::MessageTokensPort;
 use crate::domain::outbox::service::OutboxService;
 use crate::inbound::http::api;
@@ -23,21 +28,28 @@ use crate::inbound::http::monitoring::monitoring_api;
 use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
 use crate::inbound::http::request_span::RedactingRootSpanBuilder;
-use crate::inbound::worker::outbox_relay::{PanicIsolated, run_outbox_relay};
+use crate::inbound::worker::issue_fanout::run_issue_fanout;
+use crate::inbound::worker::outbox_relay::{PanicIsolated, PanicIsolatedBatch, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
 use crate::infra::clients::http::http_client::HttpClient;
 use crate::infra::database::postgres_client::PostgresClient;
 use crate::infra::storage::s3::{S3Config, S3ObjectStorage};
 use crate::outbound::datastore::access_datastore::AccessDatastore;
+use crate::outbound::datastore::cached_issue_delivery_reads::CachedIssueDeliveryReads;
 use crate::outbound::datastore::issue_datastore::IssueDatastore;
+use crate::outbound::datastore::issue_delivery_datastore::IssueDeliveryDatastore;
+use crate::outbound::datastore::issue_fanout_datastore::IssueFanoutDatastore;
 use crate::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use crate::outbound::datastore::outbox_datastore::OutboxDatastore;
 use crate::outbound::datastore::subscription_datastore::SubscriptionDatastore;
+use crate::outbound::email::concurrent_issue_mailer::ConcurrentIssueMailer;
 use crate::outbound::email::email_sender::EmailSender;
+use crate::outbound::email::issue_email::IssueLinks;
 use crate::outbound::email::log_email_sender::LogEmailSender;
 use crate::outbound::email::resend_email_sender::ResendEmailSender;
 use crate::outbound::outbox::access_codec::JsonAccessCodec;
 use crate::outbound::outbox::newsletter_codec::JsonNewsletterCodec;
+use crate::outbound::rendering::markdown_renderer::MarkdownRenderer;
 use crate::outbound::security::argon2_password_hasher::Argon2PasswordHasher;
 use crate::outbound::security::jwt_access_tokens::JwtAccessTokens;
 use crate::outbound::storage::newsletter_images::ObjectStorageNewsletterImages;
@@ -168,18 +180,22 @@ fn announce_relay(outbox: &OutboxSettings) -> bool {
     outbox.relay_enabled
 }
 
-/// Starts the outbox relay when `outbox.relay_enabled`. The settings are validated either way, so
-/// a bad lease or schedule fails startup on every instance.
+/// Starts the outbox relay when `outbox.relay_enabled`: the transactional lane, and the bulk
+/// lane beside it when `outbox.bulk.enabled` too. Both lanes stop on the same signal. The
+/// settings of both are validated either way, so a bad lease or schedule fails startup on every
+/// instance.
 ///
 /// # Errors
-/// Returns an error if the retry schedule is invalid, `outbox.poll_interval_milliseconds` or
-/// `outbox.batch_size` is 0, `outbox.lease_seconds` is shorter than twice a batch of sends
-/// that each take the send timeout, or `outbox.token_key` is missing or shorter than 32 bytes.
+/// Returns an error if a retry schedule is invalid, `outbox.poll_interval_milliseconds`,
+/// `outbox.batch_size`, `outbox.bulk.batch_size` or `outbox.bulk.concurrency` is 0, a lane's
+/// lease is shorter than its batch's deadline, or `outbox.token_key` is missing or shorter than
+/// 32 bytes.
 fn start_outbox_relay(
     configuration: &Settings,
     postgres: PostgresClient,
     email_sender: EmailSender,
     confirmation_window: ConfirmationWindow,
+    unsubscribe_tokens: HmacUnsubscribeTokens,
 ) -> anyhow::Result<Option<Relay>> {
     let outbox = &configuration.outbox;
     let send_timeout = match configuration.email.provider {
@@ -193,22 +209,113 @@ fn start_outbox_relay(
     };
     let schedule = outbox.retry_schedule()?;
     let lease = outbox.validated_lease(send_timeout)?;
+    let bulk = &outbox.bulk;
+    let bulk_schedule = outbox.bulk_retry_schedule()?;
+    let bulk_lease = bulk.validated_lease(send_timeout)?;
     let poll = outbox.poll_interval()?;
     let token_key = outbox.validated_token_key()?;
     if !announce_relay(outbox) {
         return Ok(None);
     }
-    let handler = email_delivery(&postgres, email_sender, confirmation_window, token_key);
-    let service = OutboxService::new(
-        OutboxDatastore::new(postgres),
-        PanicIsolated::new(handler, delivery_deadline(send_timeout)),
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut lanes = Vec::with_capacity(2);
+
+    let handler = email_delivery(
+        &postgres,
+        email_sender.clone(),
+        confirmation_window,
+        token_key,
+    );
+    let transactional = OutboxService::new(
+        OutboxDatastore::new(postgres.clone()),
+        Serial(PanicIsolated::new(handler, delivery_deadline(send_timeout))),
         schedule,
         outbox.batch_size,
         lease,
     );
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let task = BackgroundTask(tokio::spawn(run_outbox_relay(service, poll, stopped)));
+    lanes.push(BackgroundTask(tokio::spawn(run_outbox_relay(
+        "transactional",
+        transactional,
+        poll,
+        stopped.clone(),
+    ))));
+
+    if announce_bulk_lane(outbox) {
+        let issues = issue_delivery(&postgres, email_sender, unsubscribe_tokens, outbox);
+        let service = OutboxService::new(
+            OutboxDatastore::new(postgres),
+            PanicIsolatedBatch::new(issues, bulk.deadline(send_timeout)),
+            bulk_schedule,
+            bulk.batch_size,
+            bulk_lease,
+        )
+        .refunding_throttles();
+        lanes.push(BackgroundTask(tokio::spawn(run_outbox_relay(
+            "bulk",
+            service,
+            poll,
+            stopped.clone(),
+        ))));
+    }
+
+    let task = BackgroundTask(tokio::spawn(supervise_lanes(lanes, stopped)));
     Ok(Some(Relay { stop, task }))
+}
+
+/// Whether this instance runs the bulk lane, warning at startup when it does not.
+fn announce_bulk_lane(outbox: &OutboxSettings) -> bool {
+    if !outbox.bulk.enabled {
+        tracing::warn!(
+            "outbox bulk lane disabled on this instance; Issue Emails will queue until an instance with it enabled picks them up"
+        );
+    }
+    outbox.bulk.enabled
+}
+
+/// Waits for the relay's lanes. Once told to stop, it waits for every lane to finish its tick
+/// in hand. A lane that ends before that (it panicked) ends this at once, aborting the others,
+/// so the relay is seen to have stopped and the process restarts rather than running on with a
+/// lane missing.
+async fn supervise_lanes(
+    mut lanes: Vec<BackgroundTask>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    if lanes.is_empty() {
+        return;
+    }
+    let (ended, _, rest) =
+        futures_util::future::select_all(lanes.iter_mut().map(|lane| &mut lane.0)).await;
+    if !*stopped.borrow() {
+        tracing::error!(result = ?ended, "an outbox relay lane stopped on its own");
+        return;
+    }
+    for lane in rest {
+        if let Err(error) = lane.await {
+            tracing::error!(error = ?error, "an outbox relay lane ended abnormally while stopping");
+        }
+    }
+}
+
+/// The bulk lane's delivery handler: Issue Emails, read through the state cache and sent
+/// concurrently.
+fn issue_delivery(
+    postgres: &PostgresClient,
+    email_sender: EmailSender,
+    unsubscribe_tokens: HmacUnsubscribeTokens,
+    outbox: &OutboxSettings,
+) -> impl BatchDeliveryHandlerPort {
+    IssueDelivery::new(
+        CachedIssueDeliveryReads::new(
+            IssueDeliveryDatastore::new(postgres.clone()),
+            outbox.bulk.state_ttl(),
+        ),
+        unsubscribe_tokens,
+        ConcurrentIssueMailer::new(
+            email_sender,
+            usize::try_from(outbox.bulk.concurrency).unwrap_or(usize::MAX),
+        ),
+        JsonNewsletterCodec,
+    )
 }
 
 /// The relay's delivery handler, with every context handler wired to its real adapters.
@@ -235,29 +342,59 @@ fn email_delivery(
     )
 }
 
+/// Starts the Issue fan-out worker when `issues.fanout_enabled`. The settings are validated
+/// either way, so a bad chunk size or lease fails startup on every instance.
+///
+/// # Errors
+/// Returns an error if the chunk size, poll interval or lease is invalid.
+fn start_issue_fanout(
+    issues: &IssueSettings,
+    postgres: PostgresClient,
+) -> anyhow::Result<Option<BackgroundTask>> {
+    let (chunk_size, poll, lease) = issues.fanout()?;
+    if !issues.fanout_enabled {
+        tracing::warn!(
+            "issue fan-out disabled on this instance; sent issues stay sending until an instance with it enabled picks them up"
+        );
+        return Ok(None);
+    }
+    let fanout = IssueFanout::new(
+        IssueFanoutDatastore::new(postgres, JsonNewsletterCodec),
+        chunk_size,
+        lease,
+    );
+    Ok(Some(BackgroundTask(tokio::spawn(run_issue_fanout(
+        fanout, poll,
+    )))))
+}
+
 /// How often finished outbox messages past their retention are deleted.
 const FORGET_FINISHED_OUTBOX_MESSAGES_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Starts the background task that deletes, every [`FORGET_FINISHED_OUTBOX_MESSAGES_EVERY`] and
 /// once at startup, the finished outbox messages past `outbox.settled_retention_days` (Delivered
-/// and Discarded) or `outbox.dead_retention_days` (Dead). It runs on every instance, whether or
+/// and Discarded; `outbox.bulk_retention_hours` for Issue Emails) or `outbox.dead_retention_days`
+/// (Dead). It runs on every instance, whether or
 /// not it runs the relay; concurrent deletes are harmless. A failed run is logged and the next
 /// one tries again.
 ///
 /// # Errors
-/// Returns an error if either retention is invalid.
+/// Returns an error if a retention is invalid.
 fn forget_finished_outbox_messages(
     outbox: &OutboxSettings,
     postgres: PostgresClient,
 ) -> anyhow::Result<BackgroundTask> {
-    let (settled_for, dead_for) = outbox.retention()?;
+    let (settled_for, issues_settled_for, dead_for) = outbox.retention()?;
     let store = OutboxDatastore::new(postgres);
     Ok(BackgroundTask(tokio::spawn(async move {
         let mut every = tokio::time::interval(FORGET_FINISHED_OUTBOX_MESSAGES_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             every.tick().await;
-            match store.forget_finished(settled_for, dead_for).await {
+            match store
+                .forget_finished(settled_for, issues_settled_for, dead_for)
+                .await
+            {
                 Ok(forgotten) => tracing::debug!(forgotten, "forgot finished outbox messages"),
                 Err(e) => tracing::warn!(error = ?e, "could not forget finished outbox messages"),
             }
@@ -339,7 +476,7 @@ fn run(
     // Built once, outside the worker factory, so every worker shares the same service.
     let subscription_service = web::Data::new(SubscriptionService::new(
         subscription_datastore,
-        unsubscribe_tokens,
+        unsubscribe_tokens.clone(),
         unsubscribe_url,
         confirmation_window,
         confirmation_request_limit,
@@ -355,9 +492,14 @@ fn run(
         publisher_service(configuration, postgres_client.clone(), hasher)
             .map_err(std::io::Error::other)?,
     );
-    let issue_service = web::Data::new(IssueService::new(IssueDatastore::new(
-        postgres_client.clone(),
-    )));
+    let issue_service = web::Data::new(IssueService::new(
+        IssueDatastore::new(postgres_client.clone()),
+        MarkdownRenderer::new(),
+        configuration
+            .issues
+            .platform_postal_address()
+            .map_err(std::io::Error::other)?,
+    ));
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client.clone())
             .map_err(std::io::Error::other)?,
@@ -380,12 +522,20 @@ fn run(
             .map_err(std::io::Error::other)?,
     );
 
+    // Sent Issues' fan-outs record their Issue Emails for the relay to deliver.
+    if let Some(fanout) = start_issue_fanout(&configuration.issues, postgres_client.clone())
+        .map_err(std::io::Error::other)?
+    {
+        background.push(fanout);
+    }
+
     // The outbox relay stops the same way, after finishing its tick in hand.
     let relay = start_outbox_relay(
         configuration,
         postgres_client,
         email_sender,
         confirmation_window,
+        unsubscribe_tokens,
     )
     .map_err(std::io::Error::other)?;
 
@@ -582,6 +732,13 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
     let verification_url = configuration
         .publishers
         .validated_verification_url(configuration.environment)?;
+    let issue_links = IssueLinks::new(
+        &app_base_url,
+        configuration
+            .subscriptions
+            .validated_unsubscribe_url(configuration.environment)?,
+        &settings.sender,
+    )?;
     match settings.validated_provider(configuration.environment)? {
         EmailProvider::Log => Ok(EmailSender::Log(LogEmailSender::new(
             app_base_url,
@@ -599,13 +756,14 @@ fn email_sender(configuration: &Settings) -> Result<EmailSender, anyhow::Error> 
                 .timeout(timeout)
                 .total_timeout(timeout)
                 .build()?;
-            Ok(EmailSender::Resend(ResendEmailSender::new(
+            Ok(EmailSender::Resend(Box::new(ResendEmailSender::new(
                 http_client,
                 settings.sender.clone(),
                 app_base_url,
                 invite_url,
                 verification_url,
-            )))
+                issue_links,
+            ))))
         }
     }
 }
@@ -734,28 +892,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lane_that_ends_on_its_own_ends_the_relay_and_aborts_the_other() {
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let (alive, other_gone) = tokio::sync::oneshot::channel::<()>();
+        let broken = BackgroundTask(tokio::spawn(async { panic!("a lane broke") }));
+        let other = BackgroundTask(tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        }));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::supervise_lanes(vec![broken, other], stopped),
+        )
+        .await
+        .expect("the supervisor waited on the healthy lane");
+        other_gone.await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn once_stopped_the_relay_waits_for_every_lane() {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let quick = {
+            let mut stopped = stopped.clone();
+            BackgroundTask(tokio::spawn(async move {
+                let _ = stopped.changed().await;
+            }))
+        };
+        let slow = {
+            let mut stopped = stopped.clone();
+            BackgroundTask(tokio::spawn(async move {
+                let _ = stopped.changed().await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = done.send(());
+            }))
+        };
+        let supervisor = tokio::spawn(super::supervise_lanes(vec![quick, slow], stopped));
+
+        stop.send(true).unwrap();
+        supervisor.await.unwrap();
+
+        finished.await.expect("the slow lane was not awaited");
+    }
+
+    #[tokio::test]
     async fn without_a_relay_run_just_awaits_the_server() {
         assert!(run_with_relay(async { Ok(()) }, None).await.is_ok());
     }
 
-    /// Each kind has exactly one handler: a kind owned twice would always go to the first, and a
+    /// Each kind has exactly one handler across the two lanes: a kind owned twice would always go to the first, and a
     /// kind owned by none would never be claimed and would queue forever.
     #[tokio::test]
     async fn the_real_handlers_own_every_kind_exactly_once() {
         use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
-        use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+        use crate::domain::outbox::ports::delivery_handler::{
+            BatchDeliveryHandlerPort, DeliveryHandlerPort,
+        };
         use crate::domain::outbox::values::outbox_kind::OutboxKind;
 
         let configuration = get_configuration().expect("the committed configuration loads");
         let postgres = PostgresClient::new(&configuration.database).unwrap();
-        let handler = super::email_delivery(
+        let sender = super::email_sender(&configuration).unwrap();
+        let transactional = super::email_delivery(
             &postgres,
-            super::email_sender(&configuration).unwrap(),
+            sender.clone(),
             ConfirmationWindow::from_hours(24).unwrap(),
             secrecy::SecretString::from("k".repeat(32)),
         );
+        let bulk = super::issue_delivery(
+            &postgres,
+            sender,
+            super::HmacUnsubscribeTokens::new(secrecy::SecretString::from("u".repeat(32))),
+            &configuration.outbox,
+        );
 
-        let owned = handler.kinds();
+        let mut owned = transactional.kinds();
+        owned.extend(BatchDeliveryHandlerPort::kinds(&bulk));
+        assert_eq!(
+            BatchDeliveryHandlerPort::kinds(&bulk),
+            vec![OutboxKind::NewsletterIssue],
+            "the bulk lane carries Issue Emails only"
+        );
         for kind in OutboxKind::ALL {
             let owners = owned.iter().filter(|k| **k == kind).count();
             assert_eq!(owners, 1, "{} is owned {owners} times", kind.as_str());

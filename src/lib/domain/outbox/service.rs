@@ -2,12 +2,17 @@
 
 use chrono::TimeDelta;
 
-use crate::domain::outbox::ports::delivery_handler::DeliveryHandlerPort;
+use crate::domain::outbox::ports::delivery_handler::{
+    BatchDeliveryHandlerPort, DeliveryHandlerPort,
+};
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
 use crate::domain::outbox::retry_schedule::{RetrySchedule, random_jitter};
 use crate::domain::outbox::values::claimed_message::ClaimedMessage;
 use crate::domain::outbox::values::enums::{Completion, DeliveryResult};
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
+
+/// What a message reports when the handler returned fewer results than it was given.
+pub const NO_RESULT: &str = "handler returned no result";
 
 /// PR 1's handler: it owns no kinds, so a relay built on it claims nothing.
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,15 +28,35 @@ impl DeliveryHandlerPort for NoDelivery {
     }
 }
 
-pub struct OutboxService<D: OutboxDatastorePort, H: DeliveryHandlerPort> {
+pub struct OutboxService<D: OutboxDatastorePort, H: BatchDeliveryHandlerPort> {
     datastore: D,
     handler: H,
     schedule: RetrySchedule,
     batch_size: u32,
     lease: TimeDelta,
+    throttles: Throttles,
 }
 
-impl<D: OutboxDatastorePort, H: DeliveryHandlerPort> OutboxService<D, H> {
+/// How a lane treats a message the email service throttled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Throttles {
+    /// As any retryable failure: it costs the attempt. The transactional lane's handling.
+    Count,
+    /// It costs no attempt, and the tick reports the wait so the lane pauses. The bulk lane's.
+    Refund,
+}
+
+/// What one tick did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tick {
+    /// How many messages it claimed.
+    pub claimed: usize,
+    /// The longest wait the email service asked for, on a lane that refunds throttles: the lane
+    /// claims nothing more until it has passed.
+    pub pause: Option<TimeDelta>,
+}
+
+impl<D: OutboxDatastorePort, H: BatchDeliveryHandlerPort> OutboxService<D, H> {
     pub fn new(
         datastore: D,
         handler: H,
@@ -45,7 +70,17 @@ impl<D: OutboxDatastorePort, H: DeliveryHandlerPort> OutboxService<D, H> {
             schedule,
             batch_size,
             lease,
+            throttles: Throttles::Count,
         }
+    }
+
+    /// Gives back the attempt of a message the email service throttled, and reports the wait
+    /// it asked for so the lane pauses. For the bulk lane, where a rate limit would otherwise
+    /// push thousands of messages towards Dead for no fault of theirs.
+    #[must_use]
+    pub fn refunding_throttles(mut self) -> Self {
+        self.throttles = Throttles::Refund;
+        self
     }
 
     /// How many messages one tick claims at most.
@@ -54,63 +89,109 @@ impl<D: OutboxDatastorePort, H: DeliveryHandlerPort> OutboxService<D, H> {
     }
 
     /// Claims one batch and delivers it. Returns how many messages it claimed.
-    pub async fn deliver_due(&self) -> Result<usize, anyhow::Error> {
+    ///
+    /// A message claimed past its last attempt ends Dead unsent; the rest go to the handler as
+    /// one batch, and each is completed with its own result.
+    pub async fn deliver_due(&self) -> Result<Tick, anyhow::Error> {
         let kinds = self.handler.kinds();
         if kinds.is_empty() {
-            return Ok(0);
+            return Ok(Tick::default());
         }
         let claimed = self
             .datastore
             .claim_due(self.batch_size, self.lease, &kinds)
             .await?;
         let count = claimed.len();
-        for message in &claimed {
-            let completion = self.decide(message).await;
-            if let Completion::Dead(reason) = &completion {
-                tracing::error!(
-                    message_id = %message.id.as_uuid(),
-                    kind = message.kind.as_str(),
-                    subject_id = %message.subject_id,
-                    reason = %reason,
-                    "an outbox message ended dead"
-                );
-            }
-            match self
-                .datastore
-                .complete(&message.id, &message.claim_id, &completion)
-                .await
-            {
-                Ok(()) => {}
-                Err(CompleteError::ClaimLost) => tracing::warn!(
-                    message_id = %message.id.as_uuid(),
-                    "the claim on an outbox message was lost; skipping it"
-                ),
-                Err(CompleteError::Unknown(error)) => tracing::error!(
-                    message_id = %message.id.as_uuid(),
-                    error = ?error,
-                    "failed to complete an outbox message"
-                ),
-            }
+        let max_attempts = self.schedule.max_attempts();
+        let (exhausted, due): (Vec<_>, Vec<_>) = claimed
+            .into_iter()
+            .partition(|message| message.attempts > max_attempts);
+        for message in &exhausted {
+            self.complete(message, Completion::Dead("attempts exhausted".to_string()))
+                .await;
         }
-        Ok(count)
+        let mut tick = Tick {
+            claimed: count,
+            pause: None,
+        };
+        if due.is_empty() {
+            return Ok(tick);
+        }
+        let mut results = self.handler.deliver_batch(&due).await.into_iter();
+        for message in &due {
+            let result = results
+                .next()
+                .unwrap_or_else(|| DeliveryResult::Retryable(NO_RESULT.to_string()));
+            let completion = self.completion_for(message, result);
+            if let Completion::Throttled { delay, .. } = &completion {
+                tick.pause = tick.pause.max(Some(*delay));
+            }
+            self.complete(message, completion).await;
+        }
+        Ok(tick)
     }
 
-    async fn decide(&self, message: &ClaimedMessage) -> Completion {
-        let max_attempts = self.schedule.max_attempts();
-        if message.attempts > max_attempts {
-            return Completion::Dead("attempts exhausted".to_string());
+    async fn complete(&self, message: &ClaimedMessage, completion: Completion) {
+        if let Completion::Dead(reason) = &completion {
+            tracing::error!(
+                message_id = %message.id.as_uuid(),
+                kind = message.kind.as_str(),
+                subject_id = %message.subject_id,
+                reason = %reason,
+                "an outbox message ended dead"
+            );
         }
-        match self.handler.deliver(message).await {
+        match self
+            .datastore
+            .complete(&message.id, &message.claim_id, &completion)
+            .await
+        {
+            Ok(()) => {}
+            Err(CompleteError::ClaimLost) => tracing::warn!(
+                message_id = %message.id.as_uuid(),
+                "the claim on an outbox message was lost; skipping it"
+            ),
+            Err(CompleteError::Unknown(error)) => tracing::error!(
+                message_id = %message.id.as_uuid(),
+                error = ?error,
+                "failed to complete an outbox message"
+            ),
+        }
+    }
+
+    fn completion_for(&self, message: &ClaimedMessage, result: DeliveryResult) -> Completion {
+        match result {
             DeliveryResult::Delivered => Completion::Delivered,
             DeliveryResult::Discarded(reason) => Completion::Discarded(reason),
             DeliveryResult::Dead(reason) => Completion::Dead(reason),
-            DeliveryResult::Retryable(error) if message.attempts >= max_attempts => {
+            DeliveryResult::Retryable(error)
+                if message.attempts >= self.schedule.max_attempts() =>
+            {
                 Completion::Dead(format!("retries exhausted: {error}"))
             }
             DeliveryResult::Retryable(error) => Completion::RetryIn {
                 delay: self.schedule.delay_after(message.attempts, random_jitter()),
                 error,
             },
+            DeliveryResult::Throttled { retry_after } => {
+                let delay = retry_after.clamp(TimeDelta::zero(), self.schedule.cap());
+                let error = format!("throttled for {} s", delay.num_seconds());
+                match self.throttles {
+                    Throttles::Refund => Completion::Throttled {
+                        delay,
+                        error,
+                        refund_window: self.schedule.refund_window(delay),
+                    },
+                    Throttles::Count if message.attempts >= self.schedule.max_attempts() => {
+                        Completion::Dead(format!("retries exhausted: {error}"))
+                    }
+                    Throttles::Count => Completion::RetryIn {
+                        delay: delay
+                            .max(self.schedule.delay_after(message.attempts, random_jitter())),
+                        error,
+                    },
+                }
+            }
         }
     }
 }
@@ -122,6 +203,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::domain::outbox::ports::delivery_handler::Serial;
     use crate::domain::outbox::values::encoded_payload::EncodedPayload;
     use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 
@@ -261,10 +343,10 @@ mod tests {
     fn service(
         datastore: &FakeDatastore,
         handler: &ScriptedHandler,
-    ) -> OutboxService<FakeDatastore, ScriptedHandler> {
+    ) -> OutboxService<FakeDatastore, Serial<ScriptedHandler>> {
         OutboxService::new(
             datastore.clone(),
-            handler.clone(),
+            Serial(handler.clone()),
             schedule(),
             5,
             TimeDelta::seconds(120),
@@ -277,7 +359,11 @@ mod tests {
         let datastore = FakeDatastore::with(vec![m.clone()]);
         let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered]);
 
-        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+        let claimed = service(&datastore, &handler)
+            .deliver_due()
+            .await
+            .unwrap()
+            .claimed;
 
         assert_eq!(claimed, 1);
         assert_eq!(datastore.completed(), vec![(m.id, Completion::Delivered)]);
@@ -361,7 +447,11 @@ mod tests {
         let handler =
             ScriptedHandler::returning(vec![DeliveryResult::Delivered, DeliveryResult::Delivered]);
 
-        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+        let claimed = service(&datastore, &handler)
+            .deliver_due()
+            .await
+            .unwrap()
+            .claimed;
 
         assert_eq!(claimed, 2);
         assert_eq!(handler.delivered(), vec![a.id, b.id]);
@@ -376,7 +466,11 @@ mod tests {
         let handler = ScriptedHandler::returning(vec![DeliveryResult::Delivered])
             .only(vec![OutboxKind::AdminInvite]);
 
-        let claimed = service(&datastore, &handler).deliver_due().await.unwrap();
+        let claimed = service(&datastore, &handler)
+            .deliver_due()
+            .await
+            .unwrap()
+            .claimed;
 
         assert_eq!(claimed, 1);
         assert_eq!(datastore.claims(), vec![vec![OutboxKind::AdminInvite]]);
@@ -388,13 +482,126 @@ mod tests {
         let datastore = FakeDatastore::with(vec![message(OutboxKind::AdminInvite, 1)]);
         let service = OutboxService::new(
             datastore.clone(),
-            ScriptedHandler::returning(vec![]).only(vec![]),
+            Serial(ScriptedHandler::returning(vec![]).only(vec![])),
             schedule(),
             5,
             TimeDelta::seconds(120),
         );
 
-        assert_eq!(service.deliver_due().await.unwrap(), 0);
+        assert_eq!(service.deliver_due().await.unwrap().claimed, 0);
         assert!(datastore.claims().is_empty());
+    }
+
+    /// Answers only the first message of each batch.
+    #[derive(Clone)]
+    struct FirstOnly;
+
+    impl BatchDeliveryHandlerPort for FirstOnly {
+        fn kinds(&self) -> Vec<OutboxKind> {
+            vec![OutboxKind::NewsletterIssue]
+        }
+
+        async fn deliver_batch(&self, messages: &[ClaimedMessage]) -> Vec<DeliveryResult> {
+            messages
+                .iter()
+                .take(1)
+                .map(|_| DeliveryResult::Delivered)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_the_handler_left_unanswered_is_retried_and_exhausted_ones_skip_it() {
+        let exhausted = message(OutboxKind::NewsletterIssue, 11);
+        let a = message(OutboxKind::NewsletterIssue, 1);
+        let b = message(OutboxKind::NewsletterIssue, 1);
+        let datastore = FakeDatastore::with(vec![exhausted.clone(), a.clone(), b.clone()]);
+        let service = OutboxService::new(
+            datastore.clone(),
+            FirstOnly,
+            schedule(),
+            5,
+            TimeDelta::seconds(120),
+        );
+
+        assert_eq!(service.deliver_due().await.unwrap().claimed, 3);
+
+        let completed = datastore.completed();
+        assert_eq!(
+            completed[0],
+            (exhausted.id, Completion::Dead("attempts exhausted".into()))
+        );
+        assert_eq!(completed[1], (a.id, Completion::Delivered));
+        claims::assert_matches!(
+            &completed[2],
+            (id, Completion::RetryIn { error, .. }) if *id == b.id && error == NO_RESULT
+        );
+    }
+
+    fn throttled(seconds: i64) -> DeliveryResult {
+        DeliveryResult::Throttled {
+            retry_after: TimeDelta::seconds(seconds),
+        }
+    }
+
+    #[tokio::test]
+    async fn on_the_bulk_lane_a_throttle_refunds_the_attempt_and_pauses_for_the_longest_wait() {
+        let a = message(OutboxKind::NewsletterIssue, 10);
+        let b = message(OutboxKind::NewsletterIssue, 1);
+        let datastore = FakeDatastore::with(vec![a.clone(), b.clone()]);
+        let handler = ScriptedHandler::returning(vec![throttled(30), throttled(90)]);
+        let service = service(&datastore, &handler).refunding_throttles();
+
+        let tick = service.deliver_due().await.unwrap();
+
+        assert_eq!(tick.pause, Some(TimeDelta::seconds(90)));
+        let completed = datastore.completed();
+        // Even on its last attempt, a throttled message is not Dead: the attempt is given back.
+        claims::assert_matches!(
+            &completed[0].1,
+            Completion::Throttled { delay, refund_window, .. }
+                if *delay == TimeDelta::seconds(30) && *refund_window > TimeDelta::zero()
+        );
+        claims::assert_matches!(
+            &completed[1].1,
+            Completion::Throttled { delay, .. } if *delay == TimeDelta::seconds(90)
+        );
+    }
+
+    #[tokio::test]
+    async fn on_the_transactional_lane_a_throttle_counts_like_any_retryable_failure() {
+        let a = message(OutboxKind::AdminInvite, 1);
+        let last = message(OutboxKind::AdminInvite, 10);
+        let datastore = FakeDatastore::with(vec![a.clone(), last.clone()]);
+        let handler = ScriptedHandler::returning(vec![throttled(300), throttled(30)]);
+
+        let tick = service(&datastore, &handler).deliver_due().await.unwrap();
+
+        assert_eq!(tick.pause, None);
+        let completed = datastore.completed();
+        claims::assert_matches!(
+            &completed[0].1,
+            Completion::RetryIn { delay, error }
+                if *delay == TimeDelta::seconds(300) && error == "throttled for 300 s"
+        );
+        assert_eq!(
+            completed[1].1,
+            Completion::Dead("retries exhausted: throttled for 30 s".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throttle_asking_past_the_backoff_cap_waits_the_cap() {
+        let m = message(OutboxKind::NewsletterIssue, 1);
+        let datastore = FakeDatastore::with(vec![m]);
+        let handler = ScriptedHandler::returning(vec![throttled(86_400)]);
+
+        let tick = service(&datastore, &handler)
+            .refunding_throttles()
+            .deliver_due()
+            .await
+            .unwrap();
+
+        assert_eq!(tick.pause, Some(TimeDelta::hours(1)));
     }
 }

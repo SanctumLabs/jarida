@@ -2,7 +2,7 @@
 
 use uuid::Uuid;
 
-use crate::domain::newsletter::entities::id::SubscriptionId;
+use crate::domain::newsletter::entities::id::{IssueId, SubscriptionId};
 use crate::domain::newsletter::values::confirmation_token::ConfirmationToken;
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::domain::outbox::values::outbox_payload::OutboxPayload;
@@ -15,18 +15,28 @@ pub enum NewsletterOutbox {
         subscription_id: SubscriptionId,
         token: ConfirmationToken,
     },
+    /// One Subscriber's copy of a Sent Issue. Recorded by the fan-out, one per Subscription in
+    /// the Audience.
+    IssueEmail {
+        issue_id: IssueId,
+        subscription_id: SubscriptionId,
+    },
 }
 
 impl OutboxPayload for NewsletterOutbox {
     fn kind(&self) -> OutboxKind {
         match self {
             NewsletterOutbox::ConfirmationRequest { .. } => OutboxKind::ConfirmationRequest,
+            NewsletterOutbox::IssueEmail { .. } => OutboxKind::NewsletterIssue,
         }
     }
 
     fn subject_id(&self) -> Uuid {
         match self {
             NewsletterOutbox::ConfirmationRequest {
+                subscription_id, ..
+            }
+            | NewsletterOutbox::IssueEmail {
                 subscription_id, ..
             } => subscription_id.as_uuid(),
         }
@@ -46,6 +56,18 @@ mod tests {
         };
 
         assert_eq!(payload.kind(), OutboxKind::ConfirmationRequest);
+        assert_eq!(payload.subject_id(), subscription_id.as_uuid());
+    }
+
+    #[test]
+    fn an_issue_email_is_about_its_subscription() {
+        let subscription_id = SubscriptionId::new();
+        let payload = NewsletterOutbox::IssueEmail {
+            issue_id: IssueId::new(),
+            subscription_id,
+        };
+
+        assert_eq!(payload.kind(), OutboxKind::NewsletterIssue);
         assert_eq!(payload.subject_id(), subscription_id.as_uuid());
     }
 }

@@ -1,5 +1,6 @@
+use crate::domain::access::values::PostalAddress;
 use crate::domain::newsletter::entities::id::{IssueId, NewsletterId};
-use crate::domain::newsletter::entities::issue::Issue;
+use crate::domain::newsletter::entities::issue::{Cancellation, Issue};
 use crate::domain::newsletter::entities::newsletter::Stamp;
 use crate::domain::newsletter::values::issue_body::IssueBody;
 use crate::domain::newsletter::values::issue_status::IssueStatus;
@@ -27,7 +28,9 @@ pub struct IssueRow {
     pub cancelled_by: Option<Uuid>,
     pub rendered_html: Option<String>,
     pub rendered_text: Option<String>,
+    pub postal_address: Option<String>,
     pub version: i64,
+    pub audience_count: i64,
 }
 
 impl TryFrom<IssueRow> for Issue {
@@ -54,10 +57,24 @@ impl TryFrom<IssueRow> for Issue {
                 by: AccountId::from(row.created_by),
             },
             stamp(row.sent_at, row.sent_by).with_context(context)?,
-            stamp(row.cancelled_at, row.cancelled_by).with_context(context)?,
+            match (row.cancelled_at, row.cancelled_by) {
+                (Some(at), by) => Some(Cancellation {
+                    at,
+                    by: by.map(AccountId::from),
+                }),
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(anyhow!("cancelled_by is set without cancelled_at"))
+                        .with_context(context);
+                }
+            },
             rendition,
-            // The fan-out keeps its count in its own table, which arrives with Send.
-            0,
+            row.postal_address
+                .as_deref()
+                .map(PostalAddress::new)
+                .transpose()
+                .with_context(context)?,
+            u64::try_from(row.audience_count).with_context(context)?,
             u64::try_from(row.version)
                 .ok()
                 .and_then(|v| IssueVersion::new(v).ok())

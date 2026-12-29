@@ -28,6 +28,14 @@ pub(crate) fn issue_routes<I: IssueServicePort>(scope: Scope) -> Scope {
             "/{id}/issues/{issue_id}",
             delete().to(handlers::delete_issue::<I>),
         )
+        .route(
+            "/{id}/issues/{issue_id}/send",
+            post().to(handlers::send_issue::<I>),
+        )
+        .route(
+            "/{id}/issues/{issue_id}/cancel",
+            post().to(handlers::cancel_issue::<I>),
+        )
 }
 
 /// The Issue Id in a path. A malformed one names no Issue, so it is a `404`.
