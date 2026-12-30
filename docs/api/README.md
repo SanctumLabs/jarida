@@ -634,6 +634,7 @@ again.
   Subscription has Ended, its Newsletter is not Published, its Invite has expired.
 - **Duplicates.** The email service may have accepted a message whose attempts all timed out. It
   recognises a repeat for 24 hours, so a message is `duplicate_safe` for about its first 20 hours.
+  That is judged when it is re-driven: if delivery then stalls for hours, a duplicate is possible.
   Older ones are counted in `held_back` and left Dead, unless `accept_duplicates` is `true`.
 - Re-driven messages go out after new transactional email, so a large re-drive never delays a
   Confirmation Request.
