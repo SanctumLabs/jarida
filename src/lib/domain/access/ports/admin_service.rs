@@ -1,7 +1,7 @@
 use crate::domain::access::entities::account::Account;
 use crate::domain::access::ports::dto::admin::{
-    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
-    ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
+    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, ListedAccount,
+    RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
 use crate::domain::access::ports::dto::authenticated_account::AuthenticatedAccount;
 use crate::domain::shared::ids::AccountId;
@@ -105,5 +105,5 @@ pub trait AdminServicePort: Send + Sync + Clone + 'static {
     fn list_accounts(
         &self,
         caller: &AuthenticatedAccount,
-    ) -> impl Future<Output = Result<Vec<Account>, ListAccountsError>> + Send;
+    ) -> impl Future<Output = Result<Vec<ListedAccount>, ListAccountsError>> + Send;
 }

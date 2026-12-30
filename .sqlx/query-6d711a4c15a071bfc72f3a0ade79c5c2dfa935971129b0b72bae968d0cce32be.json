@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, email, role, status FROM accounts ORDER BY created_at, id",
+  "query": "\n            SELECT a.id, a.email, a.role, a.status, m.status AS \"invite_email?\"\n            FROM accounts a\n            LEFT JOIN LATERAL (\n                SELECT id FROM invites\n                WHERE account_id = a.id AND a.status = 'invited'\n                  AND used_at IS NULL AND revoked_at IS NULL\n                ORDER BY created_at DESC\n                LIMIT 1\n            ) i ON true\n            LEFT JOIN outbox_messages m ON m.id = i.id\n            ORDER BY a.created_at, a.id\n            ",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "status"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "invite_email?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox_messages",
+            "name": "status"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ade08b22c28666aacf29a140a133dd1a604b64e786ce012c7e74adfd4d0fd514"
+  "hash": "6d711a4c15a071bfc72f3a0ade79c5c2dfa935971129b0b72bae968d0cce32be"
 }

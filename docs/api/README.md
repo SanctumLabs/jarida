@@ -395,6 +395,12 @@ An Account looks like this; `role` is `owner`, `admin` or `publisher`, `status` 
 { "id": "6f1c...", "email": "admin@example.com", "role": "admin", "status": "invited" }
 ```
 
+`GET /accounts` adds `invite_email` to each: where the email of an Invited Account's current Invite
+stands, `pending`, `delivered` (the email service accepted it), `discarded` or `dead` (given up
+on; resend the Invite). An expired Invite still counts, so that an email that died in a long
+outage stays visible. It is `null` for any other Account, after the Invite is revoked, and once
+the email's record is deleted.
+
 - **Inviting** (`POST /accounts`) creates an Invited Admin and emails them an Invite, which expires
   after 72 hours (`auth.invite_expiry_hours`). Inviting an Invited Account sends a fresh Invite;
   inviting a Removed one invites the same Account again; an Active one gets
@@ -628,6 +634,7 @@ again.
   Subscription has Ended, its Newsletter is not Published, its Invite has expired.
 - **Duplicates.** The email service may have accepted a message whose attempts all timed out. It
   recognises a repeat for 24 hours, so a message is `duplicate_safe` for about its first 20 hours.
+  That is judged when it is re-driven: if delivery then stalls for hours, a duplicate is possible.
   Older ones are counted in `held_back` and left Dead, unless `accept_duplicates` is `true`.
 - Re-driven messages go out after new transactional email, so a large re-drive never delays a
   Confirmation Request.

@@ -17,8 +17,8 @@ use crate::domain::access::ports::dto::accept_invite_request::{
     AcceptInviteError, AcceptInviteRequest,
 };
 use crate::domain::access::ports::dto::admin::{
-    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, RemoveAccountError,
-    ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
+    CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError, ListedAccount,
+    RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
 };
 use crate::domain::access::ports::dto::authenticated_account::{
     AuthenticatedAccount, PublisherStanding,
@@ -444,7 +444,7 @@ where
     async fn list_accounts(
         &self,
         caller: &AuthenticatedAccount,
-    ) -> Result<Vec<Account>, ListAccountsError> {
+    ) -> Result<Vec<ListedAccount>, ListAccountsError> {
         if !may_manage_admins(caller) {
             return Err(ListAccountsError::Forbidden);
         }
@@ -647,6 +647,7 @@ mod tests {
     use crate::domain::access::ports::dto::accept_invite_request::{
         AcceptInviteError, AcceptInviteRequest,
     };
+    use crate::domain::access::ports::dto::admin::ListedAccount;
     use crate::domain::access::ports::dto::admin::{
         CreateOwnerError, CreateOwnerRequest, InviteAdminError, ListAccountsError,
         RemoveAccountError, ResetPasswordError, ResetPasswordRequest, RevokeInviteError,
@@ -1002,8 +1003,15 @@ mod tests {
             Ok(hash)
         }
 
-        async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
-            Ok(self.state.lock().unwrap().accounts.clone())
+        async fn list_accounts(&self) -> Result<Vec<ListedAccount>, anyhow::Error> {
+            let accounts = self.state.lock().unwrap().accounts.clone();
+            Ok(accounts
+                .into_iter()
+                .map(|account| ListedAccount {
+                    account,
+                    invite_email: None,
+                })
+                .collect())
         }
 
         async fn insert_owner(

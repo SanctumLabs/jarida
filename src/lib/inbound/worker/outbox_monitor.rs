@@ -8,17 +8,22 @@ use crate::domain::outbox::ports::outbox_stats::OutboxStatsPort;
 
 /// Checks the outbox at once and then `every` so often, until it is dropped. Each figure past its
 /// threshold is a warning at every check, so the warnings stop when the problem does. A failed
-/// read is a warning too, and the next check tries again.
+/// read is a warning too, and so is one still running when the next check is due (a lock on the
+/// table, say); it is dropped, and the next check tries again.
 pub async fn run_outbox_monitor<O: OutboxStatsPort>(
     outbox: O,
     thresholds: AlertThresholds,
     every: Duration,
 ) {
+    let deadline = every;
     let mut every = tokio::time::interval(every);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         every.tick().await;
-        match check(&outbox, &thresholds).await {
+        let checked = tokio::time::timeout(deadline, check(&outbox, &thresholds))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the check did not finish in time")));
+        match checked {
             Ok(breaches) => {
                 for breach in breaches {
                     tracing::warn!(
@@ -50,22 +55,23 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Fails its first read and answers every later one.
+    /// Fails its first read, never answers its second, and answers every later one.
     #[derive(Clone, Default)]
-    struct FailsOnce(Arc<AtomicUsize>);
+    struct FailsThenHangs(Arc<AtomicUsize>);
 
-    impl OutboxStatsPort for FailsOnce {
+    impl OutboxStatsPort for FailsThenHangs {
         async fn stats(&self) -> Result<OutboxStats, anyhow::Error> {
-            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                anyhow::bail!("connection refused");
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => anyhow::bail!("connection refused"),
+                1 => std::future::pending().await,
+                _ => Ok(OutboxStats::default()),
             }
-            Ok(OutboxStats::default())
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_check_does_not_stop_the_monitor() {
-        let outbox = FailsOnce::default();
+    async fn a_failed_or_hung_check_does_not_stop_the_monitor() {
+        let outbox = FailsThenHangs::default();
         let monitor = tokio::spawn(run_outbox_monitor(
             outbox.clone(),
             AlertThresholds {
@@ -76,9 +82,9 @@ mod tests {
             Duration::from_secs(60),
         ));
 
-        tokio::time::sleep(Duration::from_secs(150)).await;
+        tokio::time::sleep(Duration::from_secs(210)).await;
 
-        assert_eq!(outbox.0.load(Ordering::SeqCst), 3);
+        assert_eq!(outbox.0.load(Ordering::SeqCst), 4);
         assert!(!monitor.is_finished());
         monitor.abort();
     }

@@ -602,6 +602,7 @@ mod tests {
         AccessClaims, AccessTokensPort, InvalidAccessToken,
     };
     use crate::domain::access::ports::authentication_service::AuthenticationServicePort;
+    use crate::domain::access::ports::dto::admin::ListedAccount;
     use crate::domain::access::ports::dto::authenticated_account::{
         AuthenticatedAccount, PublisherStanding,
     };
@@ -921,8 +922,8 @@ mod tests {
                 .map(|(_, hash)| hash.clone()))
         }
 
-        async fn list_accounts(&self) -> Result<Vec<Account>, anyhow::Error> {
-            Ok(self.accounts())
+        async fn list_accounts(&self) -> Result<Vec<ListedAccount>, anyhow::Error> {
+            unimplemented!("a publisher never lists accounts")
         }
 
         async fn insert_owner(

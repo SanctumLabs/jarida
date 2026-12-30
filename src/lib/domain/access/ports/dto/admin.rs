@@ -1,6 +1,18 @@
+use crate::domain::access::entities::account::Account;
 use crate::domain::access::values::Password;
+use crate::domain::outbox::values::enums::MessageStatus;
 use crate::domain::shared::values::email::EmailAddress;
 use thiserror::Error;
+
+/// An Account as an Owner's list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAccount {
+    pub account: Account,
+    /// Where the email of an Invited Account's current Invite stands, expired or not: one
+    /// that expired while its email was failing is what the Owner needs to see. `None` for any other
+    /// Account, when the Invite was revoked, and once the email's record is deleted.
+    pub invite_email: Option<MessageStatus>,
+}
 
 /// A request, from the command line, to create the first (or another) Active Owner.
 #[derive(Debug, Clone, PartialEq, Eq)]

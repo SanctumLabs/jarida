@@ -1,6 +1,6 @@
 use crate::domain::access::ports::admin_service::AdminServicePort;
 use crate::domain::access::ports::dto::admin::ListAccountsError;
-use crate::inbound::http::admin::handlers::dto::account_response_dto::AccountResponseDto;
+use crate::inbound::http::admin::handlers::dto::account_response_dto::ListedAccountResponseDto;
 use crate::inbound::http::auth::guard::Caller;
 use crate::inbound::http::responses::api_error::ApiError;
 use crate::inbound::http::responses::api_success::ApiSuccess;
@@ -20,19 +20,24 @@ impl From<ListAccountsError> for ApiError {
 pub async fn list_accounts<A: AdminServicePort>(
     Caller(caller): Caller,
     access_service: web::Data<A>,
-) -> Result<ApiSuccess<Vec<AccountResponseDto>>, ApiError> {
+) -> Result<ApiSuccess<Vec<ListedAccountResponseDto>>, ApiError> {
     let accounts = access_service.list_accounts(&caller).await?;
 
     Ok(ApiSuccess::new(
         StatusCode::OK,
-        accounts.iter().map(AccountResponseDto::from).collect(),
+        accounts
+            .iter()
+            .map(ListedAccountResponseDto::from)
+            .collect(),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::domain::access::entities::account::Account;
+    use crate::domain::access::ports::dto::admin::ListedAccount;
     use crate::domain::access::values::Role;
+    use crate::domain::outbox::values::enums::MessageStatus;
     use crate::domain::shared::values::email::EmailAddress;
     use crate::inbound::http::test_support::{Outcome, StubAccessService, send};
     use actix_web::test::TestRequest;
@@ -47,8 +52,14 @@ mod tests {
     async fn an_owner_gets_the_accounts() {
         let mut service = StubAccessService::owner(Outcome::Succeeds);
         service.listed = vec![
-            Account::owner(EmailAddress::new("owner@example.com").unwrap()),
-            Account::invited_admin(EmailAddress::new("new@example.com").unwrap()),
+            ListedAccount {
+                account: Account::owner(EmailAddress::new("owner@example.com").unwrap()),
+                invite_email: None,
+            },
+            ListedAccount {
+                account: Account::invited_admin(EmailAddress::new("new@example.com").unwrap()),
+                invite_email: Some(MessageStatus::Dead),
+            },
         ];
 
         let (status, body) = send(&service, get_accounts()).await;
@@ -59,6 +70,8 @@ mod tests {
         assert_eq!(data[1]["email"], "new@example.com");
         assert_eq!(data[1]["role"], "admin");
         assert_eq!(data[1]["status"], "invited");
+        assert_eq!(data[1]["invite_email"], "dead");
+        assert!(data[0]["invite_email"].is_null());
     }
 
     #[actix_web::test]
