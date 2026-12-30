@@ -4,6 +4,8 @@
 use crate::conf::test_db::{TestDb, spawn_db};
 use chrono::TimeDelta;
 use claims::{assert_matches, assert_ok};
+use jarida_lib::domain::outbox::dead_message_service::DeadMessageService;
+use jarida_lib::domain::outbox::ports::dead_messages::DeadMessageServicePort;
 use jarida_lib::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
 use jarida_lib::domain::outbox::ports::outbox_stats::OutboxStatsPort;
 use jarida_lib::domain::outbox::values::encoded_payload::EncodedPayload;
@@ -11,6 +13,10 @@ use jarida_lib::domain::outbox::values::enums::Completion;
 use jarida_lib::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 use jarida_lib::domain::outbox::values::outbox_kind::OutboxKind;
 use jarida_lib::domain::outbox::values::outbox_stats::OutboxStats;
+use jarida_lib::domain::outbox::values::redrive::{
+    DeadFilter, RedriveTarget, RedriveWindows, Redriven,
+};
+use jarida_lib::domain::shared::ids::AccountId;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::outbox_datastore::{OutboxDatastore, insert_outbox_message};
 use sqlx::Row;
@@ -699,4 +705,224 @@ async fn the_figures_count_dead_messages_and_the_recent_ones_apart() {
     assert_eq!(stats.transactional.dead_last_hour, 1);
     assert_eq!(stats.transactional.pending, 0);
     assert_eq!(stats.bulk.dead, 0);
+}
+
+const WINDOWS: RedriveWindows = RedriveWindows {
+    transactional: TimeDelta::hours(21),
+    bulk: TimeDelta::hours(20),
+};
+
+fn dead_messages(db: &TestDb) -> DeadMessageService<OutboxDatastore> {
+    DeadMessageService::new(store(db), WINDOWS)
+}
+
+/// An Active Admin, for the Audit Event of a re-drive to name.
+async fn an_admin(db: &TestDb) -> AccountId {
+    let id = AccountId::new();
+    sqlx::query(
+        "INSERT INTO accounts (id, email, role, status) VALUES ($1, $2, 'admin', 'active')",
+    )
+    .bind(id.as_uuid())
+    .bind(format!("{}@example.com", id.as_uuid()))
+    .execute(&db.pool())
+    .await
+    .expect("Failed to insert an admin.");
+    id
+}
+
+/// A message recorded `hours` ago that ended Dead, an Issue Email of `issue` if given.
+async fn dead(db: &TestDb, kind: OutboxKind, hours: i32, issue: Option<Uuid>) -> OutboxMessageId {
+    let id = record(db, kind, Uuid::new_v4()).await;
+    let payload = issue.map_or("{}".to_string(), |issue| {
+        format!(r#"{{"issue_id": "{issue}"}}"#)
+    });
+    sqlx::query(
+        "UPDATE outbox_messages SET status = 'dead', attempts = 10, outcome_reason = 'gone', \
+         last_error = 'status 503', completed_at = now(), payload = $3::jsonb, \
+         created_at = now() - make_interval(hours => $2) WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .bind(hours)
+    .bind(payload)
+    .execute(&db.pool())
+    .await
+    .expect("Failed to arrange a dead message.");
+    id
+}
+
+fn matching(kind: Option<OutboxKind>, issue: Option<Uuid>) -> RedriveTarget {
+    RedriveTarget::matching(DeadFilter::new(kind, issue).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_re_driven_message_is_claimed_again_under_its_id_with_fresh_attempts() {
+    let db = spawn_db().await;
+    let admin = an_admin(&db).await;
+    let id = dead(&db, OutboxKind::AdminInvite, 1, None).await;
+    let other = dead(&db, OutboxKind::AdminInvite, 1, None).await;
+    let target = RedriveTarget::messages(vec![id]).unwrap();
+
+    let outcome = dead_messages(&db)
+        .redrive(admin, &target, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        Redriven {
+            redriven: 1,
+            held_back: 0,
+            more: false
+        }
+    );
+    let claimed = store(&db)
+        .claim_due(10, LEASE, &OutboxKind::ALL)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_ne!(claimed[0].id, other);
+    assert_eq!((claimed[0].id, claimed[0].attempts), (id, 1));
+    let cleared: bool = sqlx::query_scalar(
+        "SELECT outcome_reason IS NULL AND completed_at IS NULL AND last_error = 'status 503' \
+         FROM outbox_messages WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .fetch_one(&db.pool())
+    .await
+    .unwrap();
+    assert!(cleared);
+
+    // Asking again finds nothing Dead, and leaves no second event.
+    let again = dead_messages(&db)
+        .redrive(admin, &target, false)
+        .await
+        .unwrap();
+    assert_eq!(again.redriven, 0);
+    let events: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT actor_account_id, details ->> 'redriven', details ->> 'ids' \
+         FROM audit_events WHERE action = 'outbox.redriven'",
+    )
+    .fetch_all(&db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        [(admin.as_uuid(), "1".into(), id.as_uuid().to_string())]
+    );
+}
+
+#[tokio::test]
+async fn messages_past_their_lanes_window_are_held_back_unless_duplicates_are_accepted() {
+    let db = spawn_db().await;
+    let admin = an_admin(&db).await;
+    let service = dead_messages(&db);
+    // Between the two windows: safe on the transactional lane only.
+    dead(&db, OutboxKind::AdminInvite, 20, None).await;
+    dead(&db, OutboxKind::AdminInvite, 22, None).await;
+    let issue = Uuid::new_v4();
+    dead(&db, OutboxKind::NewsletterIssue, 19, Some(issue)).await;
+    dead(&db, OutboxKind::NewsletterIssue, 20, Some(issue)).await;
+
+    for target in [
+        matching(Some(OutboxKind::AdminInvite), None),
+        matching(None, Some(issue)),
+    ] {
+        let held = service.redrive(admin, &target, false).await.unwrap();
+        assert_eq!((held.redriven, held.held_back), (1, 1), "{target:?}");
+        assert!(!held.more);
+
+        let accepted = service.redrive(admin, &target, true).await.unwrap();
+        assert_eq!(
+            (accepted.redriven, accepted.held_back),
+            (1, 0),
+            "{target:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_filter_re_drives_only_dead_messages_of_its_kind_and_issue() {
+    let db = spawn_db().await;
+    let admin = an_admin(&db).await;
+    let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+    let wanted = dead(&db, OutboxKind::NewsletterIssue, 1, Some(mine)).await;
+    dead(&db, OutboxKind::NewsletterIssue, 1, Some(theirs)).await;
+    dead(&db, OutboxKind::AdminInvite, 1, None).await;
+    let delivered = dead(&db, OutboxKind::NewsletterIssue, 1, Some(mine)).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET status = 'delivered' WHERE id = $1",
+        delivered,
+    )
+    .await;
+
+    let outcome = dead_messages(&db)
+        .redrive(admin, &matching(None, Some(mine)), false)
+        .await
+        .unwrap();
+
+    assert_eq!((outcome.redriven, outcome.held_back), (1, 0));
+    let pending: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM outbox_messages WHERE status = 'pending'")
+            .fetch_all(&db.pool())
+            .await
+            .unwrap();
+    assert_eq!(pending, [wanted.as_uuid()]);
+}
+
+#[tokio::test]
+async fn a_new_message_goes_out_before_a_re_driven_backlog() {
+    let db = spawn_db().await;
+    let admin = an_admin(&db).await;
+    for _ in 0..3 {
+        dead(&db, OutboxKind::ConfirmationRequest, 1, None).await;
+    }
+    dead_messages(&db)
+        .redrive(
+            admin,
+            &matching(Some(OutboxKind::ConfirmationRequest), None),
+            false,
+        )
+        .await
+        .unwrap();
+    let fresh = record(&db, OutboxKind::ConfirmationRequest, Uuid::new_v4()).await;
+
+    let claimed = store(&db)
+        .claim_due(1, LEASE, &OutboxKind::ALL)
+        .await
+        .unwrap();
+
+    assert_eq!(claimed[0].id, fresh);
+}
+
+#[tokio::test]
+async fn dead_messages_are_listed_newest_first_a_page_at_a_time() {
+    let db = spawn_db().await;
+    let service = dead_messages(&db);
+    let issue = Uuid::new_v4();
+    let old = dead(&db, OutboxKind::AdminInvite, 30, None).await;
+    let middle = dead(&db, OutboxKind::NewsletterIssue, 1, Some(issue)).await;
+    let newest = dead(&db, OutboxKind::AdminInvite, 1, None).await;
+    record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    let all = DeadFilter::new(None, None).unwrap();
+
+    let first = service.list_dead(&all, None, 2).await.unwrap();
+    assert_eq!(
+        first.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [newest, middle]
+    );
+    assert_eq!(first[1].issue_id, Some(issue));
+    assert_eq!(first[0].reason.as_deref(), Some("gone"));
+    assert!(first[0].duplicate_safe);
+
+    let second = service
+        .list_dead(&all, Some(first[1].seq), 2)
+        .await
+        .unwrap();
+    assert_eq!(second.iter().map(|m| m.id).collect::<Vec<_>>(), [old]);
+    assert!(!second[0].duplicate_safe);
+
+    let of_issue = DeadFilter::new(None, Some(issue)).unwrap();
+    let listed = service.list_dead(&of_issue, None, 10).await.unwrap();
+    assert_eq!(listed.iter().map(|m| m.id).collect::<Vec<_>>(), [middle]);
 }

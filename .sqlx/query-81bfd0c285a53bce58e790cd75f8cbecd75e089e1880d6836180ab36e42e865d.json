@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE outbox_messages\n            SET status = 'pending', attempts = 0, available_at = now(),\n                outcome_reason = NULL, completed_at = NULL, priority = greatest(priority, $7)\n            WHERE id IN (\n                SELECT id FROM outbox_messages\n                WHERE status = 'dead'\n                  AND ($1::uuid[] IS NULL OR id = ANY($1))\n                  AND ($2::text IS NULL OR kind = $2)\n                  AND ($3::uuid IS NULL OR issue_id = $3)\n                  AND ($4::float8 IS NULL OR created_at > now() - make_interval(secs => CASE kind\n                      WHEN 'newsletter_issue' THEN $5::float8 ELSE $4 END / 1000.0))\n                ORDER BY seq\n                LIMIT $6\n                FOR UPDATE SKIP LOCKED\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Text",
+        "Uuid",
+        "Float8",
+        "Float8",
+        "Int8",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81bfd0c285a53bce58e790cd75f8cbecd75e089e1880d6836180ab36e42e865d"
+}

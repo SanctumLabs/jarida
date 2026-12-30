@@ -130,8 +130,8 @@ mod tests {
     use crate::inbound::http::api::ApiV1;
     use crate::inbound::http::test_support::{
         STUB_CAUSE, StubUnsubscribeService, UnsubscribeOutcome, UnusedAccessService,
-        UnusedIssueService, UnusedNewsletterService, UnusedPublisherService, pending_sign_ups,
-        sign_up_ip_limit,
+        UnusedDeadMessageService, UnusedIssueService, UnusedNewsletterService,
+        UnusedPublisherService, pending_sign_ups, sign_up_ip_limit,
     };
     use actix_web::{App, test, web};
 
@@ -157,6 +157,7 @@ mod tests {
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
             web::Data::new(UnusedIssueService),
+            web::Data::new(UnusedDeadMessageService),
             pending_sign_ups(),
             sign_up_ip_limit(),
         )))

@@ -3,6 +3,7 @@
 //! Subscriptions, Accounts or Invites; payloads are opaque to it.
 
 pub mod alerts;
+pub mod dead_message_service;
 pub mod ports;
 pub mod retry_schedule;
 pub mod service;

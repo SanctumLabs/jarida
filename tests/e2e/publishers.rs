@@ -1527,3 +1527,62 @@ async fn unpublishing_mid_blast_discards_the_rest() {
     .unwrap();
     assert_eq!(reasons, vec!["newsletter not published".to_string()]);
 }
+
+#[tokio::test]
+async fn re_driving_a_dead_blast_reaches_only_those_still_subscribed() {
+    // Each of the three Issue Emails is rejected once, so the blast ends Dead at once.
+    let app = spawn_app().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_string_contains("Lost news"))
+        .respond_with(ResponseTemplate::new(422))
+        .up_to_n_times(3)
+        .with_priority(1)
+        .mount(app.email_server())
+        .await;
+    let readers = readers(3);
+    let (_, _, issue) = send_to_readers(&app, &readers, "Lost news").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while issue_emails(&app, "dead").await < 3 {
+        assert!(Instant::now() < deadline, "the blast did not end Dead");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // One reader leaves before the re-drive.
+    let left: Uuid = sqlx::query_scalar(
+        "SELECT s.id FROM subscriptions s JOIN subscribers r ON r.id = s.subscriber_id \
+         WHERE r.email = $1",
+    )
+    .bind(&readers[0])
+    .fetch_one(&app.get_test_db().pool())
+    .await
+    .unwrap();
+    let unsubscribed = status(
+        &app,
+        Method::POST,
+        "/subscriptions/unsubscribe",
+        None,
+        Some(json!({"token": app.unsubscribe_token(left)})),
+    )
+    .await;
+    assert_eq!(unsubscribed, 200);
+
+    let admin = login(&app, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let outcome = data(
+        &app,
+        Method::POST,
+        "/admin/outbox/dead/redrive",
+        Some(&admin),
+        Some(json!({"issue_id": issue})),
+        200,
+    )
+    .await;
+
+    assert_eq!(
+        outcome,
+        json!({"redriven": 3, "held_back": 0, "more": false})
+    );
+    app.settle_outbox().await;
+    assert_eq!(issue_emails(&app, "delivered").await, 2);
+    assert_eq!(issue_emails(&app, "discarded").await, 1);
+}

@@ -593,6 +593,31 @@ image goes straight to object storage, in three steps:
 
 `DELETE .../images/{kind}` removes the image.
 
+### Re-driving Dead messages
+
+An email that was rejected, or failed until its attempts ran out, ends Dead and is kept for
+`outbox.dead_retention_days` (30). Owners and Admins can look into Dead messages and send them
+again.
+
+| Method | Path | Body | Answers |
+|---|---|---|---|
+| `GET` | `/api/v1/admin/outbox/dead?kind=&issue_id=&before=&limit=` | | `200` Dead messages, `400` |
+| `POST` | `/api/v1/admin/outbox/dead/redrive` | `{ids}` or `{kind, issue_id}`, and `accept_duplicates` | `200` `{redriven, held_back, more}`, `400` |
+
+- **Listing** is newest first, 20 at a time (`limit`, at most 100). For the next page pass the
+  last `seq` as `before`. Each message has its `kind`, the `reason` it died, its `last_error`, and
+  the ids of what it is about, but never an address.
+- **Re-driving** takes up to 100 `ids`, or every Dead message of a `kind`, or of one Issue with
+  `issue_id`. One call re-drives at most 10,000; repeat it while `more` is `true`. An unknown field is refused.
+- **Everything checked at send time still applies**, so a re-driven message can end Discarded: its
+  Subscription has Ended, its Newsletter is not Published, its Invite has expired.
+- **Duplicates.** The email service may have accepted a message whose attempts all timed out. It
+  recognises a repeat for 24 hours, so a message is `duplicate_safe` for about its first 20 hours.
+  Older ones are counted in `held_back` and left Dead, unless `accept_duplicates` is `true`.
+- Re-driven messages go out after new transactional email, so a large re-drive never delays a
+  Confirmation Request.
+- Each call that re-drives anything is an Audit Event, `outbox.redriven`.
+
 ## Issues
 
 An Issue is one piece of writing a Newsletter sends to its Subscribers. These routes take a bearer

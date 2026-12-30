@@ -2,6 +2,8 @@ use anyhow::{Context, anyhow};
 use chrono::TimeDelta;
 use uuid::Uuid;
 
+use crate::domain::audit::AuditEvent;
+use crate::domain::outbox::ports::dead_messages::DeadMessagesPort;
 use crate::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
 use crate::domain::outbox::ports::outbox_stats::OutboxStatsPort;
 use crate::domain::outbox::values::claimed_message::ClaimedMessage;
@@ -10,7 +12,11 @@ use crate::domain::outbox::values::enums::Completion;
 use crate::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 use crate::domain::outbox::values::outbox_kind::OutboxKind;
 use crate::domain::outbox::values::outbox_stats::{LaneStats, OutboxStats};
+use crate::domain::outbox::values::redrive::{
+    DeadFilter, DeadMessage, RedriveTarget, RedriveWindows, Redriven,
+};
 use crate::infra::database::postgres_client::PostgresClient;
+use crate::outbound::datastore::audit;
 
 /// A PostgreSQL-backed implementation of the [`OutboxDatastorePort`] trait, over `outbox_messages`.
 ///
@@ -138,6 +144,161 @@ impl OutboxStatsPort for OutboxDatastore {
             }
         }
         Ok(stats)
+    }
+}
+
+/// The priority of a re-driven transactional message: after every fresh one (0), so re-driving a
+/// backlog never holds up a new Confirmation Request, and before Issue Emails (10).
+const REDRIVEN_PRIORITY: i16 = 5;
+
+/// The window of each lane in milliseconds, as the queries below take them.
+fn window_ms(windows: &RedriveWindows) -> (f64, f64) {
+    (
+        windows.transactional.num_milliseconds() as f64,
+        windows.bulk.num_milliseconds() as f64,
+    )
+}
+
+impl DeadMessagesPort for OutboxDatastore {
+    #[tracing::instrument(name = "List dead outbox messages", skip_all)]
+    async fn list(
+        &self,
+        filter: &DeadFilter,
+        before: Option<i64>,
+        limit: u32,
+        windows: &RedriveWindows,
+    ) -> Result<Vec<DeadMessage>, anyhow::Error> {
+        let (transactional_ms, bulk_ms) = window_ms(windows);
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, seq, kind, subject_id, issue_id, attempts, outcome_reason, last_error,
+                created_at, completed_at,
+                created_at > now() - make_interval(secs => CASE kind
+                    WHEN 'newsletter_issue' THEN $5::float8 ELSE $4::float8 END / 1000.0)
+                    AS "duplicate_safe!"
+            FROM outbox_messages
+            WHERE status = 'dead'
+              AND ($1::text IS NULL OR kind = $1)
+              AND ($2::uuid IS NULL OR issue_id = $2)
+              AND ($3::bigint IS NULL OR seq < $3)
+            ORDER BY seq DESC
+            LIMIT $6
+            "#,
+            filter.kind().map(|kind| kind.as_str()),
+            filter.issue_id(),
+            before,
+            transactional_ms,
+            bulk_ms,
+            i64::from(limit),
+        )
+        .fetch_all(self.client.pool())
+        .await
+        .context("failed to list dead outbox messages")?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(DeadMessage {
+                    id: row.id.into(),
+                    seq: row.seq,
+                    kind: OutboxKind::parse(&row.kind)
+                        .ok_or_else(|| anyhow!("outbox message {} has unknown kind", row.id))?,
+                    subject_id: row.subject_id,
+                    issue_id: row.issue_id,
+                    attempts: u32::try_from(row.attempts).unwrap_or(0),
+                    reason: row.outcome_reason,
+                    last_error: row.last_error,
+                    recorded_at: row.created_at,
+                    died_at: row.completed_at,
+                    duplicate_safe: row.duplicate_safe,
+                })
+            })
+            .collect()
+    }
+
+    /// Two re-drives at once take disjoint messages (`SKIP LOCKED`), so each is re-driven once.
+    /// No relay can complete a re-driven message under an old claim: a Dead one has none.
+    #[tracing::instrument(name = "Re-drive dead outbox messages", skip_all)]
+    async fn redrive(
+        &self,
+        target: &RedriveTarget,
+        windows: Option<&RedriveWindows>,
+        at_most: u32,
+        event: AuditEvent,
+    ) -> Result<Redriven, anyhow::Error> {
+        let ids: Option<Vec<Uuid>> = target
+            .ids()
+            .map(|ids| ids.iter().map(|id| id.as_uuid()).collect());
+        let kind = target.filter().and_then(DeadFilter::kind);
+        let issue_id = target.filter().and_then(DeadFilter::issue_id);
+        let (transactional_ms, bulk_ms) = windows.map(window_ms).unzip();
+
+        let mut tx = self.client.begin_transaction().await?;
+        let redriven = sqlx::query!(
+            r#"
+            UPDATE outbox_messages
+            SET status = 'pending', attempts = 0, available_at = now(),
+                outcome_reason = NULL, completed_at = NULL, priority = greatest(priority, $7)
+            WHERE id IN (
+                SELECT id FROM outbox_messages
+                WHERE status = 'dead'
+                  AND ($1::uuid[] IS NULL OR id = ANY($1))
+                  AND ($2::text IS NULL OR kind = $2)
+                  AND ($3::uuid IS NULL OR issue_id = $3)
+                  AND ($4::float8 IS NULL OR created_at > now() - make_interval(secs => CASE kind
+                      WHEN 'newsletter_issue' THEN $5::float8 ELSE $4 END / 1000.0))
+                ORDER BY seq
+                LIMIT $6
+                FOR UPDATE SKIP LOCKED
+            )
+            "#,
+            ids.as_deref(),
+            kind.map(|kind| kind.as_str()),
+            issue_id,
+            transactional_ms,
+            bulk_ms,
+            i64::from(at_most),
+            REDRIVEN_PRIORITY,
+        )
+        .execute(&mut *tx)
+        .await
+        .context("failed to re-drive dead outbox messages")?
+        .rows_affected();
+
+        let left = sqlx::query!(
+            r#"
+            SELECT count(*) FILTER (WHERE too_old) AS "held_back!",
+                count(*) FILTER (WHERE NOT too_old) AS "more!"
+            FROM (
+                SELECT $4::float8 IS NOT NULL
+                    AND created_at <= now() - make_interval(secs => CASE kind
+                        WHEN 'newsletter_issue' THEN $5::float8 ELSE $4 END / 1000.0) AS too_old
+                FROM outbox_messages
+                WHERE status = 'dead'
+                  AND ($1::uuid[] IS NULL OR id = ANY($1))
+                  AND ($2::text IS NULL OR kind = $2)
+                  AND ($3::uuid IS NULL OR issue_id = $3)
+            ) AS dead
+            "#,
+            ids.as_deref(),
+            kind.map(|kind| kind.as_str()),
+            issue_id,
+            transactional_ms,
+            bulk_ms,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to count the dead outbox messages left")?;
+
+        if redriven > 0 {
+            let event = event.with_detail("redriven", redriven.to_string());
+            audit::record(&mut tx, &event).await?;
+        }
+        tx.commit().await.context("failed to commit a re-drive")?;
+        Ok(Redriven {
+            redriven,
+            held_back: u64::try_from(left.held_back).unwrap_or(0),
+            more: left.more > 0,
+        })
     }
 }
 

@@ -1,6 +1,7 @@
 use super::validation::validate_secret;
 use crate::domain::outbox::alerts::AlertThresholds;
 use crate::domain::outbox::retry_schedule::RetrySchedule;
+use crate::domain::outbox::values::redrive::RedriveWindows;
 use chrono::TimeDelta;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -231,6 +232,19 @@ impl OutboxSettings {
         .map_err(|e| anyhow::anyhow!("outbox retry schedule: {e}"))
     }
 
+    /// How old a Dead message may be for its re-drive to be unable to send a second copy: young
+    /// enough that a whole new retry schedule ends while the email service remembers its key.
+    ///
+    /// # Errors
+    /// As [`OutboxSettings::retry_schedule`].
+    pub fn redrive_windows(&self) -> anyhow::Result<RedriveWindows> {
+        let now = TimeDelta::zero();
+        Ok(RedriveWindows {
+            transactional: self.retry_schedule()?.refund_window(now),
+            bulk: self.bulk_retry_schedule()?.refund_window(now),
+        })
+    }
+
     /// How long finished messages are kept: Delivered and Discarded ones, the same for Issue
     /// Emails, then Dead ones.
     ///
@@ -384,6 +398,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("outbox.bulk.concurrency"), "{error}");
+    }
+
+    #[test]
+    fn a_re_drive_is_safe_for_about_twenty_hours_with_the_default_schedule() {
+        let windows = defaults().redrive_windows().unwrap();
+        let hours = TimeDelta::hours(20)..TimeDelta::hours(23);
+        assert!(hours.contains(&windows.transactional), "{windows:?}");
+        assert!(hours.contains(&windows.bulk), "{windows:?}");
+        // A bulk claim holds longer, so its schedule may end later.
+        assert!(windows.bulk < windows.transactional);
     }
 
     #[test]

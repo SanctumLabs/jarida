@@ -56,11 +56,12 @@ Staff only (Owner and Admin), under `/api/v1/admin/outbox`:
 | Method | Path | |
 |---|---|---|
 | `GET` | `/dead?kind=&issue_id=&before=&limit=` | Dead messages, newest first, keyset-paged by `seq`: id, kind, subject id, Issue id, attempts, reason, last error, when recorded, when it died, and whether a re-drive is `duplicate_safe`. Never an address, payload or token. |
-| `POST` | `/dead/redrive` | `{"ids": [...]}` (at most 100) or `{"kind": ..., "issue_id": ...}`, plus `accept_duplicates` (default `false`). Answers `{redriven, held_back, more}`. |
+| `POST` | `/dead/redrive` | `{"ids": [...]}` (at most 100) or `{"kind": ..., "issue_id": ...}` (`issue_id` alone means its Issue Emails), plus `accept_duplicates` (default `false`). Answers `{redriven, held_back, more}`. |
 
 - A re-drive sets the row back to `pending`, `attempts = 0`, due now, and clears its outcome. **The id stays the same**: it is the idempotency key, and invite and verification tokens are derived from it. `last_error` is kept for whoever looks next.
 - **No rule is bypassed.** The relay delivers a re-driven message like any other, so everything checked at send time still applies: Unsubscribed, Newsletter not Published, Issue Cancelled, Invite expired or replaced, review email superseded. An old Confirmation Request or Invite will mostly end Discarded, which is right.
 - **Duplicates.** A message is `duplicate_safe` while the whole retry schedule, started now, still ends inside the email service's key retention counted from `created_at`. That is `RetrySchedule::refund_window(0)`, the bound throttle refunds already use, about 21 hours with the default settings. `created_at` is never later than the first attempt, so the bound errs towards safe. Older messages are left alone and counted in `held_back`, unless the caller sends `accept_duplicates: true`.
+- **Fresh mail first.** A re-driven transactional message gets priority 5, after new ones (0) and before Issue Emails (10). The transactional lane sends one message at a time, oldest due first, so without this a re-drive of thousands of Confirmation Requests would hold up every new one for as long as it took.
 - **By filter**, one call re-drives at most 10 000 messages in one transaction and says whether there are `more`. A filter needs at least a `kind`: there is no "everything".
 - **Audited**: one Audit Event `outbox.redriven` per call that changed anything, in the same transaction, naming the Actor, the count, the filter or ids, and `accept_duplicates`.
 - **Concurrency**: the update is conditional on `status = 'dead'`, so two Admins re-driving the same message do it once. A stale relay cannot complete it: a Dead row has no claim.

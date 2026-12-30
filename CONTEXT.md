@@ -197,7 +197,11 @@ An email the application owes someone, such as a Confirmation Request or an Invi
 _Avoid_: event, job, task, notification
 
 **Delivered / Discarded / Dead**:
-An Outbox Message's end. Delivered means the email provider accepted it. Discarded means that by the time it was due, the rules said not to send it. Dead means it could not be delivered and will not be tried again.
+An Outbox Message's end. Delivered means the email provider accepted it. Discarded means that by the time it was due, the rules said not to send it. Dead means it could not be delivered and will not be tried again, unless an Admin Re-drives it.
+
+**Re-drive**:
+An Admin making Dead Outbox Messages due again, under the same ids. They are delivered like any other, so one whose time has passed is Discarded. A message old enough that the email provider may have forgotten it is held back, because a second copy might be sent, unless the Admin accepts that.
+_Avoid_: retry (the relay's own), resend (a new Invite or verification email), replay
 
 **Review Email**:
 The Outbox Message that tells a Publisher an Admin Verified, rejected, Suspended or Reinstated them. It is recorded in the same step as the review, in the order the reviews of one Profile happen. One that is still unsent when a newer Review Email for the same Account is recorded is Discarded as superseded, so a Publisher never hears a stale decision after the current one. One already Delivered cannot be recalled: then both arrive, in order.

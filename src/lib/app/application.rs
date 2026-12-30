@@ -18,6 +18,7 @@ use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
 use crate::domain::newsletter::values::confirmation_window::ConfirmationWindow;
+use crate::domain::outbox::dead_message_service::DeadMessageService;
 use crate::domain::outbox::ports::delivery_handler::{
     BatchDeliveryHandlerPort, DeliveryHandlerPort, Serial,
 };
@@ -502,6 +503,13 @@ fn run(
             .platform_postal_address()
             .map_err(std::io::Error::other)?,
     ));
+    let dead_message_service = web::Data::new(DeadMessageService::new(
+        OutboxDatastore::new(postgres_client.clone()),
+        configuration
+            .outbox
+            .redrive_windows()
+            .map_err(std::io::Error::other)?,
+    ));
     let newsletter_service = web::Data::new(
         newsletter_service(configuration, postgres_client.clone())
             .map_err(std::io::Error::other)?,
@@ -599,6 +607,7 @@ fn run(
                 newsletter_service.clone(),
                 publisher_service.clone(),
                 issue_service.clone(),
+                dead_message_service.clone(),
                 pending_sign_ups.clone(),
                 sign_up_ip_limit.clone(),
             ))

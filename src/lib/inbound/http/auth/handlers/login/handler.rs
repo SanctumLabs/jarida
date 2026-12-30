@@ -120,6 +120,7 @@ mod tests {
             web::Data::new(UnusedNewsletterService),
             web::Data::new(UnusedPublisherService),
             web::Data::new(crate::inbound::http::test_support::UnusedIssueService),
+            web::Data::new(crate::inbound::http::test_support::UnusedDeadMessageService),
             crate::inbound::http::test_support::pending_sign_ups(),
             crate::inbound::http::test_support::sign_up_ip_limit(),
         )))
