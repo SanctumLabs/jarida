@@ -5,10 +5,12 @@ use crate::conf::test_db::{TestDb, spawn_db};
 use chrono::TimeDelta;
 use claims::{assert_matches, assert_ok};
 use jarida_lib::domain::outbox::ports::outbox_datastore::{CompleteError, OutboxDatastorePort};
+use jarida_lib::domain::outbox::ports::outbox_stats::OutboxStatsPort;
 use jarida_lib::domain::outbox::values::encoded_payload::EncodedPayload;
 use jarida_lib::domain::outbox::values::enums::Completion;
 use jarida_lib::domain::outbox::values::ids::{ClaimId, OutboxMessageId};
 use jarida_lib::domain::outbox::values::outbox_kind::OutboxKind;
+use jarida_lib::domain::outbox::values::outbox_stats::OutboxStats;
 use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::outbox_datastore::{OutboxDatastore, insert_outbox_message};
 use sqlx::Row;
@@ -625,4 +627,76 @@ async fn the_app_role_can_use_the_table() {
             .await
     );
     assert_ok!(store.find_newer(Uuid::new_v4(), &OutboxKind::ALL, 0).await);
+}
+
+#[tokio::test]
+async fn the_figures_tell_an_outage_from_a_stopped_relay() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    assert_eq!(store.stats().await.unwrap(), OutboxStats::default());
+
+    // An outage: recorded 20 minutes ago, failed, and not due again for a while.
+    let retrying = record(&db, OutboxKind::AdminInvite, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET created_at = now() - interval '20 minutes', attempts = 7, \
+         last_error = 'status 503', available_at = now() + interval '10 minutes' WHERE id = $1",
+        retrying,
+    )
+    .await;
+    let outage = store.stats().await.unwrap().transactional;
+    assert_eq!((outage.pending, outage.retrying), (1, 1));
+    assert_eq!(outage.oldest_due, TimeDelta::zero());
+    assert!(outage.oldest_pending >= TimeDelta::minutes(20));
+
+    // A stopped relay: due for 5 minutes, and one whose claim lapsed 2 minutes ago.
+    let waiting = record(&db, OutboxKind::NewsletterIssue, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET available_at = now() - interval '5 minutes' WHERE id = $1",
+        waiting,
+    )
+    .await;
+    let lapsed = record(&db, OutboxKind::NewsletterIssue, Uuid::new_v4()).await;
+    exec(
+        &db,
+        "UPDATE outbox_messages SET available_at = now() - interval '1 hour', attempts = 1, \
+         locked_until = now() - interval '2 minutes' WHERE id = $1",
+        lapsed,
+    )
+    .await;
+    let bulk = store.stats().await.unwrap().bulk;
+    assert_eq!((bulk.pending, bulk.retrying), (2, 0));
+    assert!(bulk.oldest_due >= TimeDelta::minutes(5), "{bulk:?}");
+    assert!(bulk.oldest_due < TimeDelta::minutes(6), "{bulk:?}");
+}
+
+#[tokio::test]
+async fn the_figures_count_dead_messages_and_the_recent_ones_apart() {
+    let db = spawn_db().await;
+    for (status, ago) in [
+        ("dead", "1 minute"),
+        ("dead", "2 hours"),
+        ("delivered", "1 minute"),
+        ("discarded", "1 minute"),
+    ] {
+        let id = record(&db, OutboxKind::ConfirmationRequest, Uuid::new_v4()).await;
+        sqlx::query(
+            "UPDATE outbox_messages SET status = $2, completed_at = now() - $3::text::interval \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(status)
+        .bind(ago)
+        .execute(&db.pool())
+        .await
+        .unwrap();
+    }
+
+    let stats = store(&db).stats().await.unwrap();
+
+    assert_eq!(stats.transactional.dead, 2);
+    assert_eq!(stats.transactional.dead_last_hour, 1);
+    assert_eq!(stats.transactional.pending, 0);
+    assert_eq!(stats.bulk.dead, 0);
 }

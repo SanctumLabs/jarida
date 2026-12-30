@@ -41,3 +41,7 @@ storage:
 # Development only; never reuse this key outside local development.
 outbox:
   token_key: "development-only-outbox-token-key-not-for-production-0123456789"
+
+# Development only; never reuse this token outside local development.
+monitoring:
+  metrics_token: "development-only-metrics-token-not-for-production-0123456789"

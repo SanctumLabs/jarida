@@ -1,0 +1,4 @@
+# test_support.rs is compiled only for unit tests. Most of it is stubs whose methods must never
+# run, so counting it lowers the coverage of any change that adds a method to a port.
+ignore:
+  - "src/lib/inbound/http/test_support.rs"

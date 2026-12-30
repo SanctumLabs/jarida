@@ -678,6 +678,25 @@ Audit Events: `issue.created`, `issue.updated`, `issue.deleted`, `issue.sent`,
 |---|---|---|
 | `GET` | `/health` | `200` while the server runs |
 | `GET` | `/liveness` | `200` while the database answers |
+| `GET` | `/metrics` | The outbox figures in the Prometheus text format |
+
+`/metrics` needs `Authorization: Bearer <monitoring.metrics_token>` (`APP_MONITORING__METRICS_TOKEN`):
+`401` without it, `404` while no token is configured, and `503` while the database does not answer.
+Each figure has a `lane` label, `transactional` or `bulk` (Issue Emails):
+
+| Gauge | Meaning | Rises when |
+|---|---|---|
+| `jarida_outbox_pending` | Messages not finished | there is a backlog |
+| `jarida_outbox_retrying` | Pending messages with a failed attempt | the email service fails |
+| `jarida_outbox_oldest_due_seconds` | How long the longest-due message has waited for a relay | no relay runs, or they are too slow |
+| `jarida_outbox_oldest_pending_seconds` | The age of the oldest unfinished message | the email service is down |
+| `jarida_outbox_dead` | Dead messages still kept | |
+| `jarida_outbox_dead_last_hour` | Messages that died in the last hour | messages are being given up on |
+
+The figures describe the whole deployment, so every instance answers the same: aggregate with
+`max`, never `sum`. Alert on `dead_last_hour`, not `dead`, which stays up for the 30 days Dead
+messages are kept. Each instance also logs a warning (`the outbox needs attention`) every minute a
+figure is past its threshold in `outbox.alerts`.
 
 ## Configuration
 

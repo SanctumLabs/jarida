@@ -1,4 +1,5 @@
 use super::validation::validate_secret;
+use crate::domain::outbox::alerts::AlertThresholds;
 use crate::domain::outbox::retry_schedule::RetrySchedule;
 use chrono::TimeDelta;
 use secrecy::SecretString;
@@ -54,6 +55,66 @@ pub struct OutboxSettings {
     pub token_key: Option<SecretString>,
     /// The bulk lane, which carries Issue Emails apart from transactional mail.
     pub bulk: BulkSettings,
+    /// When the state of the outbox is logged as a warning.
+    pub alerts: AlertSettings,
+}
+
+/// The check each instance makes of the outbox, warning in the log when a figure is past its
+/// threshold.
+#[derive(Debug, Deserialize, Clone)]
+pub struct AlertSettings {
+    /// How often each instance checks. At least 1.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub check_interval_seconds: u64,
+    /// Warn when a message on either lane has been due this long and no relay has taken it.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub oldest_due_seconds: u64,
+    /// Warn when a transactional message is this old and still pending.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub transactional_oldest_pending_seconds: u64,
+    /// Warn when this many messages died on one lane in the last hour.
+    #[serde(deserialize_with = "deserialize_number_from_string")]
+    pub dead_per_hour: u64,
+}
+
+impl AlertSettings {
+    /// How often to check, and the thresholds.
+    ///
+    /// # Errors
+    /// Returns an error naming the setting if one is 0 (a threshold of 0 would always warn) or
+    /// too long to count.
+    pub fn validated(&self) -> anyhow::Result<(Duration, AlertThresholds)> {
+        for (name, value) in [
+            ("check_interval_seconds", self.check_interval_seconds),
+            ("oldest_due_seconds", self.oldest_due_seconds),
+            (
+                "transactional_oldest_pending_seconds",
+                self.transactional_oldest_pending_seconds,
+            ),
+            ("dead_per_hour", self.dead_per_hour),
+        ] {
+            if value == 0 {
+                anyhow::bail!("outbox.alerts.{name} must be at least 1");
+            }
+        }
+        let seconds = |name: &str, value: u64| {
+            i64::try_from(value)
+                .ok()
+                .and_then(TimeDelta::try_seconds)
+                .ok_or_else(|| anyhow::anyhow!("outbox.alerts.{name} is too long"))
+        };
+        Ok((
+            Duration::from_secs(self.check_interval_seconds),
+            AlertThresholds {
+                oldest_due: seconds("oldest_due_seconds", self.oldest_due_seconds)?,
+                transactional_oldest_pending: seconds(
+                    "transactional_oldest_pending_seconds",
+                    self.transactional_oldest_pending_seconds,
+                )?,
+                dead_per_hour: self.dead_per_hour,
+            },
+        ))
+    }
 }
 
 /// The relay's bulk lane: Issue Emails, claimed in large batches and sent concurrently, so a
@@ -282,6 +343,12 @@ mod tests {
                 state_ttl_seconds: 30,
                 lease_seconds: 300,
             },
+            alerts: AlertSettings {
+                check_interval_seconds: 60,
+                oldest_due_seconds: 300,
+                transactional_oldest_pending_seconds: 600,
+                dead_per_hour: 10,
+            },
         }
     }
 
@@ -317,6 +384,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("outbox.bulk.concurrency"), "{error}");
+    }
+
+    #[test]
+    fn a_zero_alert_setting_is_refused_naming_it() {
+        assert!(defaults().alerts.validated().is_ok());
+        let mut alerts = defaults().alerts;
+        alerts.dead_per_hour = 0;
+        let error = alerts.validated().unwrap_err().to_string();
+        assert!(error.contains("outbox.alerts.dead_per_hour"), "{error}");
     }
 
     #[test]
