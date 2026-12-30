@@ -593,6 +593,21 @@ image goes straight to object storage, in three steps:
 
 `DELETE .../images/{kind}` removes the image.
 
+### An Issue's delivery
+
+`GET /api/v1/admin/newsletters/{id}/issues/{issue_id}/delivery`, and the same path under
+`/api/v1/publisher`, says how far an Issue's emails have got. Anyone who may manage the Newsletter
+can read it; otherwise it is `404`.
+
+```json
+{ "audience": 5000, "pending": 120, "delivered": 4850, "discarded": 25, "dead": 5 }
+```
+
+`delivered` means the email service accepted the email, not that it reached an inbox. Once the
+Issue is `sent`, the other four add up to `audience`, also after the emails themselves are deleted.
+(For Issues sent before these counts existed, emails already deleted are missing from the four.)
+Owners and Admins can re-drive the `dead` ones.
+
 ### Re-driving Dead messages
 
 An email that was rejected, or failed until its attempts ran out, ends Dead and is kept for

@@ -1541,7 +1541,7 @@ async fn re_driving_a_dead_blast_reaches_only_those_still_subscribed() {
         .mount(app.email_server())
         .await;
     let readers = readers(3);
-    let (_, _, issue) = send_to_readers(&app, &readers, "Lost news").await;
+    let (_, newsletter, issue) = send_to_readers(&app, &readers, "Lost news").await;
     let deadline = Instant::now() + Duration::from_secs(20);
     while issue_emails(&app, "dead").await < 3 {
         assert!(Instant::now() < deadline, "the blast did not end Dead");
@@ -1585,4 +1585,17 @@ async fn re_driving_a_dead_blast_reaches_only_those_still_subscribed() {
     app.settle_outbox().await;
     assert_eq!(issue_emails(&app, "delivered").await, 2);
     assert_eq!(issue_emails(&app, "discarded").await, 1);
+    let counts = data(
+        &app,
+        Method::GET,
+        &format!("/admin/newsletters/{newsletter}/issues/{issue}/delivery"),
+        Some(&admin),
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(
+        counts,
+        json!({"audience": 3, "pending": 0, "delivered": 2, "discarded": 1, "dead": 0})
+    );
 }

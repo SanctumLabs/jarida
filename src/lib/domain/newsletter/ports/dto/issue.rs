@@ -11,6 +11,22 @@ pub struct CreateIssue {
     pub body: IssueBody,
 }
 
+/// How far an Issue's emails have got. Once the Issue is Sent, the four ends add up to the
+/// Audience.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeliveryCounts {
+    /// Issue Emails recorded so far; the whole Audience once the Issue is Sent.
+    pub audience: u64,
+    /// Not finished: waiting, in flight or due a retry.
+    pub pending: u64,
+    /// The email service accepted it. Not proof that it reached an inbox.
+    pub delivered: u64,
+    /// The rules said not to send it by the time it was due.
+    pub discarded: u64,
+    /// Given up on.
+    pub dead: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum CreateIssueError {
     /// The caller is a Publisher whose Review Status allows no changes (Suspended, or not known).

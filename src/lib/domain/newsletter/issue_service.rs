@@ -15,7 +15,8 @@ use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
 use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
 use crate::domain::newsletter::permission::{may_manage, may_publish, may_write};
 use crate::domain::newsletter::ports::dto::issue::{
-    CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError, SendIssueError,
+    CancelIssueError, CreateIssue, CreateIssueError, DeliveryCounts, EditIssueError, GetIssueError,
+    SendIssueError,
 };
 use crate::domain::newsletter::ports::dto::newsletter::Page;
 use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
@@ -402,6 +403,21 @@ impl<D: IssueDatastorePort, R: IssueRendererPort> IssueServicePort for IssueServ
             .ok_or(GetIssueError::NotFound)
     }
 
+    async fn delivery(
+        &self,
+        caller: &AuthenticatedAccount,
+        newsletter_id: &NewsletterId,
+        id: &IssueId,
+    ) -> Result<DeliveryCounts, GetIssueError> {
+        self.managed(caller, newsletter_id)
+            .await?
+            .ok_or(GetIssueError::NotFound)?;
+        self.datastore
+            .delivery(newsletter_id, id)
+            .await?
+            .ok_or(GetIssueError::NotFound)
+    }
+
     async fn list(
         &self,
         caller: &AuthenticatedAccount,
@@ -430,8 +446,8 @@ mod tests {
     use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
     use crate::domain::newsletter::entities::newsletter::{Newsletter, Stamp};
     use crate::domain::newsletter::ports::dto::issue::{
-        CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
-        SendIssueError,
+        CancelIssueError, CreateIssue, CreateIssueError, DeliveryCounts, EditIssueError,
+        GetIssueError, SendIssueError,
     };
     use crate::domain::newsletter::ports::dto::newsletter::Page;
     use crate::domain::newsletter::ports::issue_datastore::{IssueDatastorePort, SaveIssueError};
@@ -628,6 +644,18 @@ mod tests {
                 .iter()
                 .find(|i| i.id() == id && i.newsletter_id() == newsletter_id)
                 .cloned())
+        }
+
+        /// Ten were owed, whichever Issue it is.
+        async fn delivery(
+            &self,
+            newsletter_id: &NewsletterId,
+            id: &IssueId,
+        ) -> Result<Option<DeliveryCounts>, anyhow::Error> {
+            Ok(self.find(newsletter_id, id).await?.map(|_| DeliveryCounts {
+                audience: 10,
+                ..Default::default()
+            }))
         }
 
         async fn list(
@@ -1347,6 +1375,32 @@ mod tests {
                 AuditAction::IssueSent,
                 AuditAction::IssueCancelled
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_those_who_manage_the_newsletter_see_its_delivery_counts() {
+        let f = fixture();
+        let me = publisher(ReviewStatus::Verified);
+        let newsletter = published_newsletter_of(&f, &me);
+        let draft = draft_in(&f, &me, &newsletter).await;
+
+        for caller in [&me, &admin()] {
+            let counts = f
+                .service
+                .delivery(caller, &newsletter, draft.id())
+                .await
+                .unwrap();
+            assert_eq!(counts.audience, 10);
+        }
+        let other = publisher(ReviewStatus::Verified);
+        assert_matches!(
+            f.service.delivery(&other, &newsletter, draft.id()).await,
+            Err(GetIssueError::NotFound)
+        );
+        assert_matches!(
+            f.service.delivery(&me, &newsletter, &IssueId::new()).await,
+            Err(GetIssueError::NotFound)
         );
     }
 }

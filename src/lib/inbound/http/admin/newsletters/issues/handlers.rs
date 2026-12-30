@@ -3,8 +3,8 @@ use crate::domain::newsletter::ports::dto::issue::{
 };
 use crate::domain::newsletter::ports::issue_service::IssueServicePort;
 use crate::inbound::http::admin::newsletters::issues::dto::{
-    CreateIssueRequestDto, IssueResponseDto, ListIssuesRequestDto, ParseIssueHttpRequestError,
-    SendIssueRequestDto, UpdateIssueRequestDto,
+    CreateIssueRequestDto, IssueDeliveryResponseDto, IssueResponseDto, ListIssuesRequestDto,
+    ParseIssueHttpRequestError, SendIssueRequestDto, UpdateIssueRequestDto,
 };
 use crate::inbound::http::admin::newsletters::issues::issue_id;
 use crate::inbound::http::auth::guard::Caller;
@@ -126,6 +126,19 @@ pub async fn get_issue<I: IssueServicePort>(
     Ok(ApiSuccess::new(StatusCode::OK, (&issue).into()))
 }
 
+/// How many of an Issue's emails were delivered, discarded or given up on, and how many are left.
+#[tracing::instrument(name = "Get issue delivery request", skip_all)]
+pub async fn get_issue_delivery<I: IssueServicePort>(
+    Caller(caller): Caller,
+    path: web::Path<(String, String)>,
+    issue_service: web::Data<I>,
+) -> Result<ApiSuccess<IssueDeliveryResponseDto>, ApiError> {
+    let (newsletter, issue) = path.into_inner();
+    let (newsletter, issue) = (newsletter_id(&newsletter)?, issue_id(&issue)?);
+    let delivery = issue_service.delivery(&caller, &newsletter, &issue).await?;
+    Ok(ApiSuccess::new(StatusCode::OK, delivery.into()))
+}
+
 /// Edits a Draft's subject or body.
 #[tracing::instrument(name = "Update issue request", skip_all)]
 pub async fn update_issue<I: IssueServicePort>(
@@ -194,8 +207,8 @@ mod tests {
     use crate::domain::newsletter::entities::issue::{Issue, IssueChanges};
     use crate::domain::newsletter::entities::newsletter::Stamp;
     use crate::domain::newsletter::ports::dto::issue::{
-        CancelIssueError, CreateIssue, CreateIssueError, EditIssueError, GetIssueError,
-        SendIssueError,
+        CancelIssueError, CreateIssue, CreateIssueError, DeliveryCounts, EditIssueError,
+        GetIssueError, SendIssueError,
     };
     use crate::domain::newsletter::ports::dto::newsletter::Page;
     use crate::domain::newsletter::ports::issue_service::IssueServicePort;
@@ -397,6 +410,25 @@ mod tests {
             }
         }
 
+        async fn delivery(
+            &self,
+            _caller: &AuthenticatedAccount,
+            _newsletter_id: &NewsletterId,
+            id: &IssueId,
+        ) -> Result<DeliveryCounts, GetIssueError> {
+            self.record(format!("delivery {}", id.as_uuid()));
+            match self.answer {
+                Answer::NotFound => Err(GetIssueError::NotFound),
+                _ => Ok(DeliveryCounts {
+                    audience: 10,
+                    pending: 1,
+                    delivered: 6,
+                    discarded: 2,
+                    dead: 1,
+                }),
+            }
+        }
+
         async fn list(
             &self,
             _caller: &AuthenticatedAccount,
@@ -446,6 +478,34 @@ mod tests {
             req,
         )
         .await
+    }
+
+    #[actix_web::test]
+    async fn an_issues_delivery_is_counted_under_both_scopes() {
+        let (newsletter, issue) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for base in [ADMIN, PUBLISHER] {
+            for (answer, expected) in [(Answer::Succeeds, 200), (Answer::NotFound, 404)] {
+                let service = StubIssueService::new(answer);
+                let uri = format!("{base}/{newsletter}/issues/{issue}/delivery");
+                let req = request("GET", &uri, None);
+                let (status, body) = if base == ADMIN {
+                    as_owner(&service, req).await
+                } else {
+                    as_publisher(&service, req).await
+                };
+
+                assert_eq!(status, expected, "{base}: {body}");
+                assert_eq!(service.calls(), [format!("delivery {issue}")]);
+                if expected == 200 {
+                    assert_eq!(
+                        body["data"],
+                        serde_json::json!({
+                            "audience": 10, "pending": 1, "delivered": 6, "discarded": 2, "dead": 1
+                        })
+                    );
+                }
+            }
+        }
     }
 
     #[actix_web::test]

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                WITH gone AS (\n                    DELETE FROM outbox_messages\n                    WHERE id IN (\n                        SELECT id FROM outbox_messages\n                        WHERE (status IN ('delivered', 'discarded')\n                               AND kind <> 'newsletter_issue'\n                               AND completed_at < now() - make_interval(secs => $1::float8))\n                           OR (status IN ('delivered', 'discarded')\n                               AND kind = 'newsletter_issue'\n                               AND completed_at < now() - make_interval(secs => $4::float8))\n                           OR (status = 'dead'\n                               AND completed_at < now() - make_interval(secs => $2::float8))\n                        LIMIT $3\n                        FOR UPDATE SKIP LOCKED\n                    )\n                    RETURNING issue_id, status\n                ),\n                counts AS (\n                    SELECT issue_id,\n                        count(*) FILTER (WHERE status = 'delivered') AS delivered,\n                        count(*) FILTER (WHERE status = 'discarded') AS discarded,\n                        count(*) FILTER (WHERE status = 'dead') AS dead\n                    FROM gone WHERE issue_id IS NOT NULL\n                    GROUP BY issue_id\n                ),\n                -- In one order, so two instances at once cannot deadlock.\n                locked AS (\n                    SELECT issue_id FROM issue_fanouts\n                    WHERE issue_id IN (SELECT issue_id FROM counts)\n                    ORDER BY issue_id\n                    FOR UPDATE\n                ),\n                kept AS (\n                    UPDATE issue_fanouts f\n                    SET forgotten_delivered = f.forgotten_delivered + c.delivered,\n                        forgotten_discarded = f.forgotten_discarded + c.discarded,\n                        forgotten_dead = f.forgotten_dead + c.dead\n                    FROM counts c JOIN locked USING (issue_id)\n                    WHERE f.issue_id = c.issue_id\n                )\n                SELECT count(*) AS \"deleted!\" FROM gone\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deleted!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Float8",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "474db053d383d519798670c0939c409ae44f0d26c2b1d8475a934dc6978969fb"
+}

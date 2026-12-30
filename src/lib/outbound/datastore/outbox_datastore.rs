@@ -44,6 +44,10 @@ impl OutboxDatastore {
     /// and they hold only ids. Idempotency doesn't depend on the row: the email service keeps
     /// the key.
     ///
+    /// The statement that deletes Issue Emails also adds how they ended to their Issue's row in
+    /// `issue_fanouts`, so an Issue's delivery counts outlive them. Counting here rather than at
+    /// each delivery keeps one row from being updated by every send of a blast.
+    ///
     /// This is housekeeping with no domain rule in it, so it is not on the port.
     #[tracing::instrument(name = "Forget finished outbox messages", skip_all)]
     pub async fn forget_finished(
@@ -57,31 +61,59 @@ impl OutboxDatastore {
         let dead_secs = dead_for.num_seconds() as f64;
         let mut forgotten = 0;
         loop {
-            let deleted = sqlx::query!(
+            let deleted = sqlx::query_scalar!(
                 r#"
-                DELETE FROM outbox_messages
-                WHERE id IN (
-                    SELECT id FROM outbox_messages
-                    WHERE (status IN ('delivered', 'discarded')
-                           AND kind <> 'newsletter_issue'
-                           AND completed_at < now() - make_interval(secs => $1::float8))
-                       OR (status IN ('delivered', 'discarded')
-                           AND kind = 'newsletter_issue'
-                           AND completed_at < now() - make_interval(secs => $4::float8))
-                       OR (status = 'dead'
-                           AND completed_at < now() - make_interval(secs => $2::float8))
-                    LIMIT $3
+                WITH gone AS (
+                    DELETE FROM outbox_messages
+                    WHERE id IN (
+                        SELECT id FROM outbox_messages
+                        WHERE (status IN ('delivered', 'discarded')
+                               AND kind <> 'newsletter_issue'
+                               AND completed_at < now() - make_interval(secs => $1::float8))
+                           OR (status IN ('delivered', 'discarded')
+                               AND kind = 'newsletter_issue'
+                               AND completed_at < now() - make_interval(secs => $4::float8))
+                           OR (status = 'dead'
+                               AND completed_at < now() - make_interval(secs => $2::float8))
+                        LIMIT $3
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING issue_id, status
+                ),
+                counts AS (
+                    SELECT issue_id,
+                        count(*) FILTER (WHERE status = 'delivered') AS delivered,
+                        count(*) FILTER (WHERE status = 'discarded') AS discarded,
+                        count(*) FILTER (WHERE status = 'dead') AS dead
+                    FROM gone WHERE issue_id IS NOT NULL
+                    GROUP BY issue_id
+                ),
+                -- In one order, so two instances at once cannot deadlock.
+                locked AS (
+                    SELECT issue_id FROM issue_fanouts
+                    WHERE issue_id IN (SELECT issue_id FROM counts)
+                    ORDER BY issue_id
+                    FOR UPDATE
+                ),
+                kept AS (
+                    UPDATE issue_fanouts f
+                    SET forgotten_delivered = f.forgotten_delivered + c.delivered,
+                        forgotten_discarded = f.forgotten_discarded + c.discarded,
+                        forgotten_dead = f.forgotten_dead + c.dead
+                    FROM counts c JOIN locked USING (issue_id)
+                    WHERE f.issue_id = c.issue_id
                 )
+                SELECT count(*) AS "deleted!" FROM gone
                 "#,
                 settled_secs,
                 dead_secs,
                 FORGET_BATCH,
                 issues_settled_secs,
             )
-            .execute(self.client.pool())
+            .fetch_one(self.client.pool())
             .await
-            .context("failed to delete finished outbox messages")?
-            .rows_affected();
+            .context("failed to delete finished outbox messages")?;
+            let deleted = u64::try_from(deleted).unwrap_or(0);
             forgotten += deleted;
             if deleted < FORGET_BATCH as u64 {
                 return Ok(forgotten);
