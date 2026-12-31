@@ -98,7 +98,7 @@ The relay already claims by kind. Run two loops in each instance:
 | bulk | `newsletter_issue` | 100 | 16 | throughput |
 
 - The startup lease check becomes `lease ≥ 2 × ceil(batch / concurrency) × send_timeout` per lane.
-- The bulk handler loads the claimed batch's Subscriptions and Subscribers in **one query**, and caches each Issue's rendition and Newsletter Status for `bulk.state_ttl_seconds` (default 30). The cache TTL is the kill switch's latency.
+- The bulk handler loads the claimed batch's Subscriptions and Subscribers in **one query**, and caches each Issue's rendition and Newsletter Status for `bulk.state_ttl_seconds` (default 2; lowered from 30 on 2026-12-31, when Cancel began to work on a Sent Issue, because 30 s was long enough for a list of a few thousand to go out anyway). The kill switch's latency is the TTL plus the batch each instance has in hand, since a batch is checked once and then sent whole: about 1.5 s for 100 single sends, 16 at a time, at ~200 ms each, and up to 70 s if every send runs into its 10 s timeout. A shorter TTL costs one Issue read and one Newsletter read per TTL per instance.
 - **Batch sends** (*user decision*: the email service will support them): the bulk lane builds the claimed batch's emails and hands them to the email service in one call (`IssueMailerPort::send_batch`), each message with its own `Idempotency-Key` (its row id). The service answers per message, and each row is completed with its own outcome, so one rejected address never fails the batch. A whole-call failure (timeout, 5xx, 429) is a retry of every message in it, which per-message keys make safe. Until the batch endpoint exists, the port's adapter falls back to concurrent single sends (16 in flight), so nothing waits on the email service.
 - Throughput: single sends at 16 concurrent ~200 ms calls give ~80 a second per instance (100 000 in ~21 minutes); batches of 100 per call cut HTTP calls a hundredfold, and the email service's rate limit then governs.
 - **Scale is unknown** (*user*, 2026-12-05), so the design is sized to degrade rather than to a number: fan-out cost is constant per chunk whatever the list size; the bulk lane's batch size and concurrency are configuration; an instance with `outbox.bulk.enabled: false` takes no bulk work; and a small list pays only for one extra worker tick. Nothing here has a cliff below ~5M Subscribers per Newsletter, where partitioning the outbox becomes worth doing.
@@ -158,7 +158,7 @@ outbox:
     enabled: true
     batch_size: 100
     concurrency: 16
-    state_ttl_seconds: 30
+    state_ttl_seconds: 2
   bulk_retention_hours: 48
 issues:
   max_body_bytes: 102400

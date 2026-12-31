@@ -700,8 +700,13 @@ answers `409`. A Dead email of a Cancelled Issue is discarded if it is re-driven
 
 Unpublishing the Newsletter (or suspending its Publisher) stops every Issue of it: one still
 `sending` becomes `cancelled`, with `cancelled_by` `null`, a `sent` one stays `sent`, and emails not
-yet delivered are discarded. Either way delivery stops within `outbox.bulk.state_ttl_seconds` (30).
-Emails to a Subscription that ends before its turn are discarded too.
+yet delivered are discarded. Emails to a
+Subscription that ends before its turn are discarded too.
+
+Neither is instant. Each instance keeps sending for up to `outbox.bulk.state_ttl_seconds` (2), and
+then finishes the batch it has in hand (up to `outbox.bulk.batch_size`, 100): usually a few seconds
+in all, longer if the email service is slow. An email already handed to the email service cannot be
+taken back.
 
 Audit Events: `issue.created`, `issue.updated`, `issue.deleted`, `issue.sent`,
 `issue.finished_sending` (Actor: the system) and `issue.cancelled`.
