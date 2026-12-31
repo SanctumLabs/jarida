@@ -1344,7 +1344,7 @@ async fn the_owner_sends_an_issue_to_its_confirmed_subscribers() {
     let sent = settled_issue(&app, &ada, &newsletter, &id).await;
     assert_eq!(sent["status"], "sent");
     assert_eq!(sent["audience_count"], 1);
-    // A Sent Issue is past Cancelling.
+    // Its only email was delivered, so there is nothing left to Cancel.
     assert_eq!(
         status(
             &app,
@@ -1526,6 +1526,68 @@ async fn unpublishing_mid_blast_discards_the_rest() {
     .await
     .unwrap();
     assert_eq!(reasons, vec!["newsletter not published".to_string()]);
+}
+
+/// The Issue is already Sent, with its emails recorded but not delivered, when it is Cancelled.
+#[tokio::test]
+async fn cancelling_a_sent_issue_mid_blast_discards_the_rest() {
+    // As above: one slow email at a time and no cache.
+    let app = spawn_app_with(|c| {
+        c.outbox.bulk.batch_size = 1;
+        c.outbox.bulk.concurrency = 1;
+        c.outbox.bulk.state_ttl_seconds = 0;
+    })
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_string_contains("Wrong news"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "slow"}))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .with_priority(1)
+        .mount(app.email_server())
+        .await;
+    let readers = readers(6);
+    let (ada, newsletter, id) = send_to_readers(&app, &readers, "Wrong news").await;
+    let sent = settled_issue(&app, &ada, &newsletter, &id).await;
+    assert_eq!(sent["status"], "sent");
+
+    let issue = format!("/publisher/newsletters/{newsletter}/issues/{id}");
+    let cancelled = data(
+        &app,
+        Method::POST,
+        &format!("{issue}/cancel"),
+        Some(&ada),
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    app.settle_outbox().await;
+
+    let counts = data(
+        &app,
+        Method::GET,
+        &format!("{issue}/delivery"),
+        Some(&ada),
+        None,
+        200,
+    )
+    .await;
+    let count = |end: &str| counts[end].as_u64().unwrap();
+    assert_eq!(count("audience"), 6);
+    assert_eq!(count("delivered") + count("discarded"), 6, "{counts}");
+    // The fan-out records all six long before the third could go out.
+    assert!(count("discarded") >= 3, "{counts}");
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT outcome_reason FROM outbox_messages WHERE status = 'discarded'",
+    )
+    .fetch_all(&app.get_test_db().pool())
+    .await
+    .unwrap();
+    assert_eq!(reasons, vec!["issue cancelled".to_string()]);
 }
 
 #[tokio::test]

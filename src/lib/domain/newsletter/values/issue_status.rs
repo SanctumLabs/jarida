@@ -1,16 +1,16 @@
 use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
-/// Where an Issue is in its life. Sent and Cancelled are final.
+/// Where an Issue is in its life. Cancelled is final, and a Sent Issue can only become Cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueStatus {
     /// Being written; editable, and sent to no one.
     Draft,
     /// Send happened: its Issue Emails are being recorded and delivered.
     Sending,
-    /// Every Issue Email owed for it has been recorded.
+    /// Every Issue Email owed for it has been recorded. They may still be on their way.
     Sent,
-    /// Stopped while Sending; Issue Emails not yet delivered are Discarded.
+    /// Stopped while Sending, or once Sent; Issue Emails not yet delivered are Discarded.
     Cancelled,
 }
 

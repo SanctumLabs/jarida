@@ -2,7 +2,8 @@
 The canonical implementation of [IssueServicePort]: writing a Newsletter's Issues.
 
 Drafts are written, edited and deleted here; Send freezes one and starts its fan-out, which a
-worker finishes (see `inbound/worker/issue_fanout.rs`); Cancel stops it.
+worker finishes (see `inbound/worker/issue_fanout.rs`); Cancel stops it, and the emails it recorded
+that have not gone out.
 */
 
 use crate::domain::access::ports::dto::authenticated_account::{
@@ -230,7 +231,18 @@ impl<D: IssueDatastorePort, R: IssueRendererPort> IssueServicePort for IssueServ
                     at: Utc::now(),
                     by: caller.account.id(),
                 })
-                .map_err(|e| CancelIssueError::NotSending(e.0))?;
+                .map_err(|e| CancelIssueError::NotSent(e.0))?;
+            // Not atomic with the write below, and it need not be: a pending email may already
+            // be in flight, so the last one can always go out just as the Cancel lands.
+            if read.status() == IssueStatus::Sent
+                && self
+                    .datastore
+                    .delivery(newsletter_id, id)
+                    .await?
+                    .is_none_or(|counts| counts.pending == 0)
+            {
+                return Err(CancelIssueError::NothingPending);
+            }
             match self
                 .datastore
                 .update(
@@ -481,6 +493,8 @@ mod tests {
         concurrent_edit: Option<IssueChanges>,
         /// The Postal Address on each owner's Publisher Profile.
         postal_addresses: Vec<(AccountId, PostalAddress)>,
+        /// How many of every Issue's emails are pending.
+        pending: u64,
     }
 
     /// Renders the Body as it is, in a `<p>`.
@@ -652,8 +666,10 @@ mod tests {
             newsletter_id: &NewsletterId,
             id: &IssueId,
         ) -> Result<Option<DeliveryCounts>, anyhow::Error> {
+            let pending = self.state.lock().unwrap().pending;
             Ok(self.find(newsletter_id, id).await?.map(|_| DeliveryCounts {
                 audience: 10,
+                pending,
                 ..Default::default()
             }))
         }
@@ -1355,7 +1371,7 @@ mod tests {
         let draft = draft_in(&f, &owner, &newsletter).await;
 
         let early = f.service.cancel(&admin(), &newsletter, draft.id()).await;
-        assert_matches!(early, Err(CancelIssueError::NotSending(IssueStatus::Draft)));
+        assert_matches!(early, Err(CancelIssueError::NotSent(IssueStatus::Draft)));
 
         f.service
             .send(&owner, &newsletter, draft.id(), draft.version())
@@ -1376,6 +1392,37 @@ mod tests {
                 AuditAction::IssueCancelled
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_sent_issue_is_cancelled_only_while_emails_are_pending() {
+        for (pending, cancellable) in [(3, true), (0, false)] {
+            let f = fixture();
+            let me = publisher(ReviewStatus::Verified);
+            let newsletter = published_newsletter_of(&f, &me);
+            let draft = draft_in(&f, &me, &newsletter).await;
+            f.service
+                .send(&me, &newsletter, draft.id(), draft.version())
+                .await
+                .unwrap();
+            {
+                let mut state = f.store.state.lock().unwrap();
+                state.issues[0].finish_sending().unwrap();
+                state.pending = pending;
+            }
+
+            let result = f.service.cancel(&me, &newsletter, draft.id()).await;
+
+            let stored = f.store.issues()[0].status();
+            if cancellable {
+                assert_eq!(result.unwrap().status(), IssueStatus::Cancelled);
+                assert_eq!(stored, IssueStatus::Cancelled);
+            } else {
+                assert_matches!(result, Err(CancelIssueError::NothingPending));
+                assert_eq!(stored, IssueStatus::Sent);
+                assert!(!f.store.actions().contains(&AuditAction::IssueCancelled));
+            }
+        }
     }
 
     #[tokio::test]

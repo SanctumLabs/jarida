@@ -65,9 +65,9 @@ impl From<CancelIssueError> for ApiError {
         match e {
             CancelIssueError::Forbidden => Self::Forbidden(e.to_string()),
             CancelIssueError::NotFound => Self::NotFound(e.to_string()),
-            CancelIssueError::NewsletterDeleted | CancelIssueError::NotSending(_) => {
-                Self::Conflict(e.to_string())
-            }
+            CancelIssueError::NewsletterDeleted
+            | CancelIssueError::NotSent(_)
+            | CancelIssueError::NothingPending => Self::Conflict(e.to_string()),
             CancelIssueError::Unknown(cause) => cause.into(),
         }
     }
@@ -173,7 +173,7 @@ pub async fn send_issue<I: IssueServicePort>(
     Ok(ApiSuccess::new(StatusCode::ACCEPTED, (&issue).into()))
 }
 
-/// Cancels a Sending Issue.
+/// Cancels an Issue that is Sending, or Sent with emails still pending.
 #[tracing::instrument(name = "Cancel issue request", skip_all)]
 pub async fn cancel_issue<I: IssueServicePort>(
     Caller(caller): Caller,
@@ -374,7 +374,7 @@ mod tests {
             match self.answer {
                 Answer::NotFound => Err(CancelIssueError::NotFound),
                 Answer::Forbidden => Err(CancelIssueError::Forbidden),
-                Answer::NotDraft => Err(CancelIssueError::NotSending(IssueStatus::Sent)),
+                Answer::NotDraft => Err(CancelIssueError::NotSent(IssueStatus::Draft)),
                 _ => Ok(Self::issue(
                     newsletter_id,
                     &IssueSubject::new("First").unwrap(),

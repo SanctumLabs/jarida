@@ -119,9 +119,13 @@ pub enum CancelIssueError {
     #[error("the newsletter is deleted")]
     NewsletterDeleted,
 
-    /// Only an Issue that is Sending can be Cancelled.
-    #[error("the issue is {0}; only a sending issue can be cancelled")]
-    NotSending(IssueStatus),
+    /// Only an Issue that is Sending or Sent can be Cancelled.
+    #[error("the issue is {0}; only a sending or sent issue can be cancelled")]
+    NotSent(IssueStatus),
+
+    /// The Issue is Sent and none of its Issue Emails is pending, so there is nothing to stop.
+    #[error("the issue is sent and none of its emails are still waiting to go out")]
+    NothingPending,
 
     #[error(transparent)]
     Unknown(#[from] anyhow::Error),

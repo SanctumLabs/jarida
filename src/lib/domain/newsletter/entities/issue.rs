@@ -2,10 +2,10 @@
 An Issue: one piece of writing a Newsletter sends to its Subscribers.
 
 An Issue is written as a Draft, and only a Draft can be edited or deleted. Send moves it to
-Sending, freezing its Rendition; it becomes Sent once every Issue Email owed for it is recorded,
-or Cancelled if stopped first: by an Account, or by the fan-out when the Newsletter stops being
-Published mid-Send. Sent and Cancelled are final. Who may do each of these is decided
-by the service, not here.
+Sending, freezing its Rendition; it becomes Sent once every Issue Email owed for it is recorded.
+It becomes Cancelled if an Account stops it, while Sending or once Sent, or if the fan-out does
+because the Newsletter stopped being Published mid-Send. Cancelled is final. Who may do each of
+these, and whether a Sent Issue has anything left to stop, is decided by the service, not here.
 */
 
 use crate::domain::access::values::PostalAddress;
@@ -165,9 +165,11 @@ impl Issue {
         Ok(())
     }
 
-    /// Stops an Issue that is Sending. What was already delivered cannot be recalled.
+    /// Stops an Issue that is Sending or Sent. What was already delivered cannot be recalled.
     pub fn cancel(&mut self, cancelled: Stamp) -> Result<(), WrongIssueStatus> {
-        self.require(IssueStatus::Sending)?;
+        if !matches!(self.status, IssueStatus::Sending | IssueStatus::Sent) {
+            return Err(WrongIssueStatus(self.status));
+        }
         self.status = IssueStatus::Cancelled;
         self.cancelled = Some(Cancellation {
             at: cancelled.at,
@@ -377,10 +379,32 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sending_issue_can_be_cancelled_or_finished() {
-        for status in [Draft, Sent, Cancelled] {
+    fn a_sending_or_sent_issue_can_be_cancelled() {
+        for status in [Sending, Sent] {
+            let mut issue = in_status(status);
+            let before = issue.version();
+            let by = stamp(3);
+
+            issue.cancel(by).unwrap();
+
+            assert_eq!(issue.status(), Cancelled);
+            assert_eq!(
+                issue.cancelled().map(|c| (c.at, c.by)),
+                Some((by.at, Some(by.by)))
+            );
+            assert_eq!(issue.version(), before.next());
+        }
+        for status in [Draft, Cancelled] {
             let mut issue = in_status(status);
             assert_eq!(issue.cancel(stamp(3)), Err(WrongIssueStatus(status)));
+            assert_eq!(issue.status(), status);
+        }
+    }
+
+    #[test]
+    fn only_a_sending_issue_can_be_finished_or_withdrawn() {
+        for status in [Draft, Sent, Cancelled] {
+            let mut issue = in_status(status);
             assert_eq!(issue.finish_sending(), Err(WrongIssueStatus(status)));
             assert_eq!(issue.withdraw(stamp(3).at), Err(WrongIssueStatus(status)));
             assert_eq!(issue.status(), status);
