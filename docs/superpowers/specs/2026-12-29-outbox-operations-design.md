@@ -86,7 +86,7 @@ This is the least valuable item here, so it comes last.
 
 ## Not in scope
 
-- **Cancel after the fan-out.** Cancel works only while an Issue is Sending, and an Issue becomes Sent when its emails are *recorded*, which takes seconds, not when they are delivered, which can take many minutes. So Cancel cannot stop most of a blast, or a re-drive; Unpublish can. This is how the approved Issues design defines Sent, so changing it is the user's decision.
+- **Cancel after the fan-out.** Cancel works only while an Issue is Sending, and an Issue becomes Sent when its emails are *recorded*, which takes seconds, not when they are delivered, which can take many minutes. So Cancel cannot stop most of a blast, or a re-drive; Unpublish can. This is how the approved Issues design defines Sent, so changing it is the user's decision. *Decided 2026-12-31: Cancel works until the emails are delivered; see "Cancel" in the [Issues design](2026-12-05-issues-design.md).*
 - In-process rates and latency histograms, dashboards, a Dead-message UI.
 
 ## Rollout: stacked pull requests

@@ -46,8 +46,10 @@ pub trait IssueServicePort: Send + Sync + Clone + 'static {
         expected: IssueVersion,
     ) -> impl Future<Output = Result<Issue, SendIssueError>> + Send;
 
-    /// Cancels an Issue that is Sending: Issue Emails not yet delivered are discarded. What was
-    /// delivered cannot be recalled.
+    /// Cancels an Issue that is Sending, or Sent with Issue Emails still pending: those are
+    /// discarded. What was delivered, or is on its way to the email service, cannot be recalled.
+    /// With nothing pending a Sent Issue is refused as [CancelIssueError::NothingPending], so
+    /// an Issue that reached its whole Audience never reads Cancelled for no effect.
     fn cancel(
         &self,
         caller: &AuthenticatedAccount,

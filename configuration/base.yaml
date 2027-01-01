@@ -154,8 +154,9 @@ outbox:
     batch_size: 100
     # Single sends in flight at once, until the email service has a batch endpoint.
     concurrency: 16
-    # How long Issue and Newsletter state is cached: a Cancel or Unpublish stops a blast within it.
-    state_ttl_seconds: 30
+    # How long Issue and Newsletter state is cached. After a Cancel or Unpublish, a blast runs on
+    # for at most this long, plus the batch each instance is sending by then.
+    state_ttl_seconds: 2
     # Must be at least 2 x ceil(batch_size / concurrency) x the send timeout.
     lease_seconds: 300
   # Every instance checks the outbox this often and logs a warning for each figure at or past its

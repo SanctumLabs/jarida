@@ -175,7 +175,7 @@ One piece of writing a Newsletter sends to its Subscribers. It has a Subject (1 
 _Avoid_: post, edition, email, campaign, broadcast
 
 **Issue Status**:
-Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped while Sending, by an Account, or by the System when its Newsletter stops being Published; Issue Emails not yet delivered are Discarded). Sent and Cancelled are final, and only a Draft can be edited or deleted.
+Where an Issue is in its life: **Draft** (being written; editable and deletable, sent to no one), **Sending** (Sent: its Issue Emails are being recorded and delivered), **Sent** (every Issue Email owed for it is recorded) or **Cancelled** (stopped by an Account while Sending, or once Sent while any Issue Email is still pending; or by the System when its Newsletter stops being Published while Sending; Issue Emails not yet delivered are Discarded). Cancelled is final, a Sent Issue can only become Cancelled, and only a Draft can be edited or deleted.
 _Avoid_: published, scheduled, archived
 
 **Send**:
@@ -191,7 +191,7 @@ The Outbox Message that owes one Issue to one Subscription. It carries that Subs
 _Avoid_: newsletter email, blast email
 
 **Delivery Counts**:
-How many of an Issue's Issue Emails are pending, Delivered, Discarded and Dead. Once the Issue is Sent they add up to its Audience, and they are kept after the Issue Emails themselves are deleted.
+How many of an Issue's Issue Emails are pending, Delivered, Discarded and Dead. Once the Issue is Sent they add up to its Audience, also if it is Cancelled after that, and they are kept after the Issue Emails themselves are deleted.
 _Avoid_: stats, analytics, open rate
 
 ### Delivery

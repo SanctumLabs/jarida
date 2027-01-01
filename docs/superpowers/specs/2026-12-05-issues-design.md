@@ -15,7 +15,7 @@ Everything else in this document is ordinary.
 
 - **Issue** (*user decision, 2026-12-05: Issue, not Post*): one piece of writing a Newsletter sends to its Subscribers. It has a Subject and a Body. CONTEXT.md already says "Newsletter Issues" in Unsubscribe Token and in the Confirmation Request delivery rule. _Avoid_: post, edition, email, campaign, broadcast.
 - **Send** (an Issue): to make an Issue go to the Newsletter's Subscribers. Deliberately not "Publish", which already means making a Newsletter Published; one verb with two meanings is the ambiguity AGENTS.md forbids. _Avoid_: publish, release, blast.
-- **Issue Status**: **Draft** (editable, sent to no one), **Sending** (Send happened; its emails are being recorded and delivered), **Sent** (every email owed for it has been recorded in the outbox), **Cancelled** (stopped while Sending; emails not yet delivered are Discarded). Sent and Cancelled are final.
+- **Issue Status**: **Draft** (editable, sent to no one), **Sending** (Send happened; its emails are being recorded and delivered), **Sent** (every email owed for it has been recorded in the outbox), **Cancelled** (stopped while Sending, or once Sent while emails are still pending; emails not yet delivered are Discarded). Cancelled is final.
 - **Audience**: the Subscriptions an Issue is owed to: those to its Newsletter that were Confirmed at or before the moment of Send. Fixed at Send. A Subscriber who Confirms a minute later gets the next Issue, not this one.
 - **Issue Email**: the Outbox Message that owes one Issue to one Subscription. It carries that Subscription's Unsubscribe Token in its link and its headers.
 
@@ -43,7 +43,7 @@ Rules:
 - **Postal Address** (*user decision*, 2026-12-05): a new required field on the Publisher Profile, printed in every Issue Email's footer. Existing Profiles have none, so Send is refused ("add a Postal Address to your Publisher Profile") until it is set; it is also required to request review from now on. Changing it does not start a Re-review (only Legal Name and Organisation do). A staff-owned Newsletter has no Publisher Profile, so it uses `issues.platform_postal_address` (my call).
 - **Send** requires the Issue to be Draft and the Newsletter to be Published. A Newsletter with no Confirmed Subscriptions can still Send; the Issue goes straight to Sent with an Audience of 0.
 - **Edits and deletes** only in Draft. Once Sending, the content is immutable, so every recipient gets the same email and the relay can cache it.
-- **Cancel** is allowed while Sending, by anyone who may manage the Newsletter. It cannot recall what was already Delivered.
+- **Cancel** is allowed by anyone who may manage the Newsletter, while Sending, and once Sent for as long as any Issue Email is pending (*user decision*, 2026-12-31). It cannot recall what was already Delivered. It was first allowed only while Sending, but that lasts seconds, until the emails are recorded, while delivering them can take many minutes: a mistaken Send was usually past Cancelling before anyone noticed, and only Unpublishing the whole Newsletter stopped it. A Sent Issue with nothing pending is refused, so one that reached its whole Audience never reads Cancelled.
 - **Rendering** happens once, at Send, through an `IssueRendererPort` (Markdown to sanitised HTML and plain text; raw HTML in the source is dropped). The domain never sees the Markdown crate. The rendition is stored with the Issue, so a later renderer change never alters an Issue already sent. Per-recipient substitution at delivery is limited to the Subscriber Name and the unsubscribe link.
 - **Size**: Gmail clips messages over ~102 KB of HTML, so a rendition over 100 KiB is refused at Send with a clear error rather than delivered clipped.
 - Every change is an Audit Event: `issue.created`, `issue.updated`, `issue.deleted`, `issue.sent`, `issue.cancelled`.
@@ -70,7 +70,7 @@ The 2026-11-10 design did this. It is atomic and simple, and fine to ~50 000 rec
    -- then, fenced by the claim: UPDATE issues SET fanout_cursor = <last id>, audience_count = audience_count + n ...
    ```
    A crash replays at most one chunk, and `dedupe_key` makes the replay insert nothing. A chunk shorter than `chunk_size` ends the fan-out: the Issue becomes Sent.
-3. **Cancel** sets Cancelled; the worker's fenced cursor update fails, it stops, and the delivery rule discards whatever was recorded but not yet sent.
+3. **Cancel** while Sending sets Cancelled; the worker's fenced cursor update fails, it stops, and the delivery rule discards whatever was recorded but not yet sent. Once Sent there is no worker to stop, and the delivery rule alone does the rest.
 
 Consequences:
 - **Audience needs `subscriptions.confirmed_at`**, which does not exist. New nullable column set by Confirm, with a check `(status = 'confirmed') = (confirmed_at IS NOT NULL)` adjusted for Ended rows. Backfill existing Confirmed rows from `updated_at` (greenfield, so this is cosmetic).
@@ -98,7 +98,7 @@ The relay already claims by kind. Run two loops in each instance:
 | bulk | `newsletter_issue` | 100 | 16 | throughput |
 
 - The startup lease check becomes `lease ≥ 2 × ceil(batch / concurrency) × send_timeout` per lane.
-- The bulk handler loads the claimed batch's Subscriptions and Subscribers in **one query**, and caches each Issue's rendition and Newsletter Status for `bulk.state_ttl_seconds` (default 30). The cache TTL is the kill switch's latency.
+- The bulk handler loads the claimed batch's Subscriptions and Subscribers in **one query**, and caches each Issue's rendition and Newsletter Status for `bulk.state_ttl_seconds` (default 2; lowered from 30 on 2026-12-31, when Cancel began to work on a Sent Issue, because 30 s was long enough for a list of a few thousand to go out anyway). The kill switch's latency is the TTL plus the batch each instance has in hand, since a batch is checked once and then sent whole: about 1.5 s for 100 single sends, 16 at a time, at ~200 ms each, and up to 70 s if every send runs into its 10 s timeout. A shorter TTL costs one Issue read and one Newsletter read per TTL per instance.
 - **Batch sends** (*user decision*: the email service will support them): the bulk lane builds the claimed batch's emails and hands them to the email service in one call (`IssueMailerPort::send_batch`), each message with its own `Idempotency-Key` (its row id). The service answers per message, and each row is completed with its own outcome, so one rejected address never fails the batch. A whole-call failure (timeout, 5xx, 429) is a retry of every message in it, which per-message keys make safe. Until the batch endpoint exists, the port's adapter falls back to concurrent single sends (16 in flight), so nothing waits on the email service.
 - Throughput: single sends at 16 concurrent ~200 ms calls give ~80 a second per instance (100 000 in ~21 minutes); batches of 100 per call cut HTTP calls a hundredfold, and the email service's rate limit then governs.
 - **Scale is unknown** (*user*, 2026-12-05), so the design is sized to degrade rather than to a number: fan-out cost is constant per chunk whatever the list size; the bulk lane's batch size and concurrency are configuration; an instance with `outbox.bulk.enabled: false` takes no bulk work; and a small list pays only for one extra worker tick. Nothing here has a cliff below ~5M Subscribers per Newsletter, where partitioning the outbox becomes worth doing.
@@ -142,7 +142,7 @@ Publisher (`/api/v1/publisher/newsletters/{id}/issues`) and admin (`/api/v1/admi
 | `PATCH` | `/issues/{issue_id}` | edit Draft (subject, body) |
 | `DELETE` | `/issues/{issue_id}` | delete Draft |
 | `POST` | `/issues/{issue_id}/send` | Send; 202 with the Issue |
-| `POST` | `/issues/{issue_id}/cancel` | Cancel while Sending |
+| `POST` | `/issues/{issue_id}/cancel` | Cancel while Sending, or Sent with emails pending |
 
 A Newsletter the caller may not manage answers 404, as today.
 
@@ -158,7 +158,7 @@ outbox:
     enabled: true
     batch_size: 100
     concurrency: 16
-    state_ttl_seconds: 30
+    state_ttl_seconds: 2
   bulk_retention_hours: 48
 issues:
   max_body_bytes: 102400

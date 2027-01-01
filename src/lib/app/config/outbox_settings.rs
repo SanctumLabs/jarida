@@ -132,7 +132,7 @@ pub struct BulkSettings {
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub concurrency: u32,
     /// How long an Issue's and its Newsletter's state is cached: how long a blast runs on after a
-    /// Cancel or Unpublish. 0 reads them every batch.
+    /// Cancel or Unpublish, besides finishing the batch in hand. 0 reads them every batch.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub state_ttl_seconds: u64,
     /// How long a claim holds a bulk message. At least
@@ -354,7 +354,7 @@ mod tests {
                 enabled: true,
                 batch_size: 100,
                 concurrency: 16,
-                state_ttl_seconds: 30,
+                state_ttl_seconds: 2,
                 lease_seconds: 300,
             },
             alerts: AlertSettings {

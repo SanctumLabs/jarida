@@ -599,21 +599,6 @@ image goes straight to object storage, in three steps:
 
 `DELETE .../images/{kind}` removes the image.
 
-### An Issue's delivery
-
-`GET /api/v1/admin/newsletters/{id}/issues/{issue_id}/delivery`, and the same path under
-`/api/v1/publisher`, says how far an Issue's emails have got. Anyone who may manage the Newsletter
-can read it; otherwise it is `404`.
-
-```json
-{ "audience": 5000, "pending": 120, "delivered": 4850, "discarded": 25, "dead": 5 }
-```
-
-`delivered` means the email service accepted the email, not that it reached an inbox. Once the
-Issue is `sent`, the other four add up to `audience`, also after the emails themselves are deleted.
-(For Issues sent before these counts existed, emails already deleted are missing from the four.)
-Owners and Admins can re-drive the `dead` ones.
-
 ### Re-driving Dead messages
 
 An email that was rejected, or failed until its attempts ran out, ends Dead and is kept for
@@ -656,6 +641,7 @@ token and are mounted twice, with the same bodies and answers: under
 | `DELETE` | `/issues/{issue_id}` | | `204`, `403`, `404`, `409` |
 | `POST` | `/issues/{issue_id}/send` | `{version}` | `202` Issue, `400`, `403`, `404`, `409` |
 | `POST` | `/issues/{issue_id}/cancel` | | `200` Issue, `403`, `404`, `409` |
+| `GET` | `/issues/{issue_id}/delivery` | | `200` counts, `404` |
 
 An Issue looks like this:
 
@@ -669,9 +655,9 @@ An Issue looks like this:
 | Status | Meaning |
 |---|---|
 | `draft` | Being written. The only status that can be edited, deleted or Sent. |
-| `sending` | Sent: its Issue Emails are being recorded in the outbox. The only status that can be Cancelled. |
-| `sent` | Every Issue Email owed for it is recorded. The last of them may still be on their way. Final. |
-| `cancelled` | Stopped while `sending`. Final. |
+| `sending` | Sent: its Issue Emails are being recorded in the outbox. |
+| `sent` | Every Issue Email owed for it is recorded. They may still be on their way, and until they are delivered it can be Cancelled. |
+| `cancelled` | Stopped before every Issue Email was delivered. Final. |
 
 - **Writing.** `subject` is 1 to 200 characters with no line breaks. `body` is Markdown, at most
   100 KiB; raw HTML in it is dropped. Both are required to create an Issue, and neither can be
@@ -707,17 +693,36 @@ headers.
 
 ### Stopping a Send
 
-`POST .../cancel` stops an Issue while it is `sending`. It cannot recall an email already delivered,
-and once the Issue is `sent` it answers `409`. A small Audience is recorded within a second or so,
-so in practice Cancel is for large ones.
+`POST .../cancel` stops an Issue while it is `sending`, and once it is `sent` for as long as any of
+its emails is `pending` (see [An Issue's delivery](#an-issues-delivery)). Emails not yet delivered
+are discarded; one already delivered cannot be recalled. A `sent` Issue with nothing `pending`
+answers `409`. A Dead email of a Cancelled Issue is discarded if it is re-driven.
 
-Unpublishing the Newsletter (or suspending its Publisher) stops an Issue in either status: one still
-`sending` becomes `cancelled`, with `cancelled_by` `null`, and emails not yet delivered are
-discarded. Either way delivery stops within `outbox.bulk.state_ttl_seconds` (30). Emails to a
+Unpublishing the Newsletter (or suspending its Publisher) stops every Issue of it: one still
+`sending` becomes `cancelled`, with `cancelled_by` `null`, a `sent` one stays `sent`, and emails not
+yet delivered are discarded. Emails to a
 Subscription that ends before its turn are discarded too.
+
+Neither is instant. Each instance keeps sending for up to `outbox.bulk.state_ttl_seconds` (2), and
+then finishes the batch it has in hand (up to `outbox.bulk.batch_size`, 100): usually a few seconds
+in all, longer if the email service is slow. An email already handed to the email service cannot be
+taken back.
 
 Audit Events: `issue.created`, `issue.updated`, `issue.deleted`, `issue.sent`,
 `issue.finished_sending` (Actor: the system) and `issue.cancelled`.
+
+### An Issue's delivery
+
+`GET /issues/{issue_id}/delivery` says how far an Issue's emails have got.
+
+```json
+{ "audience": 5000, "pending": 120, "delivered": 4850, "discarded": 25, "dead": 5 }
+```
+
+`delivered` means the email service accepted the email, not that it reached an inbox. Once the
+Issue is `sent`, the other four add up to `audience`, also after the emails themselves are deleted.
+(For Issues sent before these counts existed, emails already deleted are missing from the four.)
+Owners and Admins can [re-drive](#re-driving-dead-messages) the `dead` ones.
 
 ## Monitoring
 

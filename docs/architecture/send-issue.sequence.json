@@ -246,7 +246,7 @@
       "y": 615,
       "label": "still Published, not Cancelled, still Confirmed?",
       "variant": "default",
-      "note": "read through a 30 s cache; a no ends Discarded",
+      "note": "read through a 2 s cache; a no ends Discarded",
       "citations": [
         {
           "path": "src/lib/domain/newsletter/issue_delivery.rs",
