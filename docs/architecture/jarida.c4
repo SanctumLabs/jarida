@@ -39,6 +39,22 @@ model {
     domain = component 'Domain services' {
       technology 'ports and adapters'
       description 'Subscriptions, Newsletters, Issues, Accounts. Build entities and decide every status change'
+
+      subscriptions = component 'Subscriptions' {
+        description 'Double opt-in, the request limit, Unsubscribe and Removal'
+      }
+      newsletters = component 'Newsletters' {
+        description 'Draft, Publish, Unpublish, Delete and Restore; who may manage which; images'
+      }
+      issues = component 'Issues' {
+        description 'Write, Send and Cancel; fan-out to the Audience; the last check before each email'
+      }
+      access = component 'Accounts and Publishers' {
+        description 'Login and sessions, Admin invites, Publisher sign-up, profiles and review'
+      }
+      outbox = component 'Outbox' {
+        description 'Claims, retry schedule, Dead messages and re-drive, alert thresholds'
+      }
     }
     fanout = component 'Issue fan-out worker' {
       technology 'tokio task'
@@ -47,6 +63,33 @@ model {
     relay = component 'Outbox relay' {
       technology 'tokio tasks, one per lane'
       description 'Claims due outbox messages, sends them, retries with backoff. Transactional and bulk lanes'
+    }
+    monitor = component 'Outbox monitor' {
+      technology 'tokio task'
+      description 'Checks the outbox every minute and logs a warning when it needs a person'
+    }
+
+    // The adapters behind the domain's ports. They and the monitor are left out of the overview, which
+    // has to stay narrow enough to read on the project page.
+    datastores = component 'Datastores' {
+      technology 'sqlx'
+      description 'One transaction per change: state, Audit Event and owed emails'
+    }
+    mailer = component 'Email senders' {
+      technology 'HTTP client'
+      description 'Resend, or the log in development. Timeouts, retry budget, circuit breaker'
+    }
+    images = component 'Image store' {
+      technology 'AWS SDK'
+      description 'Pre-signed uploads; checks the stored file before using it'
+    }
+    crypto = component 'Tokens and passwords' {
+      technology 'HMAC, JWT, Argon2'
+      description 'Signs and derives tokens, hashes passwords'
+    }
+    renderer = component 'Issue renderer' {
+      technology 'Markdown to safe HTML'
+      description 'Renders an Issue once, when it is Sent'
     }
   }
 
@@ -65,9 +108,27 @@ model {
   jarida.http -> jarida.domain 'calls service ports'
   jarida.fanout -> jarida.domain 'records the next chunk'
   jarida.relay -> jarida.domain 'delivers what is due'
+  jarida.monitor -> jarida.domain 'checks the thresholds'
   jarida.domain -> db 'state, audit and owed emails in one transaction; claims with SKIP LOCKED'
   jarida.domain -> resend 'sends with a per-message Idempotency-Key'
   jarida.domain -> s3 'stores images'
+
+  jarida.http -> jarida.domain.subscriptions
+  jarida.http -> jarida.domain.newsletters
+  jarida.http -> jarida.domain.issues
+  jarida.http -> jarida.domain.access
+  jarida.http -> jarida.domain.outbox
+  jarida.fanout -> jarida.domain.issues
+  jarida.relay -> jarida.domain.outbox
+  jarida.monitor -> jarida.domain.outbox
+  jarida.domain -> jarida.datastores
+  jarida.domain -> jarida.mailer
+  jarida.domain -> jarida.images
+  jarida.domain -> jarida.crypto
+  jarida.domain -> jarida.renderer
+  jarida.datastores -> db
+  jarida.mailer -> resend
+  jarida.images -> s3
 }
 
 views {
@@ -76,9 +137,18 @@ views {
     include *
     include jarida.*
     exclude jarida
+    exclude jarida.monitor, jarida.datastores, jarida.mailer, jarida.images, jarida.crypto, jarida.renderer
     rank same {
       jarida.http, jarida.fanout, jarida.relay
     }
     autoLayout TopBottom
+  }
+
+  view components {
+    title 'jarida: inside the server'
+    include jarida.http, jarida.fanout, jarida.relay, jarida.monitor
+    include jarida.domain, jarida.domain.*
+    include jarida.datastores, jarida.mailer, jarida.images, jarida.crypto, jarida.renderer
+    autoLayout LeftRight
   }
 }
