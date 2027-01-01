@@ -26,6 +26,7 @@ pub enum AuditAction {
     NewsletterDeleted,
     NewsletterRestored,
     NewsletterPurged,
+    NewsletterSubscriptionsClosed,
     NewsletterImageUploadStarted,
     NewsletterImageChanged,
     NewsletterImageRemoved,
@@ -71,6 +72,7 @@ impl AuditAction {
             AuditAction::NewsletterDeleted => "newsletter.deleted",
             AuditAction::NewsletterRestored => "newsletter.restored",
             AuditAction::NewsletterPurged => "newsletter.purged",
+            AuditAction::NewsletterSubscriptionsClosed => "newsletter.subscriptions_closed",
             AuditAction::NewsletterImageUploadStarted => "newsletter.image_upload_started",
             AuditAction::NewsletterImageChanged => "newsletter.image_changed",
             AuditAction::NewsletterImageRemoved => "newsletter.image_removed",
@@ -247,6 +249,10 @@ mod tests {
             (AuditAction::NewsletterDeleted, "newsletter.deleted"),
             (AuditAction::NewsletterRestored, "newsletter.restored"),
             (AuditAction::NewsletterPurged, "newsletter.purged"),
+            (
+                AuditAction::NewsletterSubscriptionsClosed,
+                "newsletter.subscriptions_closed",
+            ),
             (
                 AuditAction::NewsletterImageUploadStarted,
                 "newsletter.image_upload_started",

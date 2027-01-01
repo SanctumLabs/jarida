@@ -12,11 +12,13 @@ use jarida_lib::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use jarida_lib::domain::newsletter::entities::newsletter::Newsletter;
 use jarida_lib::domain::newsletter::entities::subscriber::Subscriber;
 use jarida_lib::domain::newsletter::entities::subscription::Subscription;
+use jarida_lib::domain::newsletter::newsletter_purge::PURGE_ACTOR;
 use jarida_lib::domain::newsletter::ports::dto::newsletter::Page;
 use jarida_lib::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
     StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
+use jarida_lib::domain::newsletter::ports::newsletter_purge::{NewsletterPurgePort, PurgeStep};
 use jarida_lib::domain::newsletter::ports::subscription_datastore::{
     EndOutcome, SubscriptionDatastorePort,
 };
@@ -38,6 +40,7 @@ use jarida_lib::infra::database::postgres_client::PostgresClient;
 use jarida_lib::outbound::datastore::newsletter_datastore::NewsletterDatastore;
 use jarida_lib::outbound::datastore::subscription_datastore::SubscriptionDatastore;
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::num::NonZeroU32;
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -525,8 +528,11 @@ async fn an_expired_deleted_newsletter_is_purged_when_its_name_is_claimed() {
     assert!(purged_at <= created_at, "{purged_at} > {created_at}");
     // Reads hide it, but the store still knows it was purged.
     assert_none!(store.find(expired.id()).await.unwrap());
-    assert!(store.was_purged(expired.id()).await.unwrap());
-    assert!(!store.was_purged(claimer.id()).await.unwrap());
+    assert_eq!(
+        store.find_purged_owner(expired.id()).await.unwrap(),
+        Some(by)
+    );
+    assert_none!(store.find_purged_owner(claimer.id()).await.unwrap());
     assert_no_unmatched_changes(&db.pool()).await;
 }
 
@@ -1584,6 +1590,288 @@ async fn an_unsubscribe_racing_a_purge_ends_once() {
     .unwrap();
     let details: serde_json::Value = serde_json::from_str(&details).unwrap();
     assert_eq!(details["closed_subscriptions"], "1");
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+// The purge worker's steps.
+
+/// Takes one purge step as the worker does, Closing at most `chunk_size` Subscriptions.
+async fn purge_step(store: &NewsletterDatastore, chunk_size: u32) -> Option<PurgeStep> {
+    store
+        .purge_next(
+            &PURGE_ACTOR,
+            purgeable_before(),
+            NonZeroU32::new(chunk_size).unwrap(),
+        )
+        .await
+        .expect("Failed to take a purge step")
+}
+
+/// (action, actor_kind, actor_detail, closed_subscriptions) of the purge's Audit Events.
+async fn purge_events(db: &TestDb) -> Vec<(String, String, Option<String>, String)> {
+    sqlx::query_as(
+        "SELECT action, actor_kind, actor_detail, details ->> 'closed_subscriptions' \
+         FROM audit_events \
+         WHERE action IN ('newsletter.purged', 'newsletter.subscriptions_closed') \
+         ORDER BY occurred_at",
+    )
+    .fetch_all(&db.pool())
+    .await
+    .unwrap()
+}
+
+/// The worker purges a Newsletter past its Restore Window with no claim of its name, and Closes its
+/// Pending and Confirmed Subscriptions. Every other Newsletter and Subscription is left alone, and
+/// no email is owed for it.
+#[tokio::test]
+async fn a_purge_step_touches_only_the_permanently_deleted_newsletter() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let at = Utc::now() - TimeDelta::days(40);
+    let mut old = published(by, "Weekly Rust", at);
+    let mut restorable = published(by, "Weekly Go", at);
+    let mut unpublished = published(by, "Weekly Zig", at);
+    let live = published(by, "Weekly C", at);
+    for newsletter in [&old, &restorable, &unpublished, &live] {
+        assert_ok!(insert(&store, by, newsletter).await);
+    }
+    let pending = subscribe(&db, &reader("pending@example.com"), &old).await;
+    let confirmed = subscribe(&db, &reader("confirmed@example.com"), &old).await;
+    confirm_subscription(&db, &confirmed).await;
+    let unsubscribed = subscribe(&db, &reader("unsubscribed@example.com"), &old).await;
+    end_subscription(&db, &unsubscribed, SubscriptionStatus::Unsubscribed).await;
+    let unsubscribed_before = subscription_state(&db, &unsubscribed).await;
+    let mut kept = Vec::new();
+    for (n, newsletter) in [&restorable, &unpublished, &live].into_iter().enumerate() {
+        let kept_one = subscribe(&db, &reader(&format!("kept{n}@example.com")), newsletter).await;
+        confirm_subscription(&db, &kept_one).await;
+        kept.push(kept_one);
+    }
+
+    delete_long_ago(&store, by, &mut old).await;
+    restorable
+        .delete(by, (Utc::now() - TimeDelta::days(29)).trunc_subsecs(6))
+        .unwrap();
+    unpublished.unpublish().unwrap();
+    for (newsletter, action) in [
+        (&restorable, AuditAction::NewsletterDeleted),
+        (&unpublished, AuditAction::NewsletterUnpublished),
+    ] {
+        assert_ok!(
+            store
+                .update(
+                    newsletter,
+                    NewsletterStatus::Published,
+                    None,
+                    purgeable_before(),
+                    &event(by, action, newsletter)
+                )
+                .await
+        );
+    }
+    let emails = count(&db.pool(), "SELECT count(*) FROM outbox_messages").await;
+
+    assert_eq!(
+        purge_step(&store, 10).await,
+        Some(PurgeStep {
+            newsletter_id: *old.id(),
+            purged: true,
+            closed_subscriptions: 2,
+        })
+    );
+    assert_none!(purge_step(&store, 10).await);
+
+    assert_eq!(status_of(&db.pool(), &old).await, "purged");
+    for closed in [&pending, &confirmed] {
+        let (status, ended_at) = subscription_state(&db, closed).await;
+        assert_eq!(status, "closed");
+        assert_some!(ended_at);
+    }
+    assert_eq!(
+        subscription_state(&db, &unsubscribed).await,
+        unsubscribed_before
+    );
+    assert_eq!(status_of(&db.pool(), &restorable).await, "deleted");
+    assert_eq!(status_of(&db.pool(), &unpublished).await, "unpublished");
+    assert_eq!(status_of(&db.pool(), &live).await, "published");
+    for kept in &kept {
+        assert_eq!(
+            subscription_state(&db, kept).await,
+            ("confirmed".to_string(), None)
+        );
+    }
+    assert_eq!(
+        count(&db.pool(), "SELECT count(*) FROM outbox_messages").await,
+        emails
+    );
+    assert_eq!(
+        purge_events(&db).await,
+        [(
+            "newsletter.purged".to_string(),
+            "system".to_string(),
+            Some("newsletter_purge".to_string()),
+            "2".to_string()
+        )]
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// A long list closes over several transactions. The Newsletter is purged in the first, so one that
+/// stops halfway cannot be Restored with part of its list, and later steps finish it before any
+/// other Newsletter.
+#[tokio::test]
+async fn a_purge_that_stopped_halfway_is_finished_first() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let at = Utc::now() - TimeDelta::days(40);
+    let mut first = published(by, "Weekly Rust", at);
+    let mut second = published(by, "Weekly Go", at);
+    for newsletter in [&first, &second] {
+        assert_ok!(insert(&store, by, newsletter).await);
+    }
+    for n in 0..5 {
+        subscribe(&db, &reader(&format!("reader{n}@example.com")), &first).await;
+    }
+    delete_long_ago(&store, by, &mut first).await;
+    delete_long_ago(&store, by, &mut second).await;
+
+    let step = |newsletter: &Newsletter, purged, closed_subscriptions| {
+        Some(PurgeStep {
+            newsletter_id: *newsletter.id(),
+            purged,
+            closed_subscriptions,
+        })
+    };
+    assert_eq!(purge_step(&store, 2).await, step(&first, true, 2));
+    assert_eq!(status_of(&db.pool(), &first).await, "purged");
+    assert_eq!(purge_step(&store, 2).await, step(&first, false, 2));
+    assert_eq!(purge_step(&store, 2).await, step(&first, false, 1));
+    assert_eq!(purge_step(&store, 2).await, step(&second, true, 0));
+    assert_none!(purge_step(&store, 2).await);
+
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM subscriptions WHERE status = 'closed'"
+        )
+        .await,
+        5
+    );
+    let events: Vec<_> = purge_events(&db)
+        .await
+        .into_iter()
+        .map(|(action, _, _, closed)| (action, closed))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("newsletter.purged", "2"),
+            ("newsletter.subscriptions_closed", "2"),
+            ("newsletter.subscriptions_closed", "1"),
+            ("newsletter.purged", "0"),
+        ]
+        .map(|(action, closed)| (action.to_string(), closed.to_string()))
+    );
+    assert_no_unmatched_changes(&db.pool()).await;
+}
+
+/// A step never waits for a Newsletter another transaction holds, such as another worker's step or
+/// a Restore in flight: it takes the next one. A Restore that wins keeps its Subscriptions.
+#[tokio::test]
+async fn a_purge_step_skips_a_locked_newsletter() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    let at = Utc::now() - TimeDelta::days(40);
+    let mut held = published(by, "Weekly Rust", at);
+    let mut free = published(by, "Weekly Go", at);
+    for newsletter in [&held, &free] {
+        assert_ok!(insert(&store, by, newsletter).await);
+    }
+    let kept = subscribe(&db, &reader("reader@example.com"), &held).await;
+    delete_long_ago(&store, by, &mut held).await;
+    delete_long_ago(&store, by, &mut free).await;
+
+    let mut restore = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('jarida.actor', 'migration:test', true)")
+        .execute(&mut *restore)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE newsletters SET status = 'published', status_before_delete = NULL, \
+         deleted_at = NULL, deleted_by = NULL WHERE id = $1",
+    )
+    .bind(held.id().as_uuid())
+    .execute(&mut *restore)
+    .await
+    .unwrap();
+
+    let step = tokio::time::timeout(Duration::from_secs(5), purge_step(&store, 10))
+        .await
+        .expect("the step waited for the locked newsletter");
+    assert_eq!(step.map(|step| step.newsletter_id), Some(*free.id()));
+    assert_none!(purge_step(&store, 10).await);
+
+    restore.commit().await.unwrap();
+    assert_none!(purge_step(&store, 10).await);
+    assert_eq!(status_of(&db.pool(), &held).await, "published");
+    assert_eq!(subscription_state(&db, &kept).await.0, "pending");
+}
+
+/// Two workers at once Close every Subscription once between them.
+#[tokio::test]
+async fn concurrent_purge_workers_close_each_subscription_once() {
+    let db = spawn_db().await;
+    let store = store(&db);
+    let by = admin(&db, "ursula@example.com").await;
+    for n in 0..3 {
+        let mut newsletter =
+            published(by, &format!("Weekly {n}"), Utc::now() - TimeDelta::days(40));
+        assert_ok!(insert(&store, by, &newsletter).await);
+        for r in 0..4 {
+            subscribe(
+                &db,
+                &reader(&format!("reader{n}-{r}@example.com")),
+                &newsletter,
+            )
+            .await;
+        }
+        delete_long_ago(&store, by, &mut newsletter).await;
+    }
+
+    let drain = || {
+        let store = store.clone();
+        async move {
+            let mut closed = 0;
+            while let Some(step) = purge_step(&store, 1).await {
+                closed += step.closed_subscriptions;
+            }
+            closed
+        }
+    };
+    let (a, b) = tokio::join!(tokio::spawn(drain()), tokio::spawn(drain()));
+    // A worker stops when the other holds all that is left, so the next run picks up any remainder.
+    let rest = drain().await;
+
+    assert_eq!(a.unwrap() + b.unwrap() + rest, 12);
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM subscriptions WHERE status = 'closed'"
+        )
+        .await,
+        12
+    );
+    assert_eq!(
+        count(
+            &db.pool(),
+            "SELECT count(*) FROM audit_events WHERE action = 'newsletter.purged'"
+        )
+        .await,
+        3
+    );
     assert_no_unmatched_changes(&db.pool()).await;
 }
 

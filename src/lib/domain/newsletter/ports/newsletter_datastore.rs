@@ -97,9 +97,11 @@ pub enum ConfirmImageStoreError {
 /// A Deleted Newsletter whose Restore Window has passed is Permanently Deleted, and the datastore
 /// is told so by the `purgeable_before` of a write: every Deleted Newsletter with `deleted_at <
 /// purgeable_before` is. It frees its Newsletter Name and Slug by being purged, which the write
-/// does when the name or Slug collides, under a lock so concurrent writes cannot both claim them.
+/// does when the name or Slug collides, under a lock so concurrent writes cannot both claim them,
+/// unless the purge worker did it first (see
+/// [NewsletterPurgePort](crate::domain::newsletter::ports::newsletter_purge::NewsletterPurgePort)).
 /// A purged Newsletter is never returned by any read below, and never appears in the domain;
-/// only [Self::was_purged] tells that one existed.
+/// only [Self::find_purged_owner] tells that one existed.
 pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
     /// Asynchronously store a new Newsletter and return the Slug it was stored under.
     ///
@@ -169,13 +171,13 @@ pub trait NewsletterDatastorePort: Send + Sync + Clone + 'static {
         id: &NewsletterId,
     ) -> impl Future<Output = Result<Option<Newsletter>, anyhow::Error>> + Send;
 
-    /// Asynchronously tell whether the Newsletter was purged: it was Permanently Deleted and
-    /// [Self::find] no longer returns it. Only Restore asks, to answer that it is gone for good
-    /// rather than unknown.
-    fn was_purged(
+    /// Asynchronously find who owned a purged Newsletter: one that was Permanently Deleted and
+    /// that [Self::find] no longer returns. `None` if no purged Newsletter has this id. Only
+    /// Restore asks, to tell whoever could manage it that it is gone for good rather than unknown.
+    fn find_purged_owner(
         &self,
         id: &NewsletterId,
-    ) -> impl Future<Output = Result<bool, anyhow::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<AccountId>, anyhow::Error>> + Send;
 
     /// Asynchronously list the Published Newsletters on `page`, the most recently Published
     /// first.

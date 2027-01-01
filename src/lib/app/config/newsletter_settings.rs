@@ -8,6 +8,10 @@ pub struct NewsletterSettings {
     /// How many days after it is Deleted a Newsletter can be Restored.
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub restore_window_days: u32,
+    /// Whether this instance runs the worker that purges Newsletters whose Restore Window has
+    /// passed and Closes their Subscriptions. If it is off on every instance, that happens only
+    /// when someone claims the Newsletter's name or Slug.
+    pub purge_enabled: bool,
 }
 
 /// The longest Restore Window the server accepts, in days: ten years. Anything longer is
@@ -40,6 +44,7 @@ mod tests {
     fn the_restore_window_is_at_least_a_day() {
         let window = |days| NewsletterSettings {
             restore_window_days: days,
+            purge_enabled: true,
         };
 
         assert!(window(0).restore_window().is_err());
@@ -52,6 +57,7 @@ mod tests {
     fn the_restore_window_is_at_most_ten_years() {
         let window = |days| NewsletterSettings {
             restore_window_days: days,
+            purge_enabled: true,
         };
 
         assert!(window(3650).restore_window().is_ok());

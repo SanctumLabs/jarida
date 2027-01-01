@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM subscriptions\n            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')\n            ORDER BY id\n            FOR UPDATE",
+  "query": "SELECT id FROM newsletters\n            WHERE status = 'deleted' AND deleted_at < $1\n            ORDER BY deleted_at, id\n            LIMIT 1\n            FOR NO KEY UPDATE SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "subscriptions",
+            "table": "newsletters",
             "name": "id"
           }
         }
@@ -17,12 +17,12 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Timestamptz"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "6ef21c9b7194c29f98b020ba720727f1de814a615a6a31a9bf24f661928ae7f5"
+  "hash": "deb1d998adcc224f5c1eeb2883adc75439b546a2a848abe892ebeb7e035f100c"
 }

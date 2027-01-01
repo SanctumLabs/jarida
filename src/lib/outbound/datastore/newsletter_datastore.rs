@@ -1,6 +1,6 @@
 use crate::domain::access::ports::dto::authenticated_account::PublisherStanding;
 use crate::domain::access::values::ReviewStatus;
-use crate::domain::audit::{AuditAction, AuditEvent, Resource};
+use crate::domain::audit::{Actor, AuditAction, AuditEvent, Resource};
 use crate::domain::newsletter::entities::id::NewsletterId;
 use crate::domain::newsletter::entities::newsletter::Newsletter;
 use crate::domain::newsletter::ports::dto::newsletter::Page;
@@ -8,6 +8,7 @@ use crate::domain::newsletter::ports::newsletter_datastore::{
     ConfirmImageStoreError, NewsletterDatastorePort, SaveNewsletterError,
     StartImageUploadStoreError, UpdateNewsletterStoreError,
 };
+use crate::domain::newsletter::ports::newsletter_purge::{NewsletterPurgePort, PurgeStep};
 use crate::domain::newsletter::values::image_content_type::ImageContentType;
 use crate::domain::newsletter::values::image_kind::ImageKind;
 use crate::domain::newsletter::values::newsletter_status::NewsletterStatus;
@@ -21,7 +22,7 @@ use crate::outbound::datastore::models::newsletter_model::{Holder, NewsletterRow
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use uuid::Uuid;
 
 /// The unique index on `newsletters.name_key` over Newsletters that are not purged.
@@ -124,10 +125,10 @@ impl NewsletterDatastore {
     }
 
     /// Frees the name and Slug of a Permanently Deleted Newsletter by setting its status to
-    /// `purged`, recording a `newsletter.purged` Audit Event first. The purge is part of the claim
-    /// that `claim` records, so it has the claim's actor and time. Its Pending and Confirmed
-    /// Subscriptions close in the same transaction, and the event counts them as
-    /// `closed_subscriptions`. The caller holds the Newsletter's row lock.
+    /// `purged`, recording a `newsletter.purged` Audit Event by `actor` at `occurred_at` first. Its
+    /// Pending and Confirmed Subscriptions close in the same transaction, at most `limit` of them
+    /// if one is given, and the event counts them as `closed_subscriptions`. Returns that count.
+    /// The caller holds the Newsletter's row lock.
     #[tracing::instrument(
         name = "Purge a newsletter in the database",
         skip_all,
@@ -136,35 +137,65 @@ impl NewsletterDatastore {
     async fn purge(
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
-        claim: &AuditEvent,
-    ) -> Result<(), anyhow::Error> {
-        // The caller holds the Newsletter's row lock, and every write to its Subscriptions takes
-        // that lock first, so no Subscription can end, confirm or appear between this read and the
-        // update. Locking the rows too makes the count we record the count we change.
-        let live = sqlx::query_scalar!(
-            r#"SELECT id FROM subscriptions
-            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')
-            ORDER BY id
-            FOR UPDATE"#,
-            id,
-        )
-        .fetch_all(&mut **tx)
-        .await
-        .with_context(|| format!("failed to lock the subscriptions of newsletter {id}"))?;
-
+        actor: &Actor,
+        occurred_at: DateTime<Utc>,
+        limit: Option<NonZeroU32>,
+    ) -> Result<u64, anyhow::Error> {
+        let live = Self::lock_live_subscriptions(tx, id, limit).await?;
         let event = AuditEvent::at(
-            claim.occurred_at(),
-            claim.actor().clone(),
+            occurred_at,
+            actor.clone(),
             AuditAction::NewsletterPurged,
             Resource::newsletter(&NewsletterId::from(id)),
         )
         .with_detail("closed_subscriptions", live.len().to_string());
         audit::record(tx, &event).await?;
+        let closed = Self::close_subscriptions(tx, id, &live).await?;
 
+        sqlx::query!(
+            r#"UPDATE newsletters SET status = 'purged', updated_at = now() WHERE id = $1"#,
+            id,
+        )
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to purge newsletter {id}"))?;
+        Ok(closed)
+    }
+
+    /// Locks the Pending and Confirmed Subscriptions of Newsletter `id`, at most `limit` of them if
+    /// one is given, and returns their ids. The caller holds the Newsletter's row lock, and every
+    /// write to its Subscriptions takes that lock first, so none of them can end, confirm or
+    /// appear until the transaction ends.
+    async fn lock_live_subscriptions(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        limit: Option<NonZeroU32>,
+    ) -> Result<Vec<Uuid>, anyhow::Error> {
+        sqlx::query_scalar!(
+            r#"SELECT id FROM subscriptions
+            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')
+            ORDER BY id
+            LIMIT $2
+            FOR UPDATE"#,
+            id,
+            limit.map(|limit| i64::from(limit.get())),
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .with_context(|| format!("failed to lock the subscriptions of newsletter {id}"))
+    }
+
+    /// Closes the Subscriptions `live` of Newsletter `id`, which the caller locked and recorded an
+    /// Audit Event for, and returns how many there were.
+    async fn close_subscriptions(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        live: &[Uuid],
+    ) -> Result<u64, anyhow::Error> {
         let closed = sqlx::query!(
             r#"UPDATE subscriptions SET status = 'closed', ended_at = now(), updated_at = now()
-            WHERE newsletter_id = $1 AND status IN ('pending', 'confirmed')"#,
-            id,
+            WHERE id = ANY($1) AND status IN ('pending', 'confirmed')"#,
+            live,
         )
         .execute(&mut **tx)
         .await
@@ -175,15 +206,7 @@ impl NewsletterDatastore {
             "closed {closed} subscriptions of newsletter {id}, but recorded {}",
             live.len()
         );
-
-        sqlx::query!(
-            r#"UPDATE newsletters SET status = 'purged', updated_at = now() WHERE id = $1"#,
-            id,
-        )
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("failed to purge newsletter {id}"))?;
-        Ok(())
+        Ok(closed)
     }
 
     /// Locks the Publisher Profile of `owner` `FOR SHARE`, so that a suspension or a removal of
@@ -337,7 +360,7 @@ impl NewsletterDatastore {
             return Err(InsertFailure::NameTaken);
         }
         for holder in holders.iter().filter(|h| h.name_key == name_key) {
-            Self::purge(&mut tx, holder.id, event).await?;
+            Self::purge(&mut tx, holder.id, event.actor(), event.occurred_at(), None).await?;
         }
         holders.retain(|h| h.name_key != name_key);
 
@@ -349,7 +372,7 @@ impl NewsletterDatastore {
                 .filter(|h| h.slug == slug.as_ref())
                 .partition(|h| h.is_purgeable(purgeable_before));
             for holder in &purgeable {
-                Self::purge(&mut tx, holder.id, event).await?;
+                Self::purge(&mut tx, holder.id, event.actor(), event.occurred_at(), None).await?;
             }
             if held.is_empty() {
                 break;
@@ -508,7 +531,7 @@ impl NewsletterDatastorePort for NewsletterDatastore {
             return Err(UpdateNewsletterStoreError::NameTaken);
         }
         for holder in &others {
-            Self::purge(&mut tx, holder.id, event).await?;
+            Self::purge(&mut tx, holder.id, event.actor(), event.occurred_at(), None).await?;
         }
 
         audit::record(&mut tx, event).await?;
@@ -579,19 +602,21 @@ impl NewsletterDatastorePort for NewsletterDatastore {
     }
 
     #[tracing::instrument(
-        name = "Check whether a newsletter was purged in the database",
+        name = "Find the owner of a purged newsletter in the database",
         skip_all
     )]
-    async fn was_purged(&self, id: &NewsletterId) -> Result<bool, anyhow::Error> {
-        sqlx::query_scalar!(
-            r#"SELECT EXISTS (
-                SELECT 1 FROM newsletters WHERE id = $1 AND status = 'purged'
-            ) AS "purged!""#,
+    async fn find_purged_owner(
+        &self,
+        id: &NewsletterId,
+    ) -> Result<Option<AccountId>, anyhow::Error> {
+        let owner = sqlx::query_scalar!(
+            r#"SELECT owner_id FROM newsletters WHERE id = $1 AND status = 'purged'"#,
             id.as_uuid(),
         )
-        .fetch_one(self.client.pool())
+        .fetch_optional(self.client.pool())
         .await
-        .with_context(|| format!("failed to look up newsletter {}", id.as_uuid()))
+        .with_context(|| format!("failed to look up newsletter {}", id.as_uuid()))?;
+        Ok(owner.map(AccountId::from))
     }
 
     #[tracing::instrument(name = "List published newsletters in the database", skip_all)]
@@ -821,5 +846,82 @@ impl NewsletterDatastore {
         .map(ObjectKey::new)
         .transpose()
         .with_context(|| format!("an image of {} is stored with an invalid key", id.as_uuid()))
+    }
+}
+
+impl NewsletterPurgePort for NewsletterDatastore {
+    #[tracing::instrument(name = "Take a purge step in the database", skip_all)]
+    async fn purge_next(
+        &self,
+        actor: &Actor,
+        purgeable_before: DateTime<Utc>,
+        chunk_size: NonZeroU32,
+    ) -> Result<Option<PurgeStep>, anyhow::Error> {
+        let mut tx = self.client.begin_transaction().await?;
+
+        // Unfinished Newsletters come first, so a stopped purge is finished before the next starts.
+        let unfinished = sqlx::query_scalar!(
+            r#"SELECT n.id FROM newsletters n
+            WHERE n.status = 'purged' AND EXISTS (
+                SELECT 1 FROM subscriptions s
+                WHERE s.newsletter_id = n.id AND s.status IN ('pending', 'confirmed')
+            )
+            ORDER BY n.id
+            LIMIT 1
+            FOR NO KEY UPDATE OF n SKIP LOCKED"#,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look for purged newsletters with live subscriptions")?;
+        if let Some(id) = unfinished {
+            // Empty if another worker Closed the last of them between the look and the lock.
+            let live = Self::lock_live_subscriptions(&mut tx, id, Some(chunk_size)).await?;
+            let newsletter_id = NewsletterId::from(id);
+            if !live.is_empty() {
+                let event = AuditEvent::now(
+                    actor.clone(),
+                    AuditAction::NewsletterSubscriptionsClosed,
+                    Resource::newsletter(&newsletter_id),
+                )
+                .with_detail("closed_subscriptions", live.len().to_string());
+                audit::record(&mut tx, &event).await?;
+            }
+            let closed_subscriptions = Self::close_subscriptions(&mut tx, id, &live).await?;
+            tx.commit()
+                .await
+                .with_context(|| format!("failed to commit closing subscriptions of {id}"))?;
+            return Ok(Some(PurgeStep {
+                newsletter_id,
+                purged: false,
+                closed_subscriptions,
+            }));
+        }
+
+        // Postgres checks the condition again on the row it locks, so a Newsletter Restored since
+        // the statement began is not returned.
+        let due = sqlx::query_scalar!(
+            r#"SELECT id FROM newsletters
+            WHERE status = 'deleted' AND deleted_at < $1
+            ORDER BY deleted_at, id
+            LIMIT 1
+            FOR NO KEY UPDATE SKIP LOCKED"#,
+            purgeable_before,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look for permanently deleted newsletters")?;
+        let Some(id) = due else {
+            return Ok(None);
+        };
+        let closed_subscriptions =
+            Self::purge(&mut tx, id, actor, Utc::now(), Some(chunk_size)).await?;
+        tx.commit()
+            .await
+            .with_context(|| format!("failed to commit the purge of newsletter {id}"))?;
+        Ok(Some(PurgeStep {
+            newsletter_id: NewsletterId::from(id),
+            purged: true,
+            closed_subscriptions,
+        }))
     }
 }

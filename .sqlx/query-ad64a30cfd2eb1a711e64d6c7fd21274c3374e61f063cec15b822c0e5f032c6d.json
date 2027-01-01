@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE subscriptions SET status = 'closed', ended_at = now(), updated_at = now()\n            WHERE id = ANY($1) AND status IN ('pending', 'confirmed')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ad64a30cfd2eb1a711e64d6c7fd21274c3374e61f063cec15b822c0e5f032c6d"
+}

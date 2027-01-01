@@ -41,6 +41,7 @@ Test each module through its interface, and pick the cheapest seam that exercise
 - **Migrations that change rows in an audited table** (`accounts`, `credentials`, `invites`, `audit_events`, `newsletters`, `newsletter_images`, `subscriptions`, `subscribers`, `publisher_profiles`, `verification_tokens`, `issues`) start with `SELECT set_config('jarida.actor', 'migration:<name>', true);`, so `make db.audit.unmatched` does not report them.
 - **`outbox_messages` is deliberately unaudited** (no `record_change()` trigger). Its rows reference audited rows, and each owed email follows the Audit Event of the change that caused it.
 - **`issue_fanouts` is deliberately unaudited** for the same reason: it holds a fan-out worker's cursor and lease, which change with no Actor. The one audited write a fan-out makes, marking its Issue Sent, records an `issue.finished_sending` Audit Event from `Actor::System { process: "issue_fanout" }` (`actor_kind = 'system'`).
+- **Newsletters are purged in chunks** by the purge worker (`Actor::System { process: "newsletter_purge" }`). The `purged` status commits with the first chunk of closed Subscriptions, so a half-closed Newsletter can never be Restored. Keep that order.
 - Schema changes are new files in `migrations/`, created with `make db.migrate.add MIGRATION_NAME=<name>`. Never edit a migration that has already been applied. A migration that reshapes existing tables must carry their existing rows forward.
 
 ## Running locally

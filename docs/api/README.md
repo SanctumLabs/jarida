@@ -466,6 +466,8 @@ does not allow (for example publishing a Deleted one). Publishers use the same r
   and its name is free to use again. Deleting is allowed from Draft, Published and Unpublished,
   and `restore` returns the Newsletter to the status it had when it was deleted. The admin
   responses carry `status`, `restorable_until` and `permanently_deleted`.
+- **Purging** follows within about an hour: the Newsletter leaves every list, `GET` answers `404`,
+  and its Subscriptions are `closed`. `restore` still answers `410`.
 
 A Newsletter's `status` is `draft`, `published`, `unpublished` or `deleted`:
 
@@ -565,9 +567,16 @@ end it without the Subscriber's token.
   existing status, writes nothing and records no Audit Event.
 
 Audit Events: `subscription.unsubscribed` (Actor: the Subscriber), `subscription.removed` (Actor:
-the Account). When a Permanently Deleted Newsletter is purged (its Name or Slug is claimed again) its
-Pending and Confirmed Subscriptions become `closed`, and the one `newsletter.purged` event carries a `closed_subscriptions` count in
-its details.
+the Account). When a Permanently Deleted Newsletter is purged, its Pending and Confirmed
+Subscriptions become `closed`. No email is sent. Two things purge one:
+
+- The purge worker, at startup and then hourly (Actor: the system). It closes 1000 Subscriptions per
+  transaction: the first ones with a `newsletter.purged` event, and each later 1000 with a
+  `newsletter.subscriptions_closed` event.
+- Someone claiming its Name or Slug first (Actor: the Account). All its Subscriptions close in that
+  transaction, with one `newsletter.purged` event.
+
+Each event carries a `closed_subscriptions` count in its details, of what its transaction closed.
 
 ### Newsletter images
 
@@ -759,7 +768,8 @@ newsletter settings are:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. From 1 to 3650. |
+| `newsletters.restore_window_days` | `30` | Days a Deleted Newsletter can be Restored. From 1 to 3650. Shortening it purges every Newsletter it newly covers at the next startup, for good. |
+| `newsletters.purge_enabled` | `true` | Whether this instance runs the purge worker. Off on every instance, a Permanently Deleted Newsletter is purged only when its Name or Slug is claimed. |
 | `storage.endpoint` | none (AWS S3) | URL of an S3-compatible store such as Ministack. |
 | `storage.region` | `eu-west-1` | |
 | `storage.bucket` | `jarida-media` | Bucket the images are stored in. |

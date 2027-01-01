@@ -496,13 +496,15 @@ where
         for _ in 0..ATTEMPTS {
             let Some(mut newsletter) = self.datastore.find(id).await? else {
                 // Reads hide a purged Newsletter, but it was Permanently Deleted, not never there.
-                // Its row no longer says whose it was, so only staff, who may manage every
-                // Newsletter, are told.
-                return Err(if staff && self.datastore.was_purged(id).await? {
-                    RestoreNewsletterError::PermanentlyDeleted
-                } else {
-                    RestoreNewsletterError::NotFound
-                });
+                // Only staff, who may manage every Newsletter, and its Owner are told.
+                let owner = self.datastore.find_purged_owner(id).await?;
+                return Err(
+                    if owner.is_some_and(|owner| staff || owner == caller.account.id()) {
+                        RestoreNewsletterError::PermanentlyDeleted
+                    } else {
+                        RestoreNewsletterError::NotFound
+                    },
+                );
             };
             if !may_manage(caller, &newsletter) {
                 return Err(RestoreNewsletterError::NotFound);
@@ -1210,8 +1212,16 @@ mod tests {
             Ok(state.live().find(|n| n.id() == id).cloned())
         }
 
-        async fn was_purged(&self, id: &NewsletterId) -> Result<bool, anyhow::Error> {
-            Ok(self.is_purged(id))
+        async fn find_purged_owner(
+            &self,
+            id: &NewsletterId,
+        ) -> Result<Option<AccountId>, anyhow::Error> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .newsletters
+                .iter()
+                .find(|s| s.purged && s.newsletter.id() == id)
+                .map(|s| *s.newsletter.owner_id()))
         }
 
         async fn start_image_upload(
@@ -2994,6 +3004,26 @@ mod tests {
         assert_eq!(
             f.datastore.find(live.id()).await.unwrap().unwrap().status(),
             NewsletterStatus::Published
+        );
+    }
+
+    /// The purge worker purges on a timer, so what a Publisher is told about their own Newsletter
+    /// must not depend on whether it has run.
+    #[tokio::test]
+    async fn a_publisher_is_told_their_own_purged_newsletter_is_permanently_deleted() {
+        let f = fixture();
+        let bob = publisher(&f, ReviewStatus::Verified);
+        let mut old = created_as(&f, &bob, "Weekly Rust").await;
+        old.delete(bob.account.id(), Utc::now() - TimeDelta::days(31))
+            .unwrap();
+        for stored in &mut f.datastore.state.lock().unwrap().newsletters {
+            stored.newsletter = old.clone();
+            stored.purged = true;
+        }
+
+        assert_matches!(
+            f.service.restore(&bob, old.id()).await,
+            Err(RestoreNewsletterError::PermanentlyDeleted)
         );
     }
 
