@@ -1,0 +1,326 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "legend": {
+      "entries": {
+        "dashed": {
+          "label": "an email arrives"
+        }
+      }
+    },
+    "title": "jarida: from Subscribe to Unsubscribe",
+    "locale": "en",
+    "output": "docs/diagrams/subscribe.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/SanctumLabs/jarida",
+      "provider": "github",
+      "revision": "8f129eb40815f572bf955135041d4c9bf30d5cad"
+    }
+  },
+  "participants": [
+    {
+      "id": "reader",
+      "type": "frontend",
+      "label": "Reader",
+      "sublabel": "browser and mailbox",
+      "sources": [
+        {
+          "path": "src/lib/inbound/http/newsletters/handlers/subscribe/handler.rs",
+          "line": 39,
+          "end_line": 52
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Subscription service",
+      "sublabel": "HTTP handler + domain",
+      "sources": [
+        {
+          "path": "src/lib/domain/newsletter/service.rs",
+          "line": 167,
+          "end_line": 274
+        }
+      ]
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "subscriptions, tokens, outbox",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/subscription_datastore.rs",
+          "line": 422,
+          "end_line": 479
+        }
+      ]
+    },
+    {
+      "id": "relay",
+      "type": "backend",
+      "label": "Outbox relay",
+      "sublabel": "transactional lane",
+      "sources": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 97,
+          "end_line": 142
+        }
+      ]
+    },
+    {
+      "id": "resend",
+      "type": "external",
+      "label": "Resend",
+      "sublabel": "email API",
+      "sources": [
+        {
+          "path": "src/lib/outbound/email/resend_email_sender.rs",
+          "line": 211,
+          "end_line": 230
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 300,
+      "label": "Subscribe (one request)"
+    },
+    {
+      "from": 310,
+      "to": 530,
+      "label": "Confirmation email (background)"
+    },
+    {
+      "from": 540,
+      "to": 680,
+      "label": "Confirm"
+    },
+    {
+      "from": 690,
+      "to": 825,
+      "label": "Unsubscribe"
+    }
+  ],
+  "messages": [
+    {
+      "id": "ask",
+      "from": "reader",
+      "to": "api",
+      "y": 180,
+      "label": "POST .../subscriptions",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/newsletters/handlers/subscribe/handler.rs",
+          "line": 39,
+          "end_line": 52
+        }
+      ]
+    },
+    {
+      "id": "save",
+      "from": "api",
+      "to": "db",
+      "y": 225,
+      "label": "Pending + token + audit + owed email",
+      "variant": "default",
+      "note": "one transaction; over 3 requests an hour is refused with 429",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/subscription_datastore.rs",
+          "line": 422,
+          "end_line": 479
+        }
+      ]
+    },
+    {
+      "id": "ack",
+      "from": "api",
+      "to": "reader",
+      "y": 285,
+      "label": "202 Accepted",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/newsletters/handlers/subscribe/handler.rs",
+          "line": 39,
+          "end_line": 52
+        }
+      ]
+    },
+    {
+      "id": "claim",
+      "from": "relay",
+      "to": "db",
+      "y": 335,
+      "label": "claim the message (SKIP LOCKED, lease)",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 373,
+          "end_line": 431
+        }
+      ]
+    },
+    {
+      "id": "check",
+      "from": "relay",
+      "to": "db",
+      "y": 370,
+      "label": "still Pending and not expired?",
+      "variant": "default",
+      "note": "a no ends Discarded; nothing is sent",
+      "citations": [
+        {
+          "path": "src/lib/domain/newsletter/delivery_handler.rs",
+          "line": 43,
+          "end_line": 95
+        }
+      ]
+    },
+    {
+      "id": "mail",
+      "from": "relay",
+      "to": "resend",
+      "y": 425,
+      "label": "send with Idempotency-Key",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/outbound/email/resend_email_sender.rs",
+          "line": 211,
+          "end_line": 230
+        }
+      ]
+    },
+    {
+      "id": "link",
+      "from": "resend",
+      "to": "reader",
+      "y": 465,
+      "label": "email with the confirmation link",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/outbound/email/resend_email_sender.rs",
+          "line": 78,
+          "end_line": 97
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "from": "relay",
+      "to": "db",
+      "y": 505,
+      "label": "Delivered, or retry with backoff",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 172,
+          "end_line": 206
+        }
+      ]
+    },
+    {
+      "id": "confirm",
+      "from": "reader",
+      "to": "api",
+      "y": 565,
+      "label": "GET .../confirm?token=...",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/subscriptions/handlers/confirm/handler.rs",
+          "line": 37,
+          "end_line": 48
+        }
+      ]
+    },
+    {
+      "id": "confirmed",
+      "from": "api",
+      "to": "db",
+      "y": 605,
+      "label": "Pending becomes Confirmed + audit",
+      "variant": "default",
+      "note": "the moment is stored: it decides which Issues they get",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/subscription_datastore.rs",
+          "line": 580,
+          "end_line": 681
+        }
+      ]
+    },
+    {
+      "id": "ok",
+      "from": "api",
+      "to": "reader",
+      "y": 660,
+      "label": "200, or 410 once expired",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/subscriptions/handlers/confirm/handler.rs",
+          "line": 25,
+          "end_line": 35
+        }
+      ]
+    },
+    {
+      "id": "leave",
+      "from": "reader",
+      "to": "api",
+      "y": 740,
+      "label": "one-click POST, or the unsubscribe page",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/subscriptions/handlers/unsubscribe/one_click.rs",
+          "line": 44,
+          "end_line": 68
+        }
+      ]
+    },
+    {
+      "id": "ended",
+      "from": "api",
+      "to": "db",
+      "y": 775,
+      "label": "Unsubscribed + audit",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/subscription_datastore.rs",
+          "line": 790,
+          "end_line": 883
+        }
+      ]
+    },
+    {
+      "id": "bye",
+      "from": "api",
+      "to": "reader",
+      "y": 810,
+      "label": "200",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/subscriptions/handlers/unsubscribe/one_click.rs",
+          "line": 44,
+          "end_line": 68
+        }
+      ]
+    }
+  ]
+}

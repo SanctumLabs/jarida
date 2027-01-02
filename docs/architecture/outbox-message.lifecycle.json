@@ -1,0 +1,221 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "jarida: the life of an owed email",
+    "locale": "en",
+    "output": "docs/diagrams/outbox-message.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/SanctumLabs/jarida",
+      "provider": "github",
+      "revision": "8f129eb40815f572bf955135041d4c9bf30d5cad"
+    }
+  },
+  "mainPath": [
+    "due",
+    "claimed",
+    "delivered"
+  ],
+  "states": [
+    {
+      "id": "due",
+      "type": "start",
+      "label": "Due",
+      "sublabel": "recorded with its cause",
+      "tag": "pending",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 346,
+          "end_line": 369
+        }
+      ]
+    },
+    {
+      "id": "claimed",
+      "type": "active",
+      "label": "Claimed",
+      "sublabel": "leased to one relay",
+      "tag": "pending",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 373,
+          "end_line": 431
+        }
+      ]
+    },
+    {
+      "id": "delivered",
+      "type": "success",
+      "label": "Delivered",
+      "sublabel": "Resend accepted it",
+      "tag": "final",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 445,
+          "end_line": 458
+        }
+      ]
+    },
+    {
+      "id": "waiting",
+      "type": "waiting",
+      "label": "Waiting",
+      "sublabel": "10 s, doubling to 1 h",
+      "tag": "pending",
+      "sources": [
+        {
+          "path": "src/lib/domain/outbox/retry_schedule.rs",
+          "line": 89,
+          "end_line": 99
+        }
+      ]
+    },
+    {
+      "id": "discarded",
+      "type": "neutral",
+      "label": "Discarded",
+      "sublabel": "no longer wanted",
+      "tag": "final",
+      "sources": [
+        {
+          "path": "src/lib/domain/newsletter/issue_delivery.rs",
+          "line": 111,
+          "end_line": 127
+        }
+      ]
+    },
+    {
+      "id": "dead",
+      "type": "failure",
+      "label": "Dead",
+      "sublabel": "kept for 30 days",
+      "tag": "needs a person",
+      "sources": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 144,
+          "end_line": 170
+        }
+      ]
+    }
+  ],
+  "transitions": [
+    {
+      "id": "due-claimed",
+      "from": "due",
+      "to": "claimed",
+      "label": "claim, attempt + 1",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 373,
+          "end_line": 431
+        }
+      ]
+    },
+    {
+      "id": "claimed-delivered",
+      "from": "claimed",
+      "to": "delivered",
+      "label": "sent",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 172,
+          "end_line": 206
+        }
+      ]
+    },
+    {
+      "id": "claimed-due",
+      "from": "claimed",
+      "to": "due",
+      "label": "lease ran out",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 373,
+          "end_line": 431
+        }
+      ],
+      "detail": "The relay died or hung, so another may claim it"
+    },
+    {
+      "id": "claimed-waiting",
+      "from": "claimed",
+      "to": "waiting",
+      "label": "timeout, 5xx or 429",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 172,
+          "end_line": 206
+        }
+      ]
+    },
+    {
+      "id": "waiting-due",
+      "from": "waiting",
+      "to": "due",
+      "label": "wait is over",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 373,
+          "end_line": 431
+        }
+      ]
+    },
+    {
+      "id": "claimed-discarded",
+      "from": "claimed",
+      "to": "discarded",
+      "label": "Cancelled or unsubscribed",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/newsletter/issue_delivery.rs",
+          "line": 111,
+          "end_line": 127
+        }
+      ]
+    },
+    {
+      "id": "claimed-dead",
+      "from": "claimed",
+      "to": "dead",
+      "label": "refused, or 10 tries",
+      "variant": "security",
+      "citations": [
+        {
+          "path": "src/lib/domain/outbox/service.rs",
+          "line": 172,
+          "end_line": 206
+        }
+      ]
+    },
+    {
+      "id": "dead-due",
+      "from": "dead",
+      "to": "due",
+      "label": "an Admin re-drives it",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/outbox_datastore.rs",
+          "line": 253,
+          "end_line": 334
+        }
+      ]
+    }
+  ]
+}
