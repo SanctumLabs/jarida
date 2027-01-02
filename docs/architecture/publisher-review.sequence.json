@@ -1,0 +1,323 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "legend": {
+      "entries": {
+        "dashed": {
+          "label": "an email arrives"
+        },
+        "security": {
+          "label": "an Admin decides"
+        }
+      }
+    },
+    "title": "jarida: from sign-up to a Published Newsletter",
+    "locale": "en",
+    "output": "docs/diagrams/publisher-review.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/SanctumLabs/jarida",
+      "provider": "github",
+      "revision": "8f129eb40815f572bf955135041d4c9bf30d5cad"
+    }
+  },
+  "participants": [
+    {
+      "id": "pub",
+      "type": "frontend",
+      "label": "Publisher",
+      "sublabel": "writes Newsletters",
+      "sources": [
+        {
+          "path": "src/lib/inbound/http/publishers/handlers/sign_up/handler.rs",
+          "line": 46,
+          "end_line": 67
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "jarida API",
+      "sublabel": "HTTP handlers + domain",
+      "sources": [
+        {
+          "path": "src/lib/domain/access/publisher_service.rs",
+          "line": 247,
+          "end_line": 305
+        }
+      ]
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "accounts, profiles, outbox",
+      "sources": [
+        {
+          "path": "src/lib/outbound/datastore/access_datastore.rs",
+          "line": 1370,
+          "end_line": 1412
+        }
+      ]
+    },
+    {
+      "id": "relay",
+      "type": "backend",
+      "label": "Outbox relay",
+      "sublabel": "sends through Resend",
+      "sources": [
+        {
+          "path": "src/lib/domain/access/delivery_handler.rs",
+          "line": 308,
+          "end_line": 321
+        }
+      ]
+    },
+    {
+      "id": "admin",
+      "type": "security",
+      "label": "Admin",
+      "sublabel": "reviews Publishers",
+      "sources": [
+        {
+          "path": "src/lib/inbound/http/admin/publishers/handlers/verify/handler.rs",
+          "line": 27,
+          "end_line": 42
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 410,
+      "label": "Sign up and prove the address"
+    },
+    {
+      "from": 420,
+      "to": 715,
+      "label": "Review"
+    },
+    {
+      "from": 725,
+      "to": 820,
+      "label": "Publish"
+    }
+  ],
+  "messages": [
+    {
+      "id": "signup",
+      "from": "pub",
+      "to": "api",
+      "y": 180,
+      "label": "sign up (email, display name)",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/publishers/handlers/sign_up/handler.rs",
+          "line": 46,
+          "end_line": 67
+        }
+      ]
+    },
+    {
+      "id": "ack",
+      "from": "api",
+      "to": "pub",
+      "y": 215,
+      "label": "202, the same for every address",
+      "variant": "return",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/publishers/handlers/sign_up/handler.rs",
+          "line": 46,
+          "end_line": 67
+        }
+      ]
+    },
+    {
+      "id": "account",
+      "from": "api",
+      "to": "db",
+      "y": 250,
+      "label": "Unverified Account + owed email",
+      "variant": "default",
+      "note": "only the digest of the link token is stored",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/access_datastore.rs",
+          "line": 1370,
+          "end_line": 1412
+        }
+      ]
+    },
+    {
+      "id": "link",
+      "from": "relay",
+      "to": "pub",
+      "y": 310,
+      "label": "verification link, good for 24 hours",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/domain/access/delivery_handler.rs",
+          "line": 127,
+          "end_line": 172
+        }
+      ]
+    },
+    {
+      "id": "password",
+      "from": "pub",
+      "to": "api",
+      "y": 350,
+      "label": "token + a password they choose",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/publishers/handlers/verify_email/handler.rs",
+          "line": 37,
+          "end_line": 48
+        }
+      ]
+    },
+    {
+      "id": "active",
+      "from": "api",
+      "to": "db",
+      "y": 390,
+      "label": "Account Active, token used",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/access_datastore.rs",
+          "line": 1450,
+          "end_line": 1518
+        }
+      ]
+    },
+    {
+      "id": "request",
+      "from": "pub",
+      "to": "api",
+      "y": 465,
+      "label": "complete the profile, request review",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/domain/access/publisher_service.rs",
+          "line": 413,
+          "end_line": 437
+        }
+      ]
+    },
+    {
+      "id": "awaiting",
+      "from": "api",
+      "to": "db",
+      "y": 500,
+      "label": "awaiting_review",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/access/entities/publisher_profile.rs",
+          "line": 186,
+          "end_line": 209
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "from": "admin",
+      "to": "api",
+      "y": 540,
+      "label": "open the profile: version 7, say",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/access/publisher_service.rs",
+          "line": 453,
+          "end_line": 465
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "from": "admin",
+      "to": "api",
+      "y": 580,
+      "label": "verify (expected_version 7)",
+      "variant": "security",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/admin/publishers/handlers/verify/handler.rs",
+          "line": 27,
+          "end_line": 42
+        }
+      ]
+    },
+    {
+      "id": "verified",
+      "from": "api",
+      "to": "db",
+      "y": 620,
+      "label": "verified + audit + owed email",
+      "variant": "default",
+      "note": "409 if the profile changed since the Admin opened it",
+      "citations": [
+        {
+          "path": "src/lib/outbound/datastore/access_datastore.rs",
+          "line": 1810,
+          "end_line": 1830
+        }
+      ]
+    },
+    {
+      "id": "told",
+      "from": "relay",
+      "to": "pub",
+      "y": 695,
+      "label": "\"you are verified\", or why not",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "src/lib/domain/access/delivery_handler.rs",
+          "line": 238,
+          "end_line": 285
+        }
+      ]
+    },
+    {
+      "id": "publish",
+      "from": "pub",
+      "to": "api",
+      "y": 760,
+      "label": "publish a Newsletter",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "src/lib/inbound/http/admin/newsletters/handlers/publish_newsletter/handler.rs",
+          "line": 25,
+          "end_line": 37
+        }
+      ]
+    },
+    {
+      "id": "live",
+      "from": "api",
+      "to": "db",
+      "y": 800,
+      "label": "Published, only while verified",
+      "variant": "default",
+      "citations": [
+        {
+          "path": "src/lib/domain/newsletter/newsletter_service.rs",
+          "line": 309,
+          "end_line": 367
+        }
+      ]
+    }
+  ]
+}
