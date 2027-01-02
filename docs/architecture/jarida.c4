@@ -69,7 +69,12 @@ model {
       description 'Checks the outbox every minute and logs a warning when it needs a person'
     }
 
-    // The adapters behind the domain's ports. They and the monitor are left out of the overview, which
+    purge = component 'Purge worker' {
+      technology 'tokio task'
+      description 'Hourly, purges Newsletters past their Restore Window and closes their Subscriptions, a chunk per transaction'
+    }
+
+    // The adapters behind the domain's ports. They, the monitor and the purge worker are left out of the overview, which
     // has to stay narrow enough to read on the project page.
     datastores = component 'Datastores' {
       technology 'sqlx'
@@ -109,6 +114,7 @@ model {
   jarida.fanout -> jarida.domain 'records the next chunk'
   jarida.relay -> jarida.domain 'delivers what is due'
   jarida.monitor -> jarida.domain 'checks the thresholds'
+  jarida.purge -> jarida.domain 'purges what can no longer be restored'
   jarida.domain -> db 'state, audit and owed emails in one transaction; claims with SKIP LOCKED'
   jarida.domain -> resend 'sends with a per-message Idempotency-Key'
   jarida.domain -> s3 'stores images'
@@ -121,6 +127,7 @@ model {
   jarida.fanout -> jarida.domain.issues
   jarida.relay -> jarida.domain.outbox
   jarida.monitor -> jarida.domain.outbox
+  jarida.purge -> jarida.domain.newsletters
   jarida.domain -> jarida.datastores
   jarida.domain -> jarida.mailer
   jarida.domain -> jarida.images
@@ -137,7 +144,7 @@ views {
     include *
     include jarida.*
     exclude jarida
-    exclude jarida.monitor, jarida.datastores, jarida.mailer, jarida.images, jarida.crypto, jarida.renderer
+    exclude jarida.monitor, jarida.purge, jarida.datastores, jarida.mailer, jarida.images, jarida.crypto, jarida.renderer
     rank same {
       jarida.http, jarida.fanout, jarida.relay
     }
@@ -146,7 +153,7 @@ views {
 
   view components {
     title 'jarida: inside the server'
-    include jarida.http, jarida.fanout, jarida.relay, jarida.monitor
+    include jarida.http, jarida.fanout, jarida.relay, jarida.monitor, jarida.purge
     include jarida.domain, jarida.domain.*
     include jarida.datastores, jarida.mailer, jarida.images, jarida.crypto, jarida.renderer
     autoLayout LeftRight

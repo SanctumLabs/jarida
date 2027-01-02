@@ -8,6 +8,7 @@ pub mod issue_renderer;
 pub mod issue_service;
 pub mod newsletter_datastore;
 pub mod newsletter_images;
+pub mod newsletter_purge;
 pub mod newsletter_service;
 pub mod outbox_codec;
 pub mod subscription_datastore;

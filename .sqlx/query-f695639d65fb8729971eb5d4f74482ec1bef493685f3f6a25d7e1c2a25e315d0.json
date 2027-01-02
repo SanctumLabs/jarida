@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT n.id FROM newsletters n\n            WHERE n.status = 'purged' AND EXISTS (\n                SELECT 1 FROM subscriptions s\n                WHERE s.newsletter_id = n.id AND s.status IN ('pending', 'confirmed')\n            )\n            ORDER BY n.id\n            LIMIT 1\n            FOR NO KEY UPDATE OF n SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "newsletters",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f695639d65fb8729971eb5d4f74482ec1bef493685f3f6a25d7e1c2a25e315d0"
+}

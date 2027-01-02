@@ -57,7 +57,7 @@ A Deleted Newsletter whose Restore Window has passed. It cannot be restored, and
 _Avoid_: hard-deleted. A Permanently Deleted Newsletter is not necessarily Purged yet.
 
 **Purged**:
-A Permanently Deleted Newsletter whose row was removed because someone claimed its Newsletter Name or Slug again. Purging is what Closes its Subscriptions. Until then a Permanently Deleted Newsletter still exists, and its Subscriptions stay Dormant.
+A Permanently Deleted Newsletter that no one can find or list any more. Purging is what Closes its Subscriptions, and it cannot be undone. The System purges a Newsletter soon after its Restore Window passes (within about an hour); someone claiming its Newsletter Name or Slug before that purges it at once. Until then a Permanently Deleted Newsletter is still listed, and its Subscriptions stay Dormant. A long list of Subscriptions Closes over several steps, so some can stay Dormant for a moment after the purge.
 _Avoid_: using it for Permanently Deleted, which is about the Restore Window
 
 **Dormant Subscription**:
@@ -95,7 +95,7 @@ A Subscription an Admin ended, by Removal. It is Ended and receives nothing. Not
 _Avoid_: banned, deleted, blocked
 
 **Closed**:
-A Subscription ended because its Newsletter was **Purged**. No one acted on it directly; it is Ended and receives nothing. A Permanently Deleted Newsletter's Subscriptions stay Dormant until it is purged: nothing closes them sooner.
+A Subscription ended because its Newsletter was **Purged**. No one acted on it directly; it is Ended and receives nothing. A Permanently Deleted Newsletter's Subscriptions stay Dormant until it is purged: nothing closes them sooner. No email tells the Subscriber.
 _Avoid_: cancelled, archived
 
 **Ended**:

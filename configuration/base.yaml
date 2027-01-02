@@ -108,7 +108,12 @@ publishers:
 
 newsletters:
   # A Deleted Newsletter can be Restored for this many days; after that it is Permanently Deleted.
+  # Making this shorter purges every Newsletter it newly covers on the next run of the purge worker
+  # (at startup, then hourly), which cannot be undone. Making it longer again brings none back.
   restore_window_days: 30
+  # Whether this instance runs the worker that purges Permanently Deleted Newsletters and Closes
+  # their Subscriptions. Off everywhere, that waits until someone claims the name or Slug.
+  purge_enabled: true
 
 # Newsletter Issues, and the worker that records an Issue Email for each Subscriber they go to.
 issues:

@@ -1,5 +1,6 @@
 use crate::app::config::email_settings::EmailProvider;
 use crate::app::config::issue_settings::IssueSettings;
+use crate::app::config::newsletter_settings::NewsletterSettings;
 use crate::app::config::outbox_settings::OutboxSettings;
 use crate::app::config::publisher_settings::ClientIpHeader;
 use crate::app::config::settings::Settings;
@@ -14,6 +15,7 @@ use crate::domain::newsletter::delivery_handler::NewsletterDelivery;
 use crate::domain::newsletter::issue_delivery::IssueDelivery;
 use crate::domain::newsletter::issue_fanout::IssueFanout;
 use crate::domain::newsletter::issue_service::IssueService;
+use crate::domain::newsletter::newsletter_purge::NewsletterPurge;
 use crate::domain::newsletter::newsletter_service::NewsletterService;
 use crate::domain::newsletter::service::SubscriptionService;
 use crate::domain::newsletter::values::confirmation_request_limit::ConfirmationRequestLimit;
@@ -31,6 +33,7 @@ use crate::inbound::http::publishers::pending_sign_ups::PendingSignUps;
 use crate::inbound::http::publishers::sign_up_ip_limit::{ClientIpSource, SignUpIpLimit};
 use crate::inbound::http::request_span::RedactingRootSpanBuilder;
 use crate::inbound::worker::issue_fanout::run_issue_fanout;
+use crate::inbound::worker::newsletter_purge::run_newsletter_purge;
 use crate::inbound::worker::outbox_monitor::run_outbox_monitor;
 use crate::inbound::worker::outbox_relay::{PanicIsolated, PanicIsolatedBatch, run_outbox_relay};
 use crate::infra::clients::http::auth::Auth;
@@ -62,6 +65,7 @@ use actix_web::{App, HttpServer, dev::Server, web};
 use chrono::TimeDelta;
 use secrecy::ExposeSecret;
 use std::net::TcpListener;
+use std::num::NonZeroU32;
 use std::time::Duration;
 use tracing_actix_web::TracingLogger;
 
@@ -371,6 +375,39 @@ fn start_issue_fanout(
     )))))
 }
 
+/// How often Newsletters past their Restore Window are purged.
+const PURGE_NEWSLETTERS_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Subscriptions Closed per purge transaction, which holds the Newsletter's row lock.
+const PURGE_CHUNK_SIZE: NonZeroU32 = NonZeroU32::new(1000).unwrap();
+
+/// Starts the worker that purges Permanently Deleted Newsletters and Closes their Subscriptions,
+/// every [`PURGE_NEWSLETTERS_EVERY`] and once at startup, when `newsletters.purge_enabled`.
+///
+/// # Errors
+/// Returns an error if `newsletters.restore_window_days` is out of range.
+fn start_newsletter_purge(
+    newsletters: &NewsletterSettings,
+    postgres: PostgresClient,
+) -> anyhow::Result<Option<BackgroundTask>> {
+    let restore_window = newsletters.restore_window()?;
+    if !newsletters.purge_enabled {
+        tracing::warn!(
+            "newsletter purge disabled on this instance; subscriptions to permanently deleted newsletters stay open until an instance with it enabled closes them"
+        );
+        return Ok(None);
+    }
+    let purge = NewsletterPurge::new(
+        NewsletterDatastore::new(postgres),
+        restore_window,
+        PURGE_CHUNK_SIZE,
+    );
+    Ok(Some(BackgroundTask(tokio::spawn(run_newsletter_purge(
+        purge,
+        PURGE_NEWSLETTERS_EVERY,
+    )))))
+}
+
 /// How often finished outbox messages past their retention are deleted.
 const FORGET_FINISHED_OUTBOX_MESSAGES_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -537,6 +574,13 @@ fn run(
         .map_err(std::io::Error::other)?
     {
         background.push(fanout);
+    }
+
+    // Newsletters past their Restore Window are purged, which Closes their Subscriptions.
+    if let Some(purge) = start_newsletter_purge(&configuration.newsletters, postgres_client.clone())
+        .map_err(std::io::Error::other)?
+    {
+        background.push(purge);
     }
 
     // Warn when the outbox backs up or its messages die, whether or not this instance relays.
